@@ -25,6 +25,8 @@ const TOP: f32 = 24.0;
 /// How far from the top a block holds while what it led to scrolls past.
 const HOLD: f32 = 16.0;
 const WIRE: f32 = 2.0;
+/// Kept clear for the scroll bars, so they never lie over the writing.
+const GUTTER: f32 = 12.0;
 /// How long scroll bars stay after the page stops.
 const LINGER: std::time::Duration = std::time::Duration::from_millis(900);
 const MOD: &str = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl " };
@@ -43,7 +45,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     if side {
         body = body.child(days(s, &t));
     }
-    body = body.child(page(s, cx, &t, if side { w - SIDE_W } else { w }, h - BAR_H));
+    body = body.child(page(s, cx, &t, if side { w - SIDE_W } else { w } - GUTTER, h - BAR_H));
     let mut root = col().key("root").w_full().h_full().fill(t.page).child(bar(s, &t, w)).child(body);
     if let Some(toast) = toast(s, &t, w) {
         root = root.child(toast);
@@ -122,7 +124,7 @@ fn bar(s: &App, t: &Theme, w: f32) -> El {
             .child(text("Today").font(theme::LABEL).color(t.ink)));
     }
     // How you got here, once the start of the chain is off the side of the page.
-    let view = if s.sidebar && w >= SIDE_MIN { w - SIDE_W } else { w };
+    let view = if s.sidebar && w >= SIDE_MIN { w - SIDE_W } else { w } - GUTTER;
     if let Some(me) = s.me.filter(|&me| s.tree.has(me) && w >= 900.0 && layout::far(view, s.tree.chain(me).len() - 1)) {
         let chain = s.tree.chain(me);
         let mut line = row().key("chain").items_center().ml(16.0).shrink().min_w(0.0).animated_changes().transition(Transition::opacity().springs(theme::FADE));
@@ -190,6 +192,7 @@ fn days(s: &App, t: &Theme) -> El {
 
 // ---- page ----
 
+/// `w` is the room for writing. The gutter comes after it.
 fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
     let widths = Widths::of(w);
     let height = |id: Id| if s.is_open(id) { cx.layout_size(&block_key(id)).map_or(THOUGHT_MID * 2.0, |z| z[1]) } else { THOUGHT_MID * 2.0 };
@@ -203,6 +206,7 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
     s.seen.set((w, s.seen.get().1));
     *s.tops.borrow_mut() = s.tree.paragraphs().iter().map(|id| (*id, TOP + places[id].y + places[id].h + places[id].slide)).collect();
     let sheet_w = w.max(left + wide + left);
+    let h = if sheet_w > w { h - GUTTER } else { h };
     let sheet_h = (TOP + tall + h * 0.4).max(h);
     let mut sheet = el().key("sheet").w(sheet_w).h(sheet_h).on_press_tx(|s: &mut App, tx| s.let_go(tx));
 
@@ -254,7 +258,7 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
     }
 
     let (scroll, thumb, across) = (s.scroll.clone(), s.thumb.clone(), s.across.clone());
-    let (room, span) = (h - 8.0, w - 24.0);
+    let (room, span) = (h - 8.0, w - 8.0);
     let bar_w = (span * w / sheet_w).max(32.0);
     let bar_h = (room * h / sheet_h).max(32.0);
     let seen = s.seen.clone();
@@ -263,7 +267,7 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
     let slide = if s.later { 24.0 } else { -24.0 };
     let turn = Transition::asymmetric(Transition::offset(slide, 0.0).combined(Transition::opacity()), Transition::opacity());
     // Every page is its own, so turning to another never moves one day's writing into the next.
-    let view = el().key(format!("view-{}", s.path().display())).absolute(0.0, 0.0).w_full().h_full().transition(turn).transition_motion(theme::MOVE, Spring::new(0.1, 0.0)).child(
+    let view = el().key(format!("view-{}", s.path().display())).absolute(0.0, 0.0).w_full().h(h).clip_fade(0.0, 0.0, 0.0, if sheet_w > w { 24.0 } else { 0.0 }).transition(turn).transition_motion(theme::MOVE, Spring::new(0.1, 0.0)).child(
         el().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).scroll_margin(48.0)
             .on_scroll_offset(move |at| {
                 if at.offset[1] != scroll.replace(at.offset[1]) {
@@ -271,7 +275,7 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
                 }
                 thumb.set([0.0, at.offset[1] / at.max[1].max(1.0) * (room - bar_h)]);
             })
-            .child(el().key("across").w(w).h(sheet_h).scroll_x().scroll_margin(48.0)
+            .child(el().key("across").w(w).h(sheet_h).scroll_x().scroll_margin(48.0).scroll_edge_fade(24.0)
                 .on_scroll_offset(move |at| {
                     if at.offset[0] != seen.get().1 {
                         bars2.pulse(1.0, 0.0, LINGER);
@@ -331,7 +335,9 @@ fn block(s: &App, t: &Theme, id: Id, w: f32, lit: &[Id]) -> El {
     };
     // Cut off at the block's edge, for while it opens or closes.
     let words = col().key("words").w(w).px(16.0).py(pad).clip_rounded(10.0).child(words.opacity(shown).opacity_motion(theme::MOVE));
-    let mut b = col().key(block_key(id)).w(w).radius(10.0).continuous_corners().fill(t.block).border(2.0, if here { t.accent } else { t.accent.alpha(0.0) }).child(words);
+    // All of it is orange: where this came from, and everything it led to.
+    let ring = t.accent.alpha(if here { 1.0 } else if is_lit { 0.45 } else { 0.0 });
+    let mut b = col().key(block_key(id)).w(w).radius(10.0).continuous_corners().fill(t.block).border(WIRE, ring).child(words);
     if !s.is_open(id) {
         b = b.role("button").label(node.first_line().to_owned()).focusable(true).cursor(Cursor::Text).hover(t.hover).on_press_tx(move |s: &mut App, tx| s.press(id, tx));
     }
