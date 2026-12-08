@@ -233,7 +233,7 @@ fn clicking_a_thought_opens_it_under_the_pointer() {
     w.click(&block_key(w.id("a")));
     let c = block_key(w.id("b"));
     let before = w.rt.presented(&c).unwrap().0;
-    assert!(before[3] < 50.0);
+    assert!(before[3] < 90.0);
     w.click(&c);
     let after = w.rt.presented(&c).unwrap().0;
     assert!(after[3] > 200.0);
@@ -349,4 +349,124 @@ fn every_size_works() {
         let [x, y, bw, h] = w.rt.presented(&block_key(w.id("f"))).unwrap().0;
         assert!(x >= 0.0 && y >= 0.0 && x + bw <= size.0 && y + h <= size.1, "{size:?}: {x} {y} {bw} {h}");
     }
+}
+
+#[test]
+fn an_essay_is_one_centred_column_until_it_branches() {
+    let mut w = Window::new("essay", "");
+    w.write("One.\nTwo.");
+    w.settle();
+    let at = |w: &Window, starts: &str| w.rt.presented(&block_key(w.id(starts))).unwrap().0;
+    let [x, _, width, _] = at(&w, "One.");
+    // The page starts after the sidebar, and leaves room for a scroll bar.
+    assert_eq!((x - 248.0, width), (1400.0 - 12.0 - x - width, 720.0));
+    w.write("\ta");
+    w.settle();
+    let (one, a) = (at(&w, "One."), at(&w, "a"));
+    assert!(one[0] < x && (one[2] / a[2] - 2.0).abs() < 0.02, "{one:?} {a:?}");
+    w.write("\tb");
+    w.settle();
+    let (one, a, b) = (at(&w, "One."), at(&w, "a"), at(&w, "b"));
+    assert!((one[2] / a[2] - 2.0).abs() < 0.06 && a[2] == b[2] && b[0] + b[2] <= 1400.0, "{one:?} {a:?} {b:?}");
+    // Taking the thoughts away again gives the page back.
+    for _ in 0..4 {
+        w.press(Key::Backspace);
+    }
+    w.settle();
+    w.reads("One.\n\nTwo.\n");
+    assert_eq!(at(&w, "One.")[..1], [x]);
+}
+
+#[test]
+fn the_caret_runs_through_an_essay() {
+    let mut w = Window::new("runs", "Hello there.\n\nHello again.\n");
+    w.click(&field_key(w.id("Hello there")));
+    w.press(Key::Home);
+    for _ in 0..5 {
+        w.press(Key::Right);
+    }
+    // Down keeps its place along the line.
+    w.press(Key::Down);
+    w.write("!");
+    w.press(Key::Up);
+    w.press(Key::Home);
+    w.write("*");
+    w.press(Key::End);
+    w.press(Key::Right);
+    w.write("*");
+    w.press(Key::Left);
+    w.press(Key::Left);
+    w.write("?");
+    w.reads("\\*Hello there.?\n\n\\*Hello! again.\n");
+}
+
+#[test]
+fn a_note_has_a_title_and_a_file_named_after_it() {
+    let mut w = Window::new("note", "Now.\n");
+    let notes = w.folder.join("Notes");
+    w.ctrl('n');
+    w.settle();
+    assert!(!notes.exists());
+    w.write("What is it: really?\nOne.\ta");
+    w.settle();
+    let file = notes.join("What is it really.whorl");
+    assert_eq!(read(&file), "# What is it: really?\n\nOne.\n\n- a\n");
+    // A new title moves the file, even when you leave before it's saved.
+    w.click("title-field");
+    w.press(Key::End);
+    w.write(" Yes");
+    let row = format!("note-{}", file.display());
+    w.click(&row);
+    assert!(!file.exists());
+    let file = notes.join("What is it really Yes.whorl");
+    assert_eq!(read(&file), "# What is it: really? Yes\n\nOne.\n\n- a\n");
+    w.reads("One.\n\n- a\n");
+    // Another doesn't write over it, and today is as it was.
+    w.ctrl('n');
+    w.write("What is it really Yes");
+    w.settle();
+    assert!(notes.join("What is it really Yes 2.whorl").exists());
+    w.ctrl('t');
+    w.settle();
+    assert_eq!(read(&w.file()), "Now.\n");
+    assert_eq!(whorl::journal::Journal::open(w.folder.clone()).notes.len(), 2);
+    // Search finds it by title or by what's in it.
+    w.ctrl('k');
+    w.write("really: it");
+    w.press(Key::Escape);
+    w.ctrl('k');
+    w.write("one.");
+    w.press(Key::Enter);
+    w.settle();
+    assert_eq!((w.here(), w.rt.state.name().as_str()), ("One.", "What is it: really? Yes"));
+}
+
+#[test]
+fn undo_reaches_a_notes_title() {
+    let mut w = Window::new("title-undo", "");
+    w.ctrl('n');
+    w.settle();
+    w.write("Bread\nFlour");
+    w.ctrl('z');
+    w.ctrl('z');
+    assert_eq!(w.rt.state.source(), "");
+    for _ in 0..2 {
+        w.key(Key::Command('z'), Mods { cmd: true, ctrl: true, shift: true, ..Mods::default() });
+    }
+    assert_eq!(w.rt.state.source(), "# Bread\n\nFlour\n");
+}
+
+#[test]
+fn a_deleted_note_can_be_brought_back() {
+    let mut w = Window::new("deleted", "");
+    w.ctrl('n');
+    w.settle();
+    w.write("Bread\nFlour");
+    w.click("delete-note");
+    let (there, gone) = (w.folder.join("Notes/Bread.whorl"), w.folder.join("Deleted/Bread.whorl"));
+    assert_eq!((read(&gone).as_str(), there.exists()), ("# Bread\n\nFlour\n", false));
+    assert_eq!(w.rt.state.page, Page::Day(today()));
+    w.click("toast-undo");
+    assert_eq!((read(&there).as_str(), gone.exists()), ("# Bread\n\nFlour\n", false));
+    w.reads("Flour\n");
 }

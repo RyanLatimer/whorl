@@ -4,10 +4,10 @@ use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use jiff::civil::Date;
 use rune::{Block, CloseResponse, Key, KeyEvent, Mark, TextEdit, Tx, prefs::Prefs};
 
-use crate::journal::{self, Day, Journal};
+pub use crate::journal::Page;
+use crate::journal::{self, Day, Journal, Note};
 use crate::tree::{Id, ROOT, Tree, blank};
 use crate::{layout, theme, typing};
 
@@ -20,16 +20,11 @@ const STEPS: usize = 500;
 const NOISE: f64 = 0.6;
 const NOISE_STEP: f64 = 0.055;
 
-/// What's open: a day of the journal, or a file from somewhere else.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Page {
-    Day(Date),
-    File(PathBuf),
-}
-
 /// The writing as it stood, and where the caret was.
 #[derive(Clone)]
 struct Snap {
+    /// A note's title.
+    head: String,
     tree: Tree,
     me: Option<Id>,
 }
@@ -38,13 +33,15 @@ struct Snap {
 struct History {
     undo: Vec<Snap>,
     redo: Vec<Snap>,
-    /// The block being typed in, and when its last letter landed.
+    /// The block being typed in, or `ROOT` for the title, and when its last letter landed.
     run: Option<(Id, f64)>,
 }
 
 #[derive(Clone)]
 pub enum Act {
     Undo,
+    /// A note was deleted: where it went, and where it was.
+    Restore(PathBuf, PathBuf),
     /// The file changed on disk: keep what's here, or take what's there.
     Conflict,
 }
@@ -63,6 +60,8 @@ pub struct Palette {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Command {
     Today,
+    New,
+    Delete,
     Fold,
     Sidebar,
     Dark,
@@ -73,18 +72,21 @@ pub enum Command {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Go {
-    Day(Date),
-    Block(Date, usize),
+    Open(Page),
+    Block(Page, usize),
     Run(Command),
 }
 
 pub struct App {
     pub journal: Journal,
     pub page: Page,
+    /// A note's title, which is also the name of its file.
+    pub head: TextEdit,
+    retitled: bool,
     pub tree: Tree,
     /// The block with the caret in it. Its chain is lit and open.
     pub me: Option<Id>,
-    /// Thoughts rest as one line. Off, everything is in full.
+    /// Long thoughts are cut short until they're opened. Off, everything is in full.
     pub fold: bool,
     pub sidebar: bool,
     /// `None` follows the system.
@@ -104,6 +106,10 @@ pub struct App {
     pub drawn_dark: Rc<Cell<bool>>,
     /// How wide the page is, and how far along it's scrolled.
     pub seen: Rc<Cell<(f32, f32)>>,
+    /// Where the caret is across the window, kept by the view.
+    pub caret: Rc<Cell<Option<f32>>>,
+    /// Counts the pages opened, so each is drawn as its own.
+    pub turned: u64,
     /// Where each paragraph ends on the page.
     pub tops: Rc<RefCell<Vec<(Id, f32)>>>,
     pub thumb: rune::Live<[f32; 2]>,
@@ -137,7 +143,9 @@ impl App {
         App {
             journal: Journal::open(folder),
             page: Page::Day(journal::today()),
-            last: Snap { tree: tree.clone(), me: None },
+            last: Snap { head: String::new(), tree: tree.clone(), me: None },
+            head: TextEdit::default(),
+            retitled: false,
             tree,
             me: None,
             fold: prefs.get("fold").unwrap_or(true),
@@ -154,6 +162,8 @@ impl App {
             scroll: Rc::default(),
             drawn_dark: Rc::default(),
             seen: Rc::new(Cell::new((1000.0, 0.0))),
+            caret: Rc::default(),
+            turned: 0,
             tops: Rc::default(),
             thumb: rune::Live::new([0.0, 0.0]),
             across: rune::Live::new([0.0, 0.0]),
@@ -218,7 +228,7 @@ impl App {
     fn show_led(&self, id: Id, tx: &mut Tx) {
         let (w, x) = self.seen.get();
         if !self.tree[id].kids.is_empty()
-            && let Some(to) = layout::along(w, x, self.tree.chain(id).len() - 1)
+            && let Some(to) = layout::along(w, self.tree.columns(), x, self.tree.chain(id).len() - 1)
         {
             tx.scroll_to("across", to, 0.0);
         }
@@ -271,6 +281,61 @@ impl App {
         self.show_led(id, tx);
     }
 
+    /// Moves on to the block above or below, keeping the caret's place across the page.
+    fn step_to(&mut self, id: Id, up: bool, tx: &mut Tx) {
+        let x = self.caret.get();
+        self.focus(id, Some(if up { usize::MAX } else { 0 }), tx);
+        if let Some(x) = x {
+            // Far past the field, so it finds the last line, or the first.
+            tx.text_offset_at(field_key(id), x, if up { 1e6 } else { -1e6 }, move |s: &mut App, at, _| {
+                if let Some(at) = at.filter(|_| s.me == Some(id)) {
+                    s.field(id).set_caret(at);
+                    s.caret_moved();
+                }
+            });
+        }
+    }
+
+    pub fn focus_title(&mut self, tx: &mut Tx) {
+        self.settle_on(None);
+        tx.focus_when_shown(TITLE, false);
+        tx.scroll_into_view(TITLE);
+    }
+
+    /// The title has just taken the caret.
+    pub fn entered_title(&mut self) {
+        self.settle_on(None);
+    }
+
+    /// A key in a note's title. It's one line, and the writing comes after it.
+    pub fn title_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let m = ev.mods;
+        let on = match ev.key {
+            Key::Enter => true,
+            Key::Tab if m.shift => return true,
+            Key::Tab => true,
+            Key::Down => !m.shift && tx.input_at_visual_edge(TITLE, false) == Some(true),
+            _ => false,
+        };
+        if on && !self.head.is_composing() {
+            let first = self.tree.paragraphs()[0];
+            self.focus(first, Some(0), tx);
+            return true;
+        }
+        false
+    }
+
+    pub fn title_typed(&mut self, tx: &mut Tx) {
+        if self.head.text.contains('\n') {
+            let (line, at) = (self.head.text.replace('\n', " "), self.head.focus);
+            self.head = TextEdit::new(line);
+            self.head.focused = true;
+            self.head.set_caret(at);
+        }
+        self.retitled = true;
+        self.letters(ROOT, tx);
+    }
+
     pub fn let_go(&mut self, tx: &mut Tx) {
         if let Some(me) = self.me {
             tx.keep_on_screen(block_key(me));
@@ -295,9 +360,13 @@ impl App {
         self.record(tx);
     }
 
+    fn snap(&self) -> Snap {
+        Snap { head: self.head.text.clone(), tree: self.tree.clone(), me: self.me }
+    }
+
     fn record(&mut self, tx: &mut Tx) {
         self.whole = false;
-        let now = Snap { tree: self.tree.clone(), me: self.me };
+        let now = self.snap();
         self.history.undo.push(std::mem::replace(&mut self.last, now));
         if self.history.undo.len() > STEPS {
             self.history.undo.remove(0);
@@ -312,10 +381,14 @@ impl App {
             self.step(tx);
             return self.focus(last, None, tx);
         }
+        self.letters(id, tx);
+    }
+
+    fn letters(&mut self, id: Id, tx: &mut Tx) {
         self.hands = false;
         let now = tx.clock();
         if self.history.run.is_some_and(|(run, t)| run == id && now - t < PAUSE) {
-            self.last = Snap { tree: self.tree.clone(), me: self.me };
+            self.last = self.snap();
             self.touched(tx);
         } else {
             self.record(tx);
@@ -346,6 +419,12 @@ impl App {
             self.field(id).focused = false;
         }
         self.touched(tx);
+        if self.head.text != snap.head {
+            self.head = TextEdit::new(snap.head);
+            self.head.set_caret(usize::MAX);
+            self.retitled = true;
+            return self.focus_title(tx);
+        }
         match self.me {
             Some(id) => self.focus(id, None, tx),
             None => tx.blur(),
@@ -503,26 +582,31 @@ impl App {
             }
             // Off the edge of one block and on to the next, the way the page looks.
             Key::Up if plain && tx.input_at_visual_edge(&field, true) == Some(true) => {
-                if let Some(to) = self.above(id) {
-                    self.focus(to, Some(usize::MAX), tx);
+                match self.above(id) {
+                    Some(to) => self.step_to(to, true, tx),
+                    None if self.tree.is_paragraph(id) && matches!(self.page, Page::Note(_)) => self.focus_title(tx),
+                    None => {}
                 }
                 return true;
             }
             Key::Down if plain && tx.input_at_visual_edge(&field, false) == Some(true) => {
                 if let Some(to) = self.below(id) {
-                    self.focus(to, Some(0), tx);
+                    self.step_to(to, false, tx);
                 }
                 return true;
             }
             Key::Left if plain && (a, b) == (0, 0) => {
                 let parent = self.tree[id].parent;
-                if parent != ROOT {
-                    self.focus(parent, Some(usize::MAX), tx);
+                // The entry reads as one piece of writing, so the caret runs on through it.
+                let to = if parent == ROOT { self.tree.before(id) } else { Some(parent) };
+                if let Some(to) = to {
+                    self.focus(to, Some(usize::MAX), tx);
                 }
                 return true;
             }
             Key::Right if plain && (a, b) == (len, len) => {
-                if let Some(&to) = self.tree[id].kids.first() {
+                let on = if self.tree.is_paragraph(id) { self.tree.after(id) } else { None };
+                if let Some(to) = self.tree[id].kids.first().copied().or(on) {
                     self.focus(to, Some(0), tx);
                 }
                 return true;
@@ -598,10 +682,13 @@ impl App {
         true
     }
 
-    // ---- days and files ----
+    // ---- pages and files ----
 
     fn page_of(&self, path: &Path) -> Page {
         let path = std::path::absolute(path).unwrap_or(path.to_owned());
+        if path.parent() == Some(&self.journal.notes_folder()) {
+            return Page::Note(path);
+        }
         let date = path.file_stem().and_then(|s| s.to_str()?.parse().ok());
         match date.filter(|_| path.parent() == Some(&self.journal.folder)) {
             Some(date) => Page::Day(date),
@@ -612,7 +699,7 @@ impl App {
     pub fn path(&self) -> PathBuf {
         match &self.page {
             Page::Day(d) => self.journal.path(*d),
-            Page::File(p) => p.clone(),
+            Page::Note(p) | Page::File(p) => p.clone(),
         }
     }
 
@@ -627,22 +714,33 @@ impl App {
                 return false;
             }
         };
-        self.tree = source.as_deref().map_or_else(Tree::default, Tree::parse);
+        if before != self.page {
+            self.turned += 1;
+        }
+        let (title, body) = match (&self.page, &source) {
+            (Page::Note(p), Some(s)) => journal::titled(s, p),
+            (_, s) => (String::new(), s.as_deref().unwrap_or_default()),
+        };
+        self.head = TextEdit::new(title);
+        self.retitled = false;
+        self.tree = Tree::parse(body);
         self.disk = source;
         // An old file is read as thoughts, but stays as it was. Changes go to a copy.
-        if let Page::File(p) = &self.page
+        if let Page::File(p) | Page::Note(p) = &self.page
             && self.disk.as_deref().is_some_and(crate::tree::is_strands)
         {
             let name = format!("{} (thoughts).whorl", p.file_stem().unwrap_or_default().to_string_lossy());
             let copy = p.with_file_name(name);
-            if copy.exists() {
-                return self.load(Page::File(copy));
+            let there = copy.exists();
+            let copy = if matches!(self.page, Page::Note(_)) { Page::Note(copy) } else { Page::File(copy) };
+            if there {
+                return self.load(copy);
             }
-            self.page = Page::File(copy);
+            self.page = copy;
             self.disk = None;
         }
         self.me = None;
-        self.last = Snap { tree: self.tree.clone(), me: None };
+        self.last = self.snap();
         self.history = History::default();
         (self.dirty, self.save_at) = (false, None);
         true
@@ -654,10 +752,13 @@ impl App {
             return self.arrive(tx);
         }
         self.settle_on(None);
+        let same = page == self.page;
         if !self.save() {
             return;
         }
         let from = self.page.clone();
+        // Saving may have given this note's file another name.
+        let page = if same { from.clone() } else { page };
         if self.load(page) {
             self.later = match (&from, &self.page) {
                 (Page::Day(a), Page::Day(b)) => a < b,
@@ -682,7 +783,9 @@ impl App {
     }
 
     pub fn arrive(&mut self, tx: &mut Tx) {
-        if self.page == Page::Day(journal::today()) || self.tree.is_blank() {
+        if matches!(self.page, Page::Note(_)) && self.source().is_empty() {
+            self.focus_title(tx);
+        } else if self.page == Page::Day(journal::today()) || self.tree.is_blank() {
             self.carry_on(tx);
         } else {
             tx.blur();
@@ -694,6 +797,8 @@ impl App {
     pub fn name(&self) -> String {
         match &self.page {
             Page::Day(d) => journal::name(*d),
+            Page::Note(_) if self.head.text.trim().is_empty() => journal::UNTITLED.into(),
+            Page::Note(_) => self.head.text.trim().to_owned(),
             Page::File(p) => p.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
         }
     }
@@ -705,13 +810,93 @@ impl App {
         }
     }
 
+    /// The page as a file. A note starts with its title.
+    pub fn source(&self) -> String {
+        let (title, body) = (self.head.text.trim(), self.tree.source());
+        match &self.page {
+            Page::Note(_) if !title.is_empty() && body.is_empty() => format!("# {title}\n"),
+            Page::Note(_) if !title.is_empty() => format!("# {title}\n\n{body}"),
+            _ => body,
+        }
+    }
+
+    /// A note with a new title moves to a file with that name.
+    fn rename(&mut self) -> std::io::Result<()> {
+        let Page::Note(from) = &self.page else { return Ok(()) };
+        if !self.retitled {
+            return Ok(());
+        }
+        let to = journal::free(&self.journal.notes_folder(), &self.head.text, Some(from));
+        if to != *from {
+            if from.exists() {
+                std::fs::rename(from, &to)?;
+            }
+            if let Some(note) = self.journal.notes.remove(from) {
+                self.journal.notes.insert(to.clone(), note);
+            }
+            self.page = Page::Note(to);
+            self.listed += 1;
+        }
+        self.retitled = false;
+        Ok(())
+    }
+
+    pub fn new_note(&mut self, tx: &mut Tx) {
+        self.settle_on(None);
+        if !self.save() {
+            return;
+        }
+        // The one that's open may still be waiting for its first word.
+        let page = match &self.page {
+            Page::Note(_) if self.source().is_empty() => self.page.clone(),
+            _ => Page::Note(journal::free(&self.journal.notes_folder(), "", None)),
+        };
+        self.go(page, tx);
+    }
+
+    /// Deleted notes are kept in a folder of their own, so nothing written is ever lost.
+    fn delete_note(&mut self, tx: &mut Tx) {
+        self.settle_on(None);
+        if !matches!(self.page, Page::Note(_)) || !self.save() {
+            return;
+        }
+        let (from, name) = (self.path(), self.name());
+        let mut toast = None;
+        if from.exists() {
+            let folder = self.journal.deleted_folder();
+            let to = journal::free(&folder, &from.file_stem().unwrap_or_default().to_string_lossy(), None);
+            if let Err(e) = std::fs::create_dir_all(&folder).and_then(|()| std::fs::rename(&from, &to)) {
+                return self.say(format!("Couldn’t delete “{name}”: {e}."));
+            }
+            toast = Some(Toast { text: format!("Moved “{name}” to the Deleted folder."), act: Some(Act::Restore(to, from.clone())), until: None });
+        }
+        self.journal.notes.remove(&from);
+        self.listed += 1;
+        self.go(Page::Day(journal::today()), tx);
+        self.toast = toast;
+    }
+
+    fn restore(&mut self, from: &Path, to: &Path, tx: &mut Tx) {
+        let to = journal::free(&self.journal.notes_folder(), &to.file_stem().unwrap_or_default().to_string_lossy(), None);
+        if let Err(e) = std::fs::rename(from, &to) {
+            return self.say(format!("Couldn’t bring it back: {e}. It’s still in {}.", from.display()));
+        }
+        self.journal.read_note(&to);
+        self.listed += 1;
+        self.go(Page::Note(to), tx);
+    }
+
     /// Writes the page to its file. False when it isn't safely on disk.
     pub fn save(&mut self) -> bool {
         self.save_at = None;
         if !self.dirty {
             return true;
         }
-        let (path, source) = (self.path(), self.tree.source());
+        if let Err(e) = self.rename() {
+            self.say(format!("Couldn’t rename {}: {e}.", self.path().display()));
+            return false;
+        }
+        let (path, source) = (self.path(), self.source());
         let found = match std::fs::read_to_string(&path) {
             Ok(s) => Some(s),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -729,21 +914,25 @@ impl App {
         let done = match (source.is_empty(), &found) {
             // Nothing written, so no file to clutter the folder.
             (true, None) => Ok(()),
-            (true, Some(_)) if matches!(self.page, Page::Day(_)) => std::fs::remove_file(&path),
+            (true, Some(_)) if !matches!(self.page, Page::File(_)) => std::fs::remove_file(&path),
             _ => journal::write_whole(&path, &source),
         };
         if let Err(e) = done {
             self.say(format!("Couldn’t save {}: {e}.", path.display()));
             return false;
         }
-        if let Page::Day(d) = self.page {
-            if source.is_empty() {
-                self.journal.days.remove(&d);
-            } else {
-                self.journal.days.insert(d, Day::of(&self.tree));
+        let text = Some(Day::of(&self.tree)).filter(|_| !source.is_empty());
+        match (&self.page, text) {
+            (Page::Day(d), Some(text)) => drop(self.journal.days.insert(*d, text)),
+            (Page::Day(d), None) => drop(self.journal.days.remove(d)),
+            (Page::Note(p), Some(text)) => {
+                let title = self.head.text.trim().to_owned();
+                self.journal.notes.insert(p.clone(), Note { title, text, changed: std::time::SystemTime::now() });
             }
-            self.listed += 1;
+            (Page::Note(p), None) => drop(self.journal.notes.remove(p)),
+            (Page::File(_), _) => {}
         }
+        self.listed += 1;
         self.disk = Some(source).filter(|s| !s.is_empty() || matches!(self.page, Page::File(_)));
         self.dirty = false;
         true
@@ -752,6 +941,7 @@ impl App {
     pub fn act(&mut self, keep: bool, tx: &mut Tx) {
         match self.toast.take().and_then(|t| t.act) {
             Some(Act::Undo) => self.undo(false, tx),
+            Some(Act::Restore(from, to)) => self.restore(&from, &to, tx),
             Some(Act::Conflict) if keep => {
                 self.disk = std::fs::read_to_string(self.path()).ok();
                 self.save();
@@ -788,13 +978,20 @@ impl App {
     pub fn offers(&self) -> Vec<Go> {
         let Some(p) = &self.palette else { return vec![] };
         let q = p.query.text.trim().to_lowercase();
-        let commands = [Command::Today, Command::Fold, Command::Sidebar, Command::Dark, Command::Keys, Command::Folder, Command::Reveal];
-        if q.is_empty() {
-            let recent = self.journal.days.keys().rev().filter(|&&d| self.page != Page::Day(d)).take(5);
-            return recent.map(|&d| Go::Day(d)).chain(commands.map(Go::Run)).collect();
+        let mut commands = vec![Command::New, Command::Today, Command::Fold, Command::Sidebar, Command::Dark, Command::Keys, Command::Folder, Command::Reveal];
+        if matches!(self.page, Page::Note(_)) {
+            commands.push(Command::Delete);
         }
-        let mut out: Vec<Go> = journal::named(&q).map(Go::Day).into_iter().collect();
-        out.extend(self.journal.search(&q, 40).into_iter().map(|(d, i, _)| Go::Block(d, i)));
+        if q.is_empty() {
+            let notes = self.journal.recent_notes().into_iter().map(|n| Page::Note(n.0.clone())).filter(|p| *p != self.page).take(3);
+            let days = self.journal.days.keys().rev().map(|&d| Page::Day(d)).filter(|p| *p != self.page).take(3);
+            return notes.chain(days).map(Go::Open).chain(commands.into_iter().map(Go::Run)).collect();
+        }
+        let mut out: Vec<Go> = journal::named(&q).map(|d| Go::Open(Page::Day(d))).into_iter().collect();
+        out.extend(self.journal.search(&q, 40).into_iter().map(|(page, block)| match block {
+            Some(i) => Go::Block(page, i),
+            None => Go::Open(page),
+        }));
         out.extend(commands.into_iter().filter(|c| c.label(self).to_lowercase().contains(&q)).map(Go::Run));
         out
     }
@@ -802,10 +999,10 @@ impl App {
     pub fn choose(&mut self, go: Go, tx: &mut Tx) {
         self.palette = None;
         match go {
-            Go::Day(d) => self.go(Page::Day(d), tx),
-            Go::Block(d, i) => {
-                self.go(Page::Day(d), tx);
-                if self.page == Page::Day(d)
+            Go::Open(page) => self.go(page, tx),
+            Go::Block(page, i) => {
+                self.go(page.clone(), tx);
+                if self.page == page
                     && let Some(&id) = self.tree.order().get(i)
                 {
                     self.focus(id, Some(usize::MAX), tx);
@@ -819,6 +1016,8 @@ impl App {
     pub fn run(&mut self, c: Command, tx: &mut Tx) {
         match c {
             Command::Today => return self.go(Page::Day(journal::today()), tx),
+            Command::New => return self.new_note(tx),
+            Command::Delete => return self.delete_note(tx),
             Command::Fold => {
                 // Whatever you were looking at stays where it is.
                 let top = self.tops.borrow().iter().find(|p| p.1 > self.scroll.get() + 24.0).map(|p| p.0);
@@ -883,12 +1082,14 @@ impl Command {
         match self {
             Command::Today => "Go to today",
             Command::Fold if s.fold => "Show every thought in full",
-            Command::Fold => "Fold thoughts to one line",
-            Command::Sidebar if s.sidebar => "Hide the list of days",
-            Command::Sidebar => "Show the list of days",
+            Command::Fold => "Fold long thoughts",
+            Command::New => "New note",
+            Command::Delete => "Delete this note",
+            Command::Sidebar if s.sidebar => "Hide the sidebar",
+            Command::Sidebar => "Show the sidebar",
             Command::Dark => "Switch between light and dark",
             Command::Folder => "Keep the journal in another folder…",
-            Command::Reveal => "Show this day’s file",
+            Command::Reveal => "Show this page’s file",
             Command::Keys => "Keyboard shortcuts",
         }
     }
@@ -927,6 +1128,9 @@ fn settling(text: &str, t: f32, step: i32) -> String {
 pub fn block_key(id: Id) -> String {
     format!("block-{id}")
 }
+
+/// The title of a note.
+pub const TITLE: &str = "title-field";
 
 pub fn field_key(id: Id) -> String {
     format!("field-{id}")
@@ -1003,6 +1207,7 @@ pub fn shortcut(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     s.save();
                 }
                 ('t', false) => s.run(Command::Today, tx),
+                ('n', false) => s.run(Command::New, tx),
                 ('.', false) => s.run(Command::Fold, tx),
                 ('\\', false) => s.run(Command::Sidebar, tx),
                 ('/' | '?', _) => s.run(Command::Keys, tx),

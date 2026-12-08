@@ -51,12 +51,16 @@ impl Theme {
     }
 }
 
-pub const LINE: f32 = 26.0;
-/// Everything you write is this one size, wherever it is.
-pub const TEXT: TextStyle = TextStyle::new(16.0, 400.0).lh(LINE);
+/// The entry reads like a page of a book, and thoughts like notes in its margin.
+pub const TEXT: TextStyle = TextStyle::new(17.0, 400.0).lh(28.0);
+pub const NOTE_LINE: f32 = 24.0;
+pub const NOTE: TextStyle = TextStyle::new(15.0, 400.0).lh(NOTE_LINE);
 const PIXEL: Family = Family::Named("Geist Pixel");
 /// The name of the day, over the page and then in the bar.
 pub const DAY: TextStyle = TextStyle::new(52.0, 400.0).family(PIXEL).lh(56.0);
+/// A note's title, which can be a whole sentence.
+pub const HEADING_LINE: f32 = 46.0;
+pub const HEADING: TextStyle = TextStyle::new(40.0, 400.0).family(PIXEL).lh(HEADING_LINE);
 pub const NAME: TextStyle = TextStyle::new(16.0, 400.0).family(PIXEL).lh(20.0);
 /// Capitals over a group of things.
 pub const HEAD: TextStyle = TextStyle::new(12.0, 400.0).family(PIXEL).lh(16.0).tracking(0.9);

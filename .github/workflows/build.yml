@@ -94,6 +94,7 @@ jobs:
           plutil -lint $app/Info.plist
           codesign --force --sign - dmg/Whorl.app
           codesign --verify --strict dmg/Whorl.app
+          ditto -c -k --keepParent dmg/Whorl.app out/whorl-macos-apple-silicon.zip
           ln -s /Applications dmg/Applications
           hdiutil create -volname Whorl -srcfolder dmg -format ULMO out/whorl-macos-apple-silicon.dmg
       - name: Open it

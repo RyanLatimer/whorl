@@ -1,19 +1,33 @@
-//! Where the blocks go, as plain arithmetic: the entry runs down the left, and whatever a block
-//! led to sits in the next column, starting level with it.
+//! Where the blocks go, as plain arithmetic. An entry that hasn't branched is one centred column.
+//! Once it has, it moves left, and whatever a block led to sits in the next column, starting level
+//! with it.
 
 use std::collections::HashMap;
 
-use crate::tree::{Id, ROOT, Tree};
+use crate::theme::NOTE_LINE;
+use crate::tree::{Id, Tree};
 
 /// Between a block and the column to its right, where the lines run.
 pub const GAP_X: f32 = 48.0;
 /// From a block's right edge to the line its thoughts hang from.
 pub const RAIL: f32 = 24.0;
-/// From the top of a block to the middle of its first line.
-pub const ENTRY_MID: f32 = 24.0;
-pub const THOUGHT_MID: f32 = 20.0;
-const ENTRY_GAP: f32 = 10.0;
+/// Above and below the words of a paragraph, and of a thought.
+pub const ENTRY_PAD: f32 = 5.0;
+pub const THOUGHT_PAD: f32 = 7.0;
+/// From the top of any block to the middle of its first line, so first lines sit level.
+pub const MID: f32 = 19.0;
+const ENTRY_GAP: f32 = 6.0;
 const THOUGHT_GAP: f32 = 8.0;
+/// Between the last thought of one paragraph and the first of the next.
+const GROUP_GAP: f32 = 20.0;
+const HEADING_GAP: f32 = 14.0;
+/// A folded thought shows this much before it's cut off: three lines.
+pub const REST: f32 = 2.0 * THOUGHT_PAD + 3.0 * NOTE_LINE;
+
+/// As wide as writing gets. Any wider is hard to read.
+const ENTRY_MAX: f32 = 720.0;
+const THOUGHT_MIN: f32 = 240.0;
+const THOUGHT_MAX: f32 = 360.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Widths {
@@ -22,16 +36,21 @@ pub struct Widths {
 }
 
 impl Widths {
-    /// For a page `view` wide. The entry, a thought and what it led to fit whole if they can, then
-    /// the entry and a thought. Nothing depends on what's written, so text never re-wraps while
-    /// you work.
-    pub fn of(view: f32) -> Widths {
+    /// For `columns` on a page `view` wide: all of it, then two thirds and a third, then a half
+    /// and two quarters. Columns after that keep the same widths, and the page slides along.
+    pub fn of(view: f32, columns: usize) -> Widths {
         let fit = view - 2.0 * edge(view);
         let (three, two) = (fit - 2.0 * GAP_X, fit - GAP_X);
-        if three >= 900.0 {
-            Widths { entry: (three * 0.41).floor().min(480.0), thought: (three * 0.295).floor().min(340.0) }
+        let split = |room: f32, thoughts: f32, share: f32| {
+            let thought = (room * share).floor().clamp(THOUGHT_MIN, THOUGHT_MAX);
+            Widths { entry: (room - thoughts * thought).min(ENTRY_MAX), thought }
+        };
+        if columns <= 1 {
+            Widths { entry: fit.min(ENTRY_MAX), thought: THOUGHT_MIN }
+        } else if columns > 2 && three >= 900.0 {
+            split(three, 2.0, 0.25)
         } else if two >= 600.0 {
-            Widths { entry: (two * 0.56).floor().min(440.0), thought: (two * 0.44).floor().min(320.0) }
+            split(two, 1.0, 1.0 / 3.0)
         } else {
             // The edge of the next column still shows that there's more.
             let w = (fit - 32.0).min(400.0);
@@ -40,25 +59,32 @@ impl Widths {
     }
 }
 
-/// Space around the page's content.
+/// The least space there is around the page's content.
 pub fn edge(view: f32) -> f32 {
-    if view < 560.0 { 16.0 } else { 32.0 }
+    if view < 560.0 { 24.0 } else { 32.0 }
+}
+
+/// Where the entry starts, so that everything is centred if it fits.
+pub fn left(view: f32, columns: usize) -> f32 {
+    let w = Widths::of(view, columns);
+    let wide = w.entry + columns.saturating_sub(1) as f32 * (GAP_X + w.thought);
+    ((view - wide) / 2.0).floor().max(edge(view))
 }
 
 /// How far along a page `view` wide, showing from `x`, has to slide for a block `depth` deep to
 /// show with the column after it. Not so far that the block itself starts to leave.
-pub fn along(view: f32, x: f32, depth: usize) -> Option<f32> {
-    let w = Widths::of(view);
-    let left = if depth == 0 { 0.0 } else { w.entry + GAP_X + (depth - 1) as f32 * (w.thought + GAP_X) } + edge(view);
-    let right = left + if depth == 0 { w.entry } else { w.thought } + GAP_X + w.thought + edge(view);
-    let to = (right - view).min(left - edge(view)).max(0.0);
+pub fn along(view: f32, columns: usize, x: f32, depth: usize) -> Option<f32> {
+    let w = Widths::of(view, columns);
+    let start = left(view, columns) + if depth == 0 { 0.0 } else { w.entry + GAP_X + (depth - 1) as f32 * (w.thought + GAP_X) };
+    let end = start + if depth == 0 { w.entry } else { w.thought } + GAP_X + w.thought + edge(view);
+    let to = (end - view).min(start - edge(view)).max(0.0);
     (to > x + 1.0).then_some(to)
 }
 
 /// Whether a block `depth` deep only shows once its entry has slid off the side.
-pub fn far(view: f32, depth: usize) -> bool {
-    let w = Widths::of(view);
-    depth > 0 && edge(view) + w.entry + depth as f32 * (GAP_X + w.thought) > view
+pub fn far(view: f32, columns: usize, depth: usize) -> bool {
+    let w = Widths::of(view, columns);
+    depth > 0 && left(view, columns) + w.entry + depth as f32 * (GAP_X + w.thought) > view
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -72,38 +98,83 @@ pub struct Place {
 }
 
 impl Place {
-    pub fn mid(&self, paragraph: bool) -> f32 {
-        self.y + if paragraph { ENTRY_MID } else { THOUGHT_MID }
+    pub fn mid(&self) -> f32 {
+        self.y + MID
     }
+}
+
+/// How tall each thought is while it's folded, given how tall it is in full. Nothing is cut off
+/// that there's room for: space beside a long paragraph, or beside a thought that led to a lot,
+/// goes to the thoughts that could use it. It doesn't depend on which thought is open, so opening
+/// one never changes another.
+pub fn rest(t: &Tree, full: &dyn Fn(Id) -> f32) -> HashMap<Id, f32> {
+    let mut need = HashMap::new();
+    let mut out = HashMap::new();
+    for &p in t.paragraphs() {
+        least(t, p, full, &mut need);
+        // Down to where the next paragraph would start anyway, less the space between groups.
+        let kids = t[p].kids.iter().map(|k| need[k] + THOUGHT_GAP).sum::<f32>() - THOUGHT_GAP;
+        share(t, p, kids.max(full(p) + ENTRY_GAP - GROUP_GAP), full, &need, &mut out);
+    }
+    out
+}
+
+/// The height `id` takes with everything under it, when thoughts show no more than `REST`.
+fn least(t: &Tree, id: Id, full: &dyn Fn(Id) -> f32, need: &mut HashMap<Id, f32>) -> f32 {
+    let own = if t.is_paragraph(id) { full(id) } else { full(id).min(REST) };
+    let kids: f32 = t[id].kids.iter().map(|&k| least(t, k, full, need) + THOUGHT_GAP).sum();
+    let all = own.max(kids - THOUGHT_GAP);
+    need.insert(id, all);
+    all
+}
+
+/// Fits `id` and everything under it into `room`, and gives the height they took.
+fn share(t: &Tree, id: Id, room: f32, full: &dyn Fn(Id) -> f32, need: &HashMap<Id, f32>, out: &mut HashMap<Id, f32>) -> f32 {
+    let whole = full(id);
+    // Cut between lines, never through one.
+    let own = if t.is_paragraph(id) || whole <= room { whole } else { REST + ((room - REST) / NOTE_LINE).floor().max(0.0) * NOTE_LINE };
+    out.insert(id, own);
+    let mut spare = room - t[id].kids.iter().map(|k| need[k] + THOUGHT_GAP).sum::<f32>() + THOUGHT_GAP;
+    let mut kids = 0.0;
+    for &k in &t[id].kids {
+        let took = share(t, k, need[&k] + spare, full, need, out);
+        spare -= took - need[&k];
+        kids += took + THOUGHT_GAP;
+    }
+    own.max(kids - THOUGHT_GAP)
 }
 
 /// Every block's place, and how wide and tall they are together.
 pub fn lay(t: &Tree, w: Widths, height: &dyn Fn(Id) -> f32) -> (HashMap<Id, Place>, [f32; 2]) {
     let mut out = HashMap::new();
-    let mut y = 0.0;
+    let (mut y, mut tall) = (0.0f32, 0.0f32);
     for &p in t.paragraphs() {
-        y += column(t, p, 0.0, y, w, height, &mut out) + ENTRY_GAP;
+        if y > 0.0 && t.is_heading(p) {
+            y += HEADING_GAP;
+        }
+        let kids = column(t, p, 0.0, y, w, height, &mut out);
+        let own = out[&p].h;
+        tall = y + own.max(kids);
+        // An entry with short notes beside it keeps the spacing of plain writing.
+        y += (own + ENTRY_GAP).max(if kids > 0.0 { kids + GROUP_GAP } else { 0.0 });
     }
     let wide = out.values().map(|p| p.x + p.w).fold(0.0, f32::max);
-    (out, [wide, (y - ENTRY_GAP).max(0.0)])
+    (out, [wide, tall])
 }
 
-/// Places `id` at `(x, y)` with everything under it, and gives the height they take.
+/// Places `id` at `(x, y)` with everything under it, and gives the height of what's under it.
 fn column(t: &Tree, id: Id, x: f32, y: f32, w: Widths, height: &dyn Fn(Id) -> f32, out: &mut HashMap<Id, Place>) -> f32 {
-    let paragraph = t[id].parent == ROOT;
-    let (bw, h) = (if paragraph { w.entry } else { w.thought }, height(id));
-    // First lines sit level, so the line between a block and its first thought runs straight.
-    let top = if paragraph { ENTRY_MID - THOUGHT_MID } else { 0.0 };
-    let (mut at, mut last) = (top, top);
+    let (bw, h) = (if t.is_paragraph(id) { w.entry } else { w.thought }, height(id));
+    let (mut at, mut last) = (0.0, 0.0);
     for &k in &t[id].kids {
         last = at;
-        at += column(t, k, x + bw + GAP_X, y + at, w, height, out) + THOUGHT_GAP;
+        let under = column(t, k, x + bw + GAP_X, y + at, w, height, out);
+        at += out[&k].h.max(under) + THOUGHT_GAP;
     }
-    let kids = if t[id].kids.is_empty() { 0.0 } else { at - THOUGHT_GAP };
-    let all = h.max(kids);
+    let kids = (at - THOUGHT_GAP).max(0.0);
     // Never past the last thought, where the line it hangs from ends.
-    out.insert(id, Place { x, y, w: bw, h, slide: (last - top).min(all - h).max(0.0) });
-    all
+    out.insert(id, Place { x, y, w: bw, h, slide: last.min(h.max(kids) - h).max(0.0) });
+    kids
 }
 
 #[cfg(test)]
@@ -112,8 +183,8 @@ mod tests {
 
     #[test]
     fn blocks_never_overlap_and_lines_run_level() {
-        let t = Tree::parse("One\n\n- a\n  - b\n  - c\n- d\n\nTwo\n\n- e\n\nThree\n");
-        let w = Widths::of(1400.0);
+        let t = Tree::parse("One\n\n- a\n  - b\n  - c\n- d\n\nTwo\n\n- e\n\n# Three\n");
+        let w = Widths::of(1400.0, 3);
         // Uneven heights, so that sometimes the parent is taller and sometimes its thoughts are.
         for seed in 0..40u32 {
             let (p, [wide, tall]) = lay(&t, w, &|id| 40.0 + (id * 37 * (seed + 1) % 11) as f32 * 26.0);
@@ -126,20 +197,54 @@ mod tests {
                     assert!(pa.x + pa.w < pb.x || pb.x + pb.w < pa.x || pa.y + pa.h + pa.slide <= pb.y || pb.y + pb.h + pb.slide <= pa.y, "{a} {b}");
                 }
                 if let Some(k) = t[*a].kids.first() {
-                    assert_eq!(pa.mid(t.is_paragraph(*a)), p[k].mid(false));
+                    assert_eq!(pa.mid(), p[k].mid());
                 }
             }
         }
     }
 
     #[test]
+    fn thoughts_fold_only_as_far_as_they_need_to() {
+        let t = Tree::parse("One\n\n- a\n  - b\n  - c\n- d\n\nTwo\n\n- e\n");
+        let w = Widths::of(1400.0, 3);
+        for seed in 0..200u32 {
+            let full = |id: Id| 2.0 * THOUGHT_PAD + (1 + id * 37 * (seed + 1) % 13) as f32 * NOTE_LINE;
+            let least = |id: Id| if t.is_paragraph(id) { full(id) } else { full(id).min(REST) };
+            let folded = rest(&t, &full);
+            // Using the room there is never makes the page longer.
+            let tall = lay(&t, w, &|id| folded[&id]).1[1];
+            assert_eq!(tall, lay(&t, w, &least).1[1], "{seed}");
+            for id in t.order() {
+                assert!(folded[&id] >= least(id) && folded[&id] <= full(id), "{seed} {id}");
+            }
+        }
+        // Beside a long paragraph there's room for all of it.
+        let folded = rest(&t, &|id| if t.is_paragraph(id) { 500.0 } else { 400.0 });
+        assert_eq!(folded[&t.order()[6]], 400.0);
+    }
+
+    #[test]
+    fn the_entry_gives_way_to_thoughts() {
+        let w = |columns| Widths::of(1100.0, columns);
+        assert_eq!((w(1).entry, left(1100.0, 1)), (720.0, 190.0));
+        assert_eq!(w(2), Widths { entry: 659.0, thought: 329.0 });
+        assert_eq!(w(3), Widths { entry: 460.0, thought: 240.0 });
+        assert_eq!(w(6), w(3));
+    }
+
+    #[test]
     fn a_narrow_window_still_shows_there_is_more() {
-        for view in 340..2000 {
-            let w = Widths::of(view as f32);
-            assert!(w.entry >= 260.0 && w.thought >= 250.0 && edge(view as f32) + w.entry + GAP_X <= view as f32 + 1.0, "{view}");
-            // Wide enough for three columns, opening a thought never slides the entry away.
-            if view >= 1060 {
-                assert_eq!(along(view as f32, 0.0, 1), None, "{view}");
+        for view in 340..2600 {
+            let view = view as f32;
+            for columns in 1..6 {
+                let w = Widths::of(view, columns);
+                let x = left(view, columns);
+                assert!(w.entry >= 260.0 && w.thought >= 240.0 && x + w.entry <= view, "{view}");
+                assert!(columns == 1 || x + w.entry + GAP_X <= view + 1.0, "{view}");
+                // Wide enough for three columns, opening a thought never slides the entry away.
+                if view >= 1060.0 {
+                    assert_eq!(along(view, columns, 0.0, 1).filter(|_| columns > 2), None, "{view}");
+                }
             }
         }
     }

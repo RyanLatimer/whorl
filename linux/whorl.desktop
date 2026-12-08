@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Whorl
-Comment=A journal that shows which thought led to which
+Comment=A journal and notebook that shows which thought led to which
 Exec=whorl %f
 Icon=whorl
 Terminal=false

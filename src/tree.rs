@@ -118,6 +118,18 @@ impl Tree {
         out
     }
 
+    /// How many columns the page takes: one for an entry that hasn't branched.
+    pub fn columns(&self) -> usize {
+        fn deepest(t: &Tree, id: Id) -> usize {
+            t[id].kids.iter().map(|&k| 1 + deepest(t, k)).max().unwrap_or(0)
+        }
+        deepest(self, ROOT)
+    }
+
+    pub fn is_heading(&self, id: Id) -> bool {
+        matches!(self[id].body.blocks()[0], Block::Heading(_))
+    }
+
     pub fn place(&self, id: Id) -> usize {
         self[self[id].parent].kids.iter().position(|&k| k == id).expect("a child of its parent")
     }

@@ -26,6 +26,7 @@ fn record(name: &'static str, first: fn(&mut rune::Runtime<App>), act: fn(&mut r
     let source = format!("One.\n\n- a {long}\n- b {long}\n  - c\n- d\n\nTwo {long}\n\n- e {long}\n");
     std::fs::write(folder.join(format!("{}.whorl", today())), source).unwrap();
     std::fs::write(folder.join(format!("{}.whorl", today().yesterday().unwrap())), "Then.\n\n- x\n- y\n").unwrap();
+    std::fs::write(folder.join(format!("{}.whorl", essay())), format!("One {long}\n\nTwo {long}\n\nThree.\n")).unwrap();
     let app = whorl::program(|| App::new(Prefs::memory(), "/nowhere".into()));
     let mut r = Run::new(app.headless_runtime((1400.0, 860.0), Env::new(true, 1.0)), 120.0);
     let f = folder.clone();
@@ -48,6 +49,18 @@ fn record(name: &'static str, first: fn(&mut rune::Runtime<App>), act: fn(&mut r
     assert!(wrong.is_empty(), "{name}: {wrong:#?}");
 }
 
+/// A day that hasn't branched.
+fn essay() -> jiff::civil::Date {
+    today().yesterday().unwrap().yesterday().unwrap()
+}
+
+fn open_essay(rt: &mut rune::Runtime<App>) {
+    rt.update(|s, tx| {
+        s.go(Page::Day(essay()), tx);
+        s.focus(2, Some(usize::MAX), tx);
+    });
+}
+
 fn open_b(rt: &mut rune::Runtime<App>) {
     Run::tap(rt, &block_key(3));
 }
@@ -59,6 +72,9 @@ fn nothing_jumps() {
     record("another", open_b, |rt| Run::tap(rt, &block_key(2)));
     record("beside", open_b, |rt| key(rt, Key::Enter, Mods::default()));
     record("led", open_b, |rt| key(rt, Key::Tab, Mods::default()));
+    record("new-column", |rt| Run::tap(rt, &block_key(4)), |rt| key(rt, Key::Tab, Mods::default()));
+    record("branch", open_essay, |rt| key(rt, Key::Tab, Mods::default()));
+    record("new-note", |_| {}, |rt| Run::tap(rt, "new-note"));
     record("move", open_b, |rt| key(rt, Key::Up, Mods { alt: true, ..Mods::default() }));
     record("delete", open_b, |rt| Run::tap(rt, "delete-3"));
     record("unfold", |_| {}, |rt| Run::tap(rt, "fold"));
