@@ -14,8 +14,9 @@ The bakery on the corner has gone.
 ```
 
 - A paragraph is part of the entry.
-- The list under a paragraph is the thoughts it set off.
-- The list nested under a thought is what that thought led to, as deep as you like.
+- A list with `* ` is a bullet list in the writing itself, and a list with `- ` is thoughts.
+- The `- ` list under a paragraph is the thoughts it set off.
+- The `- ` list nested under a thought is what that thought led to, as deep as you like.
 - A thought can have more paragraphs. They're indented under it.
 
 Blocks can hold `**bold**`, `*italic*`, `~~strikethrough~~`, `<u>underline</u>`, `` `code` ``, links, `> ` quotes, `1. ` lists and fenced code. The entry can have `#` headings. A backslash at the end of a line breaks the line without ending the paragraph. A backslash on its own is an empty block that something came from. Anything else is kept as plain text.

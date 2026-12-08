@@ -267,21 +267,26 @@ impl Tree {
     }
 
     /// Pasted text can bring line breaks into a paragraph. Each line becomes its own, so a
-    /// paragraph is always one block. Gives the last of them when there was something to break.
+    /// paragraph, or a list, is always one block. Gives the one with the caret when there was
+    /// something to break.
     pub fn settle(&mut self, id: Id) -> Option<Id> {
         if !self.is_paragraph(id) {
             return None;
         }
-        let mut last = None;
-        let mut id = id;
+        let mut here = None;
+        let (mut id, mut last) = (id, None);
         while let Some(cut) = hard_break(&self[id].body) {
             let caret = self[id].body.focus;
             self.node(id).body.set_selection(cut, cut + 1);
             let new = self.split(id);
+            if here.is_none() && caret <= cut {
+                self.node(id).body.set_caret(caret);
+                here = Some(id);
+            }
             self.node(new).body.set_caret(caret.saturating_sub(cut + 1));
             (id, last) = (new, Some(new));
         }
-        last
+        here.or(last)
     }
 
     // ---- files ----
@@ -314,10 +319,6 @@ impl Tree {
                     t.node(id).body = body;
                 }
                 None => {
-                    // A list is always thoughts, so one inside a paragraph was only punctuation.
-                    if body.blocks().iter().any(|b| matches!(b, Block::Bullet(_))) {
-                        body.set_blocks_plain();
-                    }
                     let id = t.add(ROOT, usize::MAX, body);
                     t.settle(id);
                 }
@@ -345,7 +346,8 @@ impl Tree {
                 }
                 continue;
             }
-            let item = ["- ", "* ", "+ "].iter().find_map(|m| text.strip_prefix(m)).or((text == "-").then_some(""));
+            // A star is a bullet in the writing itself.
+            let item = ["- ", "+ "].iter().find_map(|m| text.strip_prefix(m)).or((text == "-").then_some(""));
             if let Some(rest) = item {
                 flush(&mut t, &mut chunk, to);
                 while open.last().is_some_and(|o| indent < o.0) {
@@ -474,7 +476,7 @@ impl Tree {
             }
         }
         for id in t.order() {
-            if !t.is_paragraph(id) || matches!(t[id].body.blocks()[0], Block::Bullet(_)) {
+            if !t.is_paragraph(id) {
                 t.node(id).body.set_blocks_plain();
             }
         }
@@ -498,8 +500,8 @@ fn block(body: &TextEdit) -> String {
 /// The first line break that starts a new paragraph, not a line of the same one.
 fn hard_break(body: &TextEdit) -> Option<usize> {
     let lines = body.paragraphs();
-    let whole = |b: Block| matches!(b, Block::Code | Block::Numbered(_) | Block::Quote);
-    lines.windows(2).find(|w| !w[1].soft_break && !(whole(w[0].block) && w[0].block.same_kind(w[1].block))).map(|w| w[0].range.end)
+    let whole = |a: Block, b: Block| (a.is_list() && b.is_list()) || (matches!(a, Block::Code | Block::Quote) && a.same_kind(b));
+    lines.windows(2).find(|w| !w[1].soft_break && !whole(w[0].block, w[1].block)).map(|w| w[0].range.end)
 }
 
 /// `range` of some rich text, as its own.
@@ -532,11 +534,10 @@ trait Plain {
 }
 
 impl Plain for TextEdit {
-    /// Drops headings and bullets, which a thought has no use for.
+    /// Drops headings, which a thought has no use for.
     fn set_blocks_plain(&mut self) {
         let plain = |b: &Block| match b {
-            Block::Heading(_) | Block::Bullet(_) => Block::Paragraph,
-            Block::Numbered(_) => Block::Numbered(0),
+            Block::Heading(_) => Block::Paragraph,
             b => *b,
         };
         let blocks: Vec<Block> = self.blocks().iter().map(plain).collect();
@@ -574,6 +575,13 @@ mod tests {
         let t = stable("One.\n\n- a\\\n  b\n\n  second\n  - kid\n\n    more\n- c\n\n# Head\n\n> said\n\n1. x\n2. y\n\n```\n- code\n\n# code\n```\n\n- from code\n");
         assert_eq!(t[t.paragraphs()[0]].kids.len(), 2);
         assert_eq!(t.paragraphs().len(), 5);
+    }
+
+    #[test]
+    fn bullets_are_writing_and_dashes_are_thoughts() {
+        let t = stable("One:\n\n* a\n  * b\n* c\n\n- thought\n\n  * d\n    * e\n  - kid\n- * f\n  * g\n\nTwo.\n");
+        let shape: Vec<_> = texts(&t).into_iter().map(|(d, s)| format!("{d}{s}")).collect();
+        assert_eq!(shape, ["0One:", "0a\nb\nc", "1thought\nd\ne", "2kid", "1f\ng", "0Two."]);
     }
 
     #[test]
@@ -636,7 +644,7 @@ mod tests {
     /// Hand-typed or damaged files may be read oddly, but nothing is lost after the first save.
     #[test]
     fn any_file_settles_after_one_save() {
-        let pieces = ["- ", "  ", "    ", "\n", "\n\n", "a", "b c", "# ", "> ", "1. ", "```\n", "\\", "*", "**", "é", "* ", "-", "\t", "~~ x", "---\n", "`"];
+        let pieces = ["- ", "  ", "    ", "\n", "\n\n", "a", "b c", "# ", "> ", "1. ", "```\n", "\\", "*", "**", "  * ", "é", "* ", "-", "\t", "~~ x", "---\n", "`"];
         let mut seed = 11u64;
         for _ in 0..30_000 {
             let mut source = String::new();

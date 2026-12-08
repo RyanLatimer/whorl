@@ -242,10 +242,45 @@ fn clicking_a_thought_opens_it_under_the_pointer() {
 }
 
 #[test]
-fn a_dash_starts_a_thought() {
+fn a_dash_starts_a_list() {
     let mut w = Window::new("dash", "");
-    w.write("One\n- a\n\nTwo");
-    w.reads("One\n\n- a\n\nTwo\n");
+    // Tab nests an item before it has words, and branches after.
+    w.write("One\n- a\n\tb\tthought\n\n");
+    w.reads("One\n\n* a\n  * b\n\n- thought\n");
+    w.write("- c\n\td\n\ne\n\nTwo");
+    w.reads("One\n\n* a\n  * b\n\n- thought\n\n* c\n  * d\n* e\n\nTwo\n");
+    // An empty item in the middle breaks the list around a paragraph.
+    let mut w = Window::new("dash-middle", "* a\n* b\n");
+    w.click(&field_key(w.id("a")));
+    w.key(Key::Home, Mods { cmd: true, ctrl: true, ..Mods::default() });
+    w.press(Key::End);
+    w.write("\n\nx");
+    w.reads("* a\n\nx\n\n* b\n");
+    // And Backspace turns an item back into writing, with the caret still in it.
+    w.press(Key::Down);
+    w.press(Key::Home);
+    w.press(Key::Backspace);
+    w.write("y");
+    w.reads("* a\n\nx\n\nyb\n");
+}
+
+#[test]
+fn backspace_on_a_first_item_keeps_the_caret() {
+    let mut w = Window::new("unlist", "* a\n* b\n");
+    w.click(&field_key(w.id("a")));
+    w.key(Key::Home, Mods { cmd: true, ctrl: true, ..Mods::default() });
+    w.press(Key::Up);
+    w.press(Key::Home);
+    w.press(Key::Backspace);
+    w.write("y");
+    w.reads("ya\n\n* b\n");
+}
+
+#[test]
+fn a_heading_ends_with_its_line() {
+    let mut w = Window::new("heading", "");
+    w.write("## One\ntwo\n> three\nfour");
+    w.reads("## One\n\ntwo\n\n> three\n\nfour\n");
 }
 
 #[test]

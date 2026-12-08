@@ -31,6 +31,7 @@ It opens on today, ready to type. Everything saves itself as plain text in `~/Do
 | Tab | A thought this led to |
 | Enter on an empty thought | Step back out |
 | Shift+Enter | New line in the same block |
+| - or 1. and a space | A list. Tab at the start of an item nests it |
 | Arrow keys | Move through the page |
 | Shift+Tab | Back to what this came from |
 | Alt+arrow | Move a block, with everything it led to |

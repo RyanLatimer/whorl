@@ -247,10 +247,8 @@ fn block_of(line: &str) -> (Block, &str) {
     if indent == 0 && let Some(rest) = body.strip_prefix('>') {
         return (Block::Quote, rest.strip_prefix(' ').unwrap_or(rest));
     }
-    for bullet in ["- ", "* ", "+ "] {
-        if let Some(rest) = body.strip_prefix(bullet) {
-            return (Block::Bullet(level), rest);
-        }
+    if let Some(rest) = ["* ", "- ", "+ "].iter().find_map(|m| body.strip_prefix(m)).or((body == "*").then_some("")) {
+        return (Block::Bullet(level), rest);
     }
     let digits = body.len() - body.trim_start_matches(|c: char| c.is_ascii_digit()).len();
     if (1..=9).contains(&digits) && let Some(rest) = body[digits..].strip_prefix(". ") {
@@ -269,6 +267,19 @@ pub fn write_body(edit: &TextEdit) -> String {
         if hanging && lines[i].block != Block::Code {
             lines.remove(i);
         }
+    }
+    // An item is at most one level below the one before it, or it would be nested under nothing.
+    let mut room = 0u8;
+    for line in &mut lines {
+        room = match line.block.list_level() {
+            Some(l) => {
+                // A line broken inside an item stays at its level.
+                let level = if line.soft_break { room.saturating_sub(1) } else { l.min(room).min(3) };
+                line.block = line.block.with_level(level);
+                level + 1
+            }
+            None => 0,
+        };
     }
     let mut out = String::new();
     let mut numbers = [0u32; 4];
@@ -324,7 +335,8 @@ pub fn write_body(edit: &TextEdit) -> String {
             Block::Quote => out.push_str("> "),
             Block::Bullet(l) => {
                 out.extend(std::iter::repeat_n("  ", l.min(3) as usize));
-                out.push_str(if soft { "  " } else { "- " });
+                // A dash is a thought.
+                out.push_str(if soft { "  " } else { "* " });
             }
             Block::Numbered(l) => {
                 let l = l.min(3) as usize;
@@ -650,7 +662,7 @@ mod tests {
     #[test]
     fn every_block_round_trips() {
         stable(
-            "## Two\n\nPlain.\n\n> Quoted\n\n> Again\n\n- one\n  - nested\n- two\n\nBetween.\n\n1. first\n2. second\n\n\
+            "## Two\n\nPlain.\n\n> Quoted\n\n> Again\n\n* one\n  * nested\n* two\n\nBetween.\n\n1. first\n2. second\n\n\
              ---\n\n```\nlet x = \"~~ not: a strand\";\n\n# not a heading\n```\n\n\\\n\nAfter a blank.\n",
         );
     }
@@ -665,14 +677,14 @@ mod tests {
     #[test]
     fn soft_breaks_stay_in_their_paragraph() {
         stable("Roses\\\nViolets\\\nSugar\n\nNext\n");
-        stable("> Roses\\\n> Violets\n\n- one\\\n  more\n- two\n");
+        stable("> Roses\\\n> Violets\n\n* one\\\n  more\n* two\n");
         assert_eq!(parse("a\\\nb\n")[0].body.soft_breaks(), [1]);
     }
 
     #[test]
     fn typed_punctuation_survives() {
         for text in [
-            "# not a heading", "- not a list", "1. not a list", "> not a quote", "~~ not: a strand", "---", "***",
+            "# not a heading", "- not a list", "* not a list", "*", "1. not a list", "> not a quote", "~~ not: a strand", "---", "***",
             "2 * 3 * 4", "a_b_c _d_", "[x](y)", "back\\slash", "ends in \\", "`tick", "<u>", "\\", "```", "~~gone~~",
         ] {
             let edit = TextEdit::new(text).rich();

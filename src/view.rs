@@ -496,7 +496,7 @@ fn field(s: &App, t: &Theme, id: Id, w: f32) -> El {
             });
         // Space between the paragraphs of one block, which the text itself doesn't hold.
         body.paragraphs().windows(2).fold(input, |input, pair| {
-            let together = pair[1].soft_break || (pair[0].block == pair[1].block && pair[0].block != Block::Paragraph);
+            let together = pair[1].soft_break || (pair[0].block.is_list() && pair[1].block.is_list()) || (pair[0].block == pair[1].block && pair[0].block != Block::Paragraph);
             if together { input } else { input.line_widget(pair[0].range.end, 10.0, el().inert()) }
         })
     })
@@ -649,7 +649,7 @@ fn around(text: &str, query: &str) -> String {
 
 fn keys(t: &Theme, w: f32, h: f32) -> El {
     let groups: [(&str, &[(&str, &str)]); 4] = [
-        ("Writing", &[("Enter", "Next paragraph, or another thought beside this one"), ("Tab", "A thought this led to"), ("Enter on an empty thought", "Step back out"), ("Shift Enter", "New line in the same block")]),
+        ("Writing", &[("Enter", "Next paragraph, or another thought beside this one"), ("Tab", "A thought this led to"), ("Enter on an empty thought", "Step back out"), ("Shift Enter", "New line in the same block"), ("- and a space", "A list. Tab at the start of an item nests it")]),
         ("Getting around", &[("Arrow keys", "Through the page, as it looks"), ("Shift Tab", "Back to what this came from"), ("Esc", "Let go, and see everything")]),
         ("Rearranging", &[(if cfg!(target_os = "macos") { "Option and an arrow" } else { "Alt and an arrow" }, "Move this, with everything it led to"), ("{}Shift Backspace", "Delete it"), ("{}Z", "Undo anything")]),
         ("Journal", &[("{}N", "New note"), ("{}K", "Search, or go to a day"), ("{}[   {}]", "Earlier or later day"), ("{}T", "Today"), ("{}.", "Fold or unfold long thoughts"), ("{}+   {}−", "Text size")]),

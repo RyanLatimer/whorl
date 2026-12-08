@@ -479,10 +479,14 @@ impl App {
     /// Enter: on to the next block.
     fn enter(&mut self, id: Id, tx: &mut Tx) -> bool {
         let body = &self.tree[id].body;
-        let empty_line = body.text[body.line_range(body.line_of_byte(body.focus))].trim().is_empty();
+        let line = body.line_range(body.line_of_byte(body.focus));
         match body.active_block() {
             Block::Code => return false,
-            Block::Numbered(_) if !empty_line => return false,
+            b if b.is_list() && (!body.text[line.clone()].trim().is_empty() || body.anchor != body.focus) => return false,
+            b if b.is_list() => {
+                self.leave_list(id, line, tx);
+                return true;
+            }
             _ => {}
         }
         if self.tree[id].is_blank() && self.tree[id].kids.is_empty() {
@@ -497,12 +501,65 @@ impl App {
             let (parent, at) = (self.tree[id].parent, self.tree.place(id));
             self.tree.add(parent, at, blank())
         } else {
-            self.tree.split(id)
+            let new = self.tree.split(id);
+            // A heading or a quote ends with its line.
+            if self.tree[new].is_blank() {
+                self.field(new).set_block(Block::Paragraph);
+            }
+            new
         };
         self.me = Some(new);
         self.step(tx);
         self.focus(new, Some(0), tx);
         true
+    }
+
+    /// Enter on an empty item, at `line`: out a level, and then out of the list.
+    fn leave_list(&mut self, id: Id, line: std::ops::Range<usize>, tx: &mut Tx) {
+        let len = self.tree[id].body.text.len();
+        let nested = self.tree[id].body.active_block().list_level().is_some_and(|l| l > 0);
+        if nested {
+            self.field(id).outdent_list();
+        } else if len == 0 {
+            self.field(id).set_block(Block::Paragraph);
+        } else {
+            // The items after it carry on as a list of their own.
+            let more = line.end < len;
+            self.field(id).set_selection(line.start.saturating_sub(1), if more { line.end + 1 } else { len });
+            let rest = self.tree.split(id);
+            let to = if line.start == 0 {
+                id
+            } else if more {
+                let (parent, at) = (self.tree[rest].parent, self.tree.place(rest));
+                self.tree.add(parent, at, blank())
+            } else {
+                rest
+            };
+            self.field(to).set_block(Block::Paragraph);
+            self.me = Some(to);
+            self.step(tx);
+            return self.focus(to, Some(0), tx);
+        }
+        self.step(tx);
+    }
+
+    /// Tab at the start of a list item moves it in or out, one level below the item before it at
+    /// most. Anywhere else Tab branches.
+    fn nest(&mut self, id: Id, out: bool, tx: &mut Tx) -> bool {
+        let body = &self.tree[id].body;
+        let n = body.line_of_byte(body.focus);
+        let Some(level) = body.active_block().list_level() else { return false };
+        if body.anchor != body.focus || body.focus != body.line_range(n).start {
+            return false;
+        }
+        let above = n.checked_sub(1).and_then(|n| body.blocks()[n].list_level());
+        let can = if out { level > 0 } else { above.is_some_and(|a| level <= a) };
+        if can {
+            if out { self.field(id).outdent_list() } else { self.field(id).indent_list() };
+            self.step(tx);
+        }
+        // Where there's nothing to move under, it's an ordinary Tab, unless the item is empty.
+        can || (!out && self.tree[id].is_blank())
     }
 
     /// Backspace at the very start of a block.
@@ -547,6 +604,7 @@ impl App {
         let field = field_key(id);
         match &ev.key {
             Key::Enter if plain || m.cmd => return self.enter_or_format(id, ev, tx),
+            Key::Tab if (plain || m.shift) && self.nest(id, m.shift, tx) => return true,
             Key::Tab if plain => {
                 if !is_blank {
                     self.led_to(id, tx);
@@ -610,13 +668,6 @@ impl App {
                     self.focus(to, Some(0), tx);
                 }
                 return true;
-            }
-            // A dash starts a thought, as it does in the file.
-            Key::Text(t) if t == " " && self.tree[id].body.text == "-" && self.tree[id].kids.is_empty() => {
-                self.field(id).set_selection(0, 1);
-                self.field(id).insert("");
-                let did = self.tree.is_paragraph(id) && self.tree.indent(id);
-                return self.moved(id, did, tx);
             }
             _ => {}
         }
