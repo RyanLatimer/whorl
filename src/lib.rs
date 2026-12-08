@@ -22,6 +22,9 @@ pub fn program(init: fn() -> App) -> rune::App<App> {
         poll: Some(app::poll),
         ..rune::AppSpec::new("Whorl", (1360.0, 860.0), init, view::view)
     };
+    rune::set_app_icon(include_bytes!("../assets/icon-256.png").to_vec()).ok();
+    #[cfg(windows)]
+    rune::set_app_icon_resource(1);
     let app = rune::App::new(spec);
     let handle = app.handle();
     app.color_scheme(rune::ColorScheme::System)

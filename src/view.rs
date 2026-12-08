@@ -53,7 +53,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         body = body.child(days(s, &t));
     }
     body = body.child(page(s, cx, &t, if side { w - SIDE_W } else { w } - GUTTER, h - BAR_H));
-    let mut root = col().key("root").w_full().h_full().fill(t.page).child(bar(s, &t, w)).child(body);
+    let mut root = col().key("root").w_full().h_full().fill(t.page).child(bar(s, cx, &t, w)).child(body);
     if let Some(toast) = toast(s, &t, w) {
         root = root.child(toast);
     }
@@ -111,9 +111,11 @@ fn floating(t: &Theme) -> El {
 
 // ---- bar ----
 
-fn bar(s: &App, t: &Theme, w: f32) -> El {
+/// On a Mac the window's own buttons sit over the top bar, so the first thing after them does.
+fn bar(s: &App, cx: &Cx<App>, t: &Theme, w: f32) -> El {
+    let inset = if cfg!(target_os = "macos") { cx.titlebar_inset() } else { 0.0 };
     // A new name, its date and what follows land together. Sliding, they'd cross.
-    let mut left = row().key("bar-left").instant_changes().items_center().gap(2.0).grow(1.0).shrink().min_w(0.0);
+    let mut left = row().key("bar-left").instant_changes().items_center().gap(2.0).grow(1.0).shrink().min_w(0.0).pl(inset + 8.0);
     if w >= SIDE_MIN {
         left = left.child(tool("sidebar", if s.sidebar { "Hide days" } else { "Show days" }, &format!("{MOD}\\"), &icons::SIDEBAR, s.sidebar, t, |s, tx| s.run(Command::Sidebar, tx)));
     }
@@ -150,7 +152,7 @@ fn bar(s: &App, t: &Theme, w: f32) -> El {
             |s, tx| s.run(Command::Fold, tx)))
         .child(tool("search", "Search and commands", &format!("{MOD}K"), &icons::SEARCH, false, t, |s, tx| s.open_palette(tx)))
         .child(tool("keys", "Keyboard shortcuts", &format!("{MOD}/"), &icons::KEYS, s.keys, t, |s, tx| s.run(Command::Keys, tx)));
-    row().key("bar").w_full().h(BAR_H).px(8.0).gap(12.0).items_center().fill(t.side).border_sides([0.0, 0.0, 1.0, 0.0], t.line).child(left).child(right)
+    row().key("bar").w_full().h(BAR_H).pr(8.0).window_drag().gap(12.0).items_center().fill(t.side).border_sides([0.0, 0.0, 1.0, 0.0], t.line).child(left).child(right)
 }
 
 // ---- days ----

@@ -78,22 +78,16 @@ jobs:
   macos:
     runs-on: macos-15
     timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { target: aarch64-apple-darwin, name: apple-silicon }
-          - { target: x86_64-apple-darwin, name: intel }
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
       - uses: actions/checkout@v5
-      - run: rustup toolchain install 1.99.1 --profile minimal --target ${{ matrix.target }} && rustup default 1.99.1
-      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - run: rustup toolchain install 1.99.1 --profile minimal && rustup default 1.99.1
+      - run: cargo build --release --locked
       - name: Package
         run: |
           app=dmg/Whorl.app/Contents; mkdir -p $app/MacOS $app/Resources out smoke
-          cp target/${{ matrix.target }}/release/whorl $app/MacOS/
+          cp target/release/whorl $app/MacOS/
           cp assets/icon.icns $app/Resources/
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           sed "s/VERSION/$version/" macos/Info.plist > $app/Info.plist
@@ -101,15 +95,14 @@ jobs:
           codesign --force --sign - dmg/Whorl.app
           codesign --verify --strict dmg/Whorl.app
           ln -s /Applications dmg/Applications
-          hdiutil create -volname Whorl -srcfolder dmg -format ULMO out/whorl-macos-${{ matrix.name }}.dmg
+          hdiutil create -volname Whorl -srcfolder dmg -format ULMO out/whorl-macos-apple-silicon.dmg
       - name: Open it
-        if: matrix.name == 'apple-silicon'
         run: |
           dmg/Whorl.app/Contents/MacOS/whorl & app=$!
           sleep 12; screencapture -x smoke/macos.png || true
           kill $app
       - uses: actions/upload-artifact@v4
-        with: { name: "whorl-macos-${{ matrix.name }}", path: out }
+        with: { name: "whorl-macos-apple-silicon", path: out }
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: "smoke-macos-${{ matrix.name }}", path: smoke, if-no-files-found: ignore }
+        with: { name: "smoke-macos", path: smoke }
