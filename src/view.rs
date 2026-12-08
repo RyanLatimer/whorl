@@ -176,8 +176,8 @@ fn days(s: &App, t: &Theme) -> El {
             let title = s.journal.days.get(&d).map_or("", |day| day.title.as_str());
             let mut r = row().key(format!("day-{d}")).role("link").label(format!("{}. {title}", journal::long(d))).w_full().h(32.0).px(8.0).gap(8.0).items_center().radius(8.0).continuous_corners().motion(Spring::NONE)
                 .hover(t.hover).press(t.on).focusable(true).cursor(Cursor::Pointer).on_press_tx(move |s: &mut App, tx| s.go(Page::Day(d), tx))
-                .child(text(d.strftime("%a").to_string()).font(theme::LABEL).color(t.muted).w(28.0))
-                .child(text(d.day().to_string()).font(theme::LABEL).color(if d == now { t.accent } else { t.muted }).font_features([(*b"tnum", 1)]).w(20.0))
+                .child(text(if d == now { "Today".into() } else { d.strftime("%a").to_string() }).font(theme::LABEL).color(if d == now { t.ink } else { t.muted }).w(40.0))
+                .child(text(d.day().to_string()).font(theme::LABEL).color(if on { t.accent } else if d == now { t.ink } else { t.muted }).font_features([(*b"tnum", 1)]).w(20.0))
                 .child(text(if title.is_empty() { "Nothing yet" } else { title }).font(theme::LABEL).color(if title.is_empty() { t.muted } else { t.ink }).truncate().grow(1.0).min_w(0.0));
             if on {
                 r = r.fill(t.on);
