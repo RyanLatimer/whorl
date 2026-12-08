@@ -15,16 +15,23 @@ pub const FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/Geist.ttf"),
     include_bytes!("../assets/fonts/GeistMono.ttf"),
     include_bytes!("../assets/fonts/Geist-Italic.ttf"),
+    include_bytes!("../assets/fonts/GeistPixel-Circle.ttf"),
 ];
 
 const BAR_H: f32 = 48.0;
 const SIDE_W: f32 = 248.0;
 /// Below this the list of days would leave too little room to write beside it.
 const SIDE_MIN: f32 = 900.0;
-const TOP: f32 = 24.0;
+/// The name of the day goes here, over a field of dots, and scrolls away with the page.
+const TOP: f32 = 152.0;
+const FIELD: f32 = 154.0;
+/// Where the pointer is when it's nowhere near the dots.
+pub const AWAY: [f32; 2] = [-999.0, -999.0];
+/// How far the page scrolls before the bar takes over the name.
+const GONE: f32 = 72.0;
 /// How far from the top a block holds while what it led to scrolls past.
 const HOLD: f32 = 16.0;
-const WIRE: f32 = 2.0;
+const WIRE: f32 = 1.0;
 /// Kept clear for the scroll bars, so they never lie over the writing.
 const GUTTER: f32 = 12.0;
 /// How long scroll bars stay after the page stops.
@@ -36,7 +43,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let t = Theme::new(s.dark.unwrap_or(cx.system_dark()));
     s.drawn_dark.set(t.dark);
     cx.foreground(t.ink);
-    cx.focus_ring(2.0, 2.0, t.accent);
+    cx.focus_ring(2.0, 2.0, t.ink);
     cx.help_look(HelpLook::system(t.dark).fill(t.raised).ink(t.ink).ring(1.0, t.line).radius(6.0).font(theme::SMALL));
     let (w, h) = cx.window_size();
     let side = s.sidebar && w >= SIDE_MIN;
@@ -60,8 +67,12 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         root = root.child(keys(&t, w, h));
     }
     let bars = s.bars.clone();
-    root.on_pointer_move_local(move |s: &mut App, _, tx| {
+    let left = if side { SIDE_W } else { 0.0 };
+    root.on_pointer_move_local(move |s: &mut App, at, tx| {
         bars.pulse(1.0, 0.0, LINGER);
+        // The dots near it light up.
+        let y = at.y - BAR_H + s.scroll.get();
+        s.pointer.set(if y < FIELD + 110.0 && !s.still.get() { [at.x - left, y] } else { AWAY });
         if std::mem::replace(&mut s.hands, true) {
             tx.live_only();
         }
@@ -76,7 +87,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
 // ---- shared pieces ----
 
 fn press(key: impl Into<String>, label: &str, t: &Theme, f: impl Fn(&mut App, &mut Tx) + 'static) -> El {
-    el().key(key).role("button").label(label).h(32.0).center().radius(8.0).continuous_corners().hover(t.hover).press(t.on).press_scale(0.96).focusable(true).preserve_focus_on_press(true)
+    el().key(key).role("button").label(label).h(32.0).center().radius(4.0).hover(t.hover).press(t.on).press_scale(0.96).focusable(true).preserve_focus_on_press(true)
         .cursor(Cursor::Pointer).on_press_tx(f)
 }
 
@@ -95,7 +106,7 @@ fn button(key: &str, label: &str, t: &Theme, f: impl Fn(&mut App, &mut Tx) + 'st
 }
 
 fn floating(t: &Theme) -> El {
-    col().radius(14.0).continuous_corners().fill(t.raised).border(1.0, t.line).shadow(16.0, 48.0, Color::BLACK.alpha(if t.dark { 0.5 } else { 0.16 }))
+    col().radius(6.0).fill(t.raised).border(1.0, t.line).shadow(16.0, 48.0, Color::BLACK.alpha(if t.dark { 0.5 } else { 0.16 }))
 }
 
 // ---- bar ----
@@ -113,16 +124,12 @@ fn bar(s: &App, t: &Theme, w: f32) -> El {
     let can = |later| date.is_none_or(|d| s.journal.beside(d, later).is_some());
     left = left
         .child(off(tool("older", "Earlier day", &format!("{MOD}["), &icons::BACK, false, t, |s, tx| s.turn(false, tx)), can(false)))
-        .child(off(tool("newer", "Later day", &format!("{MOD}]"), &icons::ON, false, t, |s, tx| s.turn(true, tx)), can(true)))
-        .child(text(s.name()).key("name").font(theme::TITLE).color(t.ink).ml(8.0));
-    // "Today" alone doesn't say which day it is.
-    if let Some(d) = date.filter(|&d| journal::name(d) != journal::long(d) && w >= 560.0) {
-        left = left.child(text(journal::long(d)).font(theme::LABEL).color(t.muted).ml(8.0));
-    }
+        .child(off(tool("newer", "Later day", &format!("{MOD}]"), &icons::ON, false, t, |s, tx| s.turn(true, tx)), can(true)));
     if date.is_some_and(|d| d != journal::today()) {
-        left = left.child(press("today", "Today", t, |s, tx| s.run(Command::Today, tx)).h(28.0).px(10.0).ml(8.0).border(1.0, t.line).help(format!("Go to today   {MOD}T"))
+        left = left.child(press("today", "Today", t, |s, tx| s.run(Command::Today, tx)).h(28.0).px(10.0).mx(6.0).border(1.0, t.line).help(format!("Go to today   {MOD}T"))
             .child(text("Today").font(theme::LABEL).color(t.ink)));
     }
+    left = left.child(text(s.name()).key("name").font(theme::NAME).color(t.ink).ml(8.0).truncate().live_opacity(s.named.smooth(theme::MOVE)));
     // How you got here, once the start of the chain is off the side of the page.
     let view = if s.sidebar && w >= SIDE_MIN { w - SIDE_W } else { w } - GUTTER;
     if let Some(me) = s.me.filter(|&me| s.tree.has(me) && w >= 900.0 && layout::far(view, s.tree.chain(me).len() - 1)) {
@@ -170,14 +177,14 @@ fn days(s: &App, t: &Theme) -> El {
                 let first = month.is_none();
                 month = Some((d.year(), d.month()));
                 let form = if d.year() == now.year() { "%B" } else { "%B %Y" };
-                list = list.child(text(d.strftime(form).to_string()).font(theme::SMALL).color(t.muted).px(8.0).pt(if first { 4.0 } else { 20.0 }).pb(6.0));
+                list = list.child(text(d.strftime(form).to_string().to_uppercase()).font(theme::HEAD).color(t.muted).px(8.0).pt(if first { 4.0 } else { 20.0 }).pb(6.0));
             }
             let on = open == Some(d);
             let title = s.journal.days.get(&d).map_or("", |day| day.title.as_str());
-            let mut r = row().key(format!("day-{d}")).role("link").label(format!("{}. {title}", journal::long(d))).w_full().h(32.0).px(8.0).gap(8.0).items_center().radius(8.0).continuous_corners().motion(Spring::NONE)
+            let mut r = row().key(format!("day-{d}")).role("link").label(format!("{}. {title}", journal::long(d))).w_full().h(32.0).px(8.0).gap(8.0).items_center().radius(4.0).motion(Spring::NONE)
                 .hover(t.hover).press(t.on).focusable(true).cursor(Cursor::Pointer).on_press_tx(move |s: &mut App, tx| s.go(Page::Day(d), tx))
                 .child(text(if d == now { "Today".into() } else { d.strftime("%a").to_string() }).font(theme::LABEL).color(if d == now { t.ink } else { t.muted }).w(40.0))
-                .child(text(d.day().to_string()).font(theme::LABEL).color(if on { t.accent } else if d == now { t.ink } else { t.muted }).font_features([(*b"tnum", 1)]).w(20.0))
+                .child(text(d.day().to_string()).font(theme::NUMBER).color(if on || d == now { t.ink } else { t.muted }).w(20.0))
                 .child(text(if title.is_empty() { "Nothing yet" } else { title }).font(theme::LABEL).color(if title.is_empty() { t.muted } else { t.ink }).truncate().grow(1.0).min_w(0.0));
             if on {
                 r = r.fill(t.on);
@@ -195,6 +202,7 @@ fn days(s: &App, t: &Theme) -> El {
 /// `w` is the room for writing. The gutter comes after it.
 fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
     let widths = Widths::of(w);
+    s.still.set(cx.is_reduced_motion());
     let height = |id: Id| if s.is_open(id) { cx.layout_size(&block_key(id)).map_or(THOUGHT_MID * 2.0, |z| z[1]) } else { THOUGHT_MID * 2.0 };
     let (places, [wide, tall]) = layout::lay(&s.tree, widths, &height);
     let order = s.tree.order();
@@ -209,6 +217,19 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
     let h = if sheet_w > w { h - GUTTER } else { h };
     let sheet_h = (TOP + tall + h * 0.4).max(h);
     let mut sheet = el().key("sheet").w(sheet_w).h(sheet_h).on_press_tx(|s: &mut App, tx| s.let_go(tx));
+
+    // ---- head ----
+    if s.noise.is_none() {
+        s.title.set(s.name());
+    }
+    let day = match s.page {
+        Page::Day(d) => journal::long(d),
+        Page::File(_) => "A page from elsewhere".into(),
+    };
+    // It stays put when the page slides along.
+    let head = col().key("head").inert().absolute(left, 44.0).w(w - 2.0 * left).gap(10.0)
+        .child(text(s.name()).key("title").role("heading").label(s.name()).font(theme::DAY).color(t.ink).w_full().truncate().live_text(&s.title))
+        .child(text(day.to_uppercase()).font(theme::HEAD).color(t.muted));
 
     // Under the entry is more entry.
     sheet = sheet.child(el().key("carry-on").a11y_hidden().absolute(left, TOP + tall).size(widths.entry, sheet_h - TOP - tall).cursor(Cursor::Text)
@@ -231,8 +252,8 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
                 // The first is level with where it came from, and so only the foot of an elbow.
                 // All one shape, so a thought that becomes the first gets there smoothly.
                 sheet = sheet.child(el().key(format!("wire-{k}")).a11y_hidden().inert().motion(theme::MOVE).absolute(x - WIRE / 2.0, from - WIRE / 2.0)
-                    .size(GAP_X - RAIL + WIRE / 2.0, to - from + WIRE).border_sides([0.0, 0.0, WIRE, WIRE], if bright { t.accent } else { t.wire })
-                    .corners([0.0, 0.0, 0.0, 8.0]).transition(enter(Transition::opacity())));
+                    .size(GAP_X - RAIL + WIRE / 2.0, to - from + WIRE).border_sides([0.0, 0.0, WIRE, WIRE], if bright { t.ink } else { t.wire })
+                    .corners([0.0, 0.0, 0.0, 4.0]).transition(enter(Transition::opacity())));
             }
         }
     }
@@ -267,14 +288,18 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
     let slide = if s.later { 24.0 } else { -24.0 };
     let turn = Transition::asymmetric(Transition::offset(slide, 0.0).combined(Transition::opacity()), Transition::opacity());
     // Every page is its own, so turning to another never moves one day's writing into the next.
+    let named = s.named.clone();
     let view = el().key(format!("view-{}", s.path().display())).absolute(0.0, 0.0).w_full().h(h).clip_fade(0.0, 0.0, 0.0, if sheet_w > w { 24.0 } else { 0.0 }).transition(turn).transition_motion(theme::MOVE, Spring::new(0.1, 0.0)).child(
         el().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).scroll_margin(48.0)
             .on_scroll_offset(move |at| {
                 if at.offset[1] != scroll.replace(at.offset[1]) {
                     bars.pulse(1.0, 0.0, LINGER);
                 }
+                named.set(if at.offset[1] > GONE { 1.0 } else { 0.0 });
                 thumb.set([0.0, at.offset[1] / at.max[1].max(1.0) * (room - bar_h)]);
             })
+            .child(dots(s, t, w + GUTTER))
+            .child(head)
             .child(el().key("across").w(w).h(sheet_h).scroll_x().scroll_margin(48.0).scroll_edge_fade(24.0)
                 .on_scroll_offset(move |at| {
                     if at.offset[0] != seen.get().1 {
@@ -313,6 +338,12 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
     frame
 }
 
+/// The field of dots behind the name of the day. Where shaders can't run it's just the page.
+fn dots(s: &App, t: &Theme, w: f32) -> El {
+    let shader = rune::ElementShader::new(include_str!("dots.wgsl")).uniforms(rune::ShaderUniforms::new().color(t.page).color(t.speck).color(t.ink).live_vec2(&s.pointer));
+    el().key("dots").a11y_hidden().inert().absolute(0.0, 0.0).size(w, FIELD).fill(t.page).shader(shader)
+}
+
 /// One block of writing: a paragraph of the entry, or a thought.
 fn block(s: &App, t: &Theme, id: Id, w: f32, lit: &[Id]) -> El {
     let node = &s.tree[id];
@@ -334,15 +365,15 @@ fn block(s: &App, t: &Theme, id: Id, w: f32, lit: &[Id]) -> El {
         resting(t, node, inner).transition(Transition::none())
     };
     // Cut off at the block's edge, for while it opens or closes.
-    let words = col().key("words").w(w).px(16.0).py(pad).clip_rounded(10.0).child(words.opacity(shown).opacity_motion(theme::MOVE));
-    // All of it is orange: where this came from, and everything it led to.
-    let ring = t.accent.alpha(if here { 1.0 } else if is_lit { 0.45 } else { 0.0 });
-    let mut b = col().key(block_key(id)).w(w).radius(10.0).continuous_corners().fill(t.block).border(WIRE, ring).child(words);
+    let words = col().key("words").w(w).px(16.0).py(pad).clip_rounded(4.0).child(words.opacity(shown).opacity_motion(theme::MOVE));
+    // Brightest here, then where this came from and everything it led to.
+    let ring = if here { t.ink } else if is_lit { t.near } else { t.line };
+    let mut b = col().key(block_key(id)).w(w).radius(4.0).fill(t.block).border(if here { 2.0 } else { 1.0 }, ring).child(words);
     if !s.is_open(id) {
         b = b.role("button").label(node.first_line().to_owned()).focusable(true).cursor(Cursor::Text).hover(t.hover).on_press_tx(move |s: &mut App, tx| s.press(id, tx));
     }
     if !node.kids.is_empty() {
-        let color = if is_lit && node.kids.iter().any(|k| lit.contains(k)) { t.accent } else { t.wire };
+        let color = if is_lit && node.kids.iter().any(|k| lit.contains(k)) { t.ink } else { t.wire };
         b = b.child(el().a11y_hidden().inert().absolute(w, pad + theme::LINE / 2.0 - WIRE / 2.0).size(RAIL + WIRE / 2.0, WIRE).fill(color));
     }
     if here && s.hands && !(node.is_blank() && node.kids.is_empty()) {
@@ -370,8 +401,8 @@ fn field(s: &App, t: &Theme, id: Id, w: f32) -> El {
     rune::memo(field_key(id), (&node.body, t.dark, w.to_bits(), hint), || {
         let body = &node.body;
         let input = text_input(body, theme::TEXT).key(field_key(id)).label(if paragraph { "Entry" } else { "Thought" }).w(w).color(t.ink)
-            .rich_style(RichStyle { code_fg: None, code_bg: t.ink.alpha(0.08), code_block_bg: t.ink.alpha(0.06), link: t.accent, quote_bar: t.wire, marker: Some(t.muted) })
-            .caret_color(t.accent).caret_style(caret()).selection_color(t.selection).placeholder(hint, t.muted).return_inserts_newline(true).spellcheck(true).no_focus_ring()
+            .rich_style(RichStyle { code_fg: None, code_bg: t.ink.alpha(0.08), code_block_bg: t.ink.alpha(0.06), link: t.ink, quote_bar: t.wire, marker: Some(t.muted) })
+            .caret_color(t.ink).caret_style(caret()).selection_color(t.selection).placeholder(hint, t.muted).return_inserts_newline(true).spellcheck(true).no_focus_ring()
             .on_edit(edit_access(move |s: &mut App| s.field(id)))
             .on_input_key(move |s: &mut App, ev, tx| s.key(id, ev, tx))
             .on_input_change(move |s: &mut App, tx| s.typed(id, tx))
@@ -405,8 +436,8 @@ fn hint(s: &App, t: &Theme, w: Widths, places: &std::collections::HashMap<Id, la
     }
     let p = places[&me];
     Some(row().key("hint").role("button").label("Add a thought this led to").absolute(left + p.x + p.w + GAP_X, TOP + p.mid(true) - THOUGHT_MID).w(w.thought).h(THOUGHT_MID * 2.0)
-        .px(16.0).gap(8.0).items_center().radius(10.0).border(1.0, t.line).border_dash(4.0, 4.0).hover(t.hover).cursor(Cursor::Pointer).preserve_focus_on_press(true)
-        .continuous_corners().transition(Transition::opacity()).enter_delay(0.5).on_press_tx(move |s: &mut App, tx| s.led_to(me, tx))
+        .px(16.0).gap(8.0).items_center().radius(4.0).border(1.0, t.line).border_dash(4.0, 4.0).hover(t.hover).cursor(Cursor::Pointer).preserve_focus_on_press(true)
+        .transition(Transition::opacity()).enter_delay(0.5).on_press_tx(move |s: &mut App, tx| s.led_to(me, tx))
         .child(text("What did that make you think of?").font(theme::LABEL).color(t.muted).grow(1.0).min_w(0.0).truncate()).child(cap("Tab", t)))
 }
 
@@ -415,14 +446,14 @@ fn caret() -> CaretStyle {
 }
 
 fn cap(key: &str, t: &Theme) -> El {
-    el().px(6.0).h(20.0).center().radius(5.0).border(1.0, t.line).child(text(key.to_owned()).font(theme::SMALL).color(t.muted))
+    el().px(6.0).h(20.0).center().radius(3.0).border(1.0, t.line).child(text(key.to_owned()).font(theme::SMALL).color(t.muted))
 }
 
 // ---- over the page ----
 
 fn toast(s: &App, t: &Theme, w: f32) -> Option<El> {
     let toast = s.toast.as_ref()?;
-    let line = row().key("toast").role("status").max_w(w - 32.0).min_h(48.0).pl(16.0).pr(8.0).py(8.0).gap(8.0).items_center().radius(14.0).continuous_corners().fill(t.raised).border(1.0, t.line)
+    let line = row().key("toast").role("status").max_w(w - 32.0).min_h(48.0).pl(16.0).pr(8.0).py(8.0).gap(8.0).items_center().radius(6.0).fill(t.raised).border(1.0, t.line)
         .shadow(8.0, 32.0, Color::BLACK.alpha(if t.dark { 0.4 } else { 0.12 }))
         .child(text(toast.text.clone()).font(theme::LABEL).color(t.ink).wrap().shrink().min_w(0.0).mr(8.0));
     let line = match toast.act {
@@ -451,7 +482,7 @@ fn palette(s: &App, t: &Theme, w: f32, h: f32) -> El {
             Go::Run(c) => (&icons::RUN, c.label(s).to_owned(), shortcut(*c)),
         };
         let pick = go.clone();
-        let mut r = row().key(format!("offer-{n}")).role("option").label(label.clone()).w_full().h(36.0).px(10.0).gap(10.0).items_center().radius(8.0).continuous_corners().motion(Spring::NONE).cursor(Cursor::Pointer)
+        let mut r = row().key(format!("offer-{n}")).role("option").label(label.clone()).w_full().h(36.0).px(10.0).gap(10.0).items_center().radius(4.0).motion(Spring::NONE).cursor(Cursor::Pointer)
             .on_hover(move |s: &mut App| {
                 if let Some(p) = &mut s.palette {
                     p.at = n;
@@ -473,7 +504,7 @@ fn palette(s: &App, t: &Theme, w: f32, h: f32) -> El {
         .transition(Transition::scale(0.96).springs(theme::FADE)).modal_tx(true, |s: &mut App, tx| s.close_palette(tx))
         .child(row().w_full().h(52.0).px(16.0).gap(10.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line)
             .child(icon(&icons::SEARCH, 16.0).color(t.muted))
-            .child(text_input(&p.query, theme::TITLE.lh(20.0)).key("query").label("Search").single_line().grow(1.0).min_w(0.0).color(t.ink).caret_color(t.accent).caret_style(caret()).selection_color(t.selection)
+            .child(text_input(&p.query, theme::TITLE.lh(20.0)).key("query").label("Search").single_line().grow(1.0).min_w(0.0).color(t.ink).caret_color(t.ink).caret_style(caret()).selection_color(t.selection)
                 .placeholder("Search your journal, or go to a day", t.muted).no_focus_ring().on_edit(|s: &mut App| s.query())
                 .on_input_change(|s: &mut App, tx| {
                     if let Some(p) = &mut s.palette {
@@ -510,12 +541,12 @@ fn keys(t: &Theme, w: f32, h: f32) -> El {
     let groups: [(&str, &[(&str, &str)]); 4] = [
         ("Writing", &[("Enter", "Next paragraph, or another thought beside this one"), ("Tab", "A thought this led to"), ("Enter on an empty thought", "Step back out"), ("Shift Enter", "New line in the same block")]),
         ("Getting around", &[("Arrow keys", "Through the page, as it looks"), ("Shift Tab", "Back to what this came from"), ("Esc", "Let go, and see everything")]),
-        ("Rearranging", &[("Alt and an arrow", "Move this, with everything it led to"), ("{}Shift Backspace", "Delete it"), ("{}Z", "Undo anything")]),
+        ("Rearranging", &[(if cfg!(target_os = "macos") { "Option and an arrow" } else { "Alt and an arrow" }, "Move this, with everything it led to"), ("{}Shift Backspace", "Delete it"), ("{}Z", "Undo anything")]),
         ("Journal", &[("{}K", "Search, or go to a day"), ("{}[   {}]", "Earlier or later day"), ("{}T", "Today"), ("{}.", "Fold or unfold every thought"), ("{}+   {}−", "Text size")]),
     ];
     let mut body = col().w_full().padding(20.0).gap(20.0);
     for (name, rows) in groups {
-        let mut g = col().w_full().gap(6.0).child(text(name).font(theme::SMALL).color(t.muted).pb(2.0));
+        let mut g = col().w_full().gap(6.0).child(text(name.to_uppercase()).font(theme::HEAD).color(t.muted).pb(2.0));
         for (key, does) in rows {
             g = g.child(row().w_full().gap(16.0).items_center().child(text(*does).font(theme::LABEL).color(t.ink).wrap().grow(1.0).min_w(0.0)).child(cap(&key.replace("{}", MOD), t)));
         }
@@ -548,7 +579,7 @@ fn resting(t: &Theme, node: &Node, w: f32) -> El {
             Mark::Italic => spans.push(span.italic()),
             Mark::Underline => spans.push(Span { underline: Some(t.ink), ..span }),
             Mark::Code => spans.push(Span { mono: true, bg: Some(t.ink.alpha(0.08)), bg_pad: 2.0, ..span }),
-            Mark::Link(_) => spans.push(Span { color: Some(t.accent), underline: Some(t.accent.alpha(0.65)), ..span }),
+            Mark::Link(_) => spans.push(Span { color: Some(t.ink), underline: Some(t.ink.alpha(0.65)), ..span }),
             Mark::Strike => strikes.push((start - from, end - from, None)),
             _ => {}
         }

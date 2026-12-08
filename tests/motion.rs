@@ -7,9 +7,10 @@ use whorl::app::{App, Page, block_key};
 use whorl::journal::today;
 
 /// Meant: dialogs and pages fade across each other, a thought's first line swaps for the same line
-/// in full, and the name of the day changes all at once.
+/// in full, and the name of the day
+/// settles out of noise.
 fn meant(f: &Finding) -> bool {
-    ["ink-overlap", "text-swap", "pop-in", "pop-out", "appear-then-jump"].contains(&f.kind) || f.element.contains("bar-left")
+    ["ink-overlap", "text-swap", "pop-in", "pop-out", "appear-then-jump"].contains(&f.kind) || f.element.contains("bar-left") || f.element.contains("title")
 }
 
 fn key(rt: &mut rune::Runtime<App>, key: Key, mods: Mods) {

@@ -1,0 +1,115 @@
+# Builds the downloads on ryanlatimer.dev/whorl, and opens each one to see that it runs.
+name: Build
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: "0"
+  WHORL_DIR: ${{ github.workspace }}/smoke/journal
+  WHORL_PREFS: ${{ github.workspace }}/smoke/prefs.json
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04 # An old glibc, so it runs on more systems.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev mesa-vulkan-drivers libvulkan1 xvfb xauth imagemagick x11-apps
+          rustup toolchain install 1.99.1 --profile minimal && rustup default 1.99.1
+      - run: cargo build --release --locked
+      - name: Package
+        run: |
+          mkdir -p out whorl-linux
+          cp target/release/whorl linux/* assets/icon.svg whorl-linux/
+          tar cJf out/whorl-linux-x86_64.tar.xz whorl-linux
+      - name: Open it
+        run: |
+          mkdir -p smoke
+          xvfb-run -s "-screen 0 1280x800x24" sh -c '
+            whorl-linux/whorl & app=$!
+            sleep 10; import -window root smoke/linux.png || true
+            kill $app'
+      - uses: actions/upload-artifact@v4
+        with: { name: whorl-linux, path: out }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: smoke-linux, path: smoke }
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: -Ctarget-feature=+crt-static # Nothing else to install.
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.99.1 --profile minimal; rustup default 1.99.1
+      - run: cargo build --release --locked
+      - name: Package
+        run: |
+          mkdir out, smoke
+          Copy-Item target/release/whorl.exe Whorl.exe
+          7z a -tzip -mx=9 out/whorl-windows-x86_64.zip Whorl.exe
+      - name: Open it
+        run: |
+          $app = Start-Process ./Whorl.exe -PassThru
+          Start-Sleep 12
+          try {
+            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $i = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($i).CopyFromScreen(0, 0, 0, 0, $i.Size)
+            $i.Save("$pwd/smoke/windows.png")
+          } catch { Write-Host "No screenshot: $_" }
+          if ($app.HasExited) { throw "It closed with code $($app.ExitCode)" }
+          Stop-Process $app
+      - run: cargo test --locked
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: whorl-windows, path: out }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: smoke-windows, path: smoke }
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, name: apple-silicon }
+          - { target: x86_64-apple-darwin, name: intel }
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.99.1 --profile minimal --target ${{ matrix.target }} && rustup default 1.99.1
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          app=dmg/Whorl.app/Contents; mkdir -p $app/MacOS $app/Resources out smoke
+          cp target/${{ matrix.target }}/release/whorl $app/MacOS/
+          cp assets/icon.icns $app/Resources/
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          sed "s/VERSION/$version/" macos/Info.plist > $app/Info.plist
+          plutil -lint $app/Info.plist
+          codesign --force --sign - dmg/Whorl.app
+          codesign --verify --strict dmg/Whorl.app
+          ln -s /Applications dmg/Applications
+          hdiutil create -volname Whorl -srcfolder dmg -format ULMO out/whorl-macos-${{ matrix.name }}.dmg
+      - name: Open it
+        if: matrix.name == 'apple-silicon'
+        run: |
+          dmg/Whorl.app/Contents/MacOS/whorl & app=$!
+          sleep 12; screencapture -x smoke/macos.png || true
+          kill $app
+      - uses: actions/upload-artifact@v4
+        with: { name: "whorl-macos-${{ matrix.name }}", path: out }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "smoke-macos-${{ matrix.name }}", path: smoke, if-no-files-found: ignore }

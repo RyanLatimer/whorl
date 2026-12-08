@@ -33,5 +33,10 @@ pub fn program(init: fn() -> App) -> rune::App<App> {
                 s.go(Page::File(path.clone()), tx);
             }
         })
-        .on_ready(move |_| handle.update(|s, tx| s.arrive(tx)))
+        .on_ready(move |_| {
+            handle.update(|s, tx| {
+                s.start_noise(tx);
+                s.arrive(tx);
+            })
+        })
 }

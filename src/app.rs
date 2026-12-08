@@ -16,6 +16,9 @@ const TOAST: f64 = 6.0;
 /// Typing without a pause this long undoes as one step.
 const PAUSE: f64 = 0.8;
 const STEPS: usize = 500;
+/// How long the name of the day takes to settle, and how often it changes on the way.
+const NOISE: f64 = 0.6;
+const NOISE_STEP: f64 = 0.055;
 
 /// What's open: a day of the journal, or a file from somewhere else.
 #[derive(Clone, Debug, PartialEq)]
@@ -111,6 +114,15 @@ pub struct App {
     pub hands: bool,
     /// Whether the last page turn went forward, so the pages slide the right way.
     pub later: bool,
+    /// The name of the day as it shows, and when it started to settle out of noise.
+    pub title: rune::LiveText,
+    pub noise: Option<f64>,
+    /// Where the pointer is over the dots behind the name.
+    pub pointer: rune::Live<[f32; 2]>,
+    /// 1 once the big name has scrolled away, so the bar shows it instead.
+    pub named: rune::Live<f32>,
+    /// The system asks for less motion.
+    pub still: Rc<Cell<bool>>,
     /// Nothing's been added since the page opened, so it came in whole.
     pub whole: bool,
     /// Changes when the list of days does, so it's only rebuilt then.
@@ -148,6 +160,11 @@ impl App {
             bars: rune::Live::new(0.0),
             hands: true,
             later: true,
+            title: rune::LiveText::new(""),
+            noise: None,
+            pointer: rune::Live::new(crate::view::AWAY),
+            named: rune::Live::new(0.0),
+            still: Rc::default(),
             whole: true,
             listed: 0,
             prefs,
@@ -649,7 +666,18 @@ impl App {
             self.toast = None;
             self.seen.set((self.seen.get().0, 0.0));
             self.scroll.set(0.0);
+            self.named.set(0.0);
+            self.start_noise(tx);
             self.arrive(tx);
+        }
+    }
+
+    /// The name of the day settles out of noise, as headings do on ryanlatimer.dev.
+    pub fn start_noise(&mut self, tx: &mut Tx) {
+        if !self.still.get() {
+            self.noise = Some(tx.clock());
+            self.title.set(settling(&self.name(), 0.0, 0));
+            tx.wake_at(tx.clock() + NOISE_STEP);
         }
     }
 
@@ -866,6 +894,36 @@ impl Command {
     }
 }
 
+/// The same number from 0 to 1 for the same place, every time.
+fn chance(x: i32, y: i32) -> f32 {
+    let h = x.wrapping_mul(374_761_393).wrapping_add(y.wrapping_mul(668_265_263)) as u32 ^ 0x5bd1_e995;
+    let h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    (h ^ (h >> 16)) as f32 / u32::MAX as f32
+}
+
+/// `text` part of the way out of noise, `t` from 0 to 1. Letters stand in for ones about as wide.
+fn settling(text: &str, t: f32, step: i32) -> String {
+    let last = text.chars().count().max(2) as f32 - 1.0;
+    let one = |(i, c): (usize, char)| {
+        let i = i as i32;
+        if c.is_whitespace() || t >= 0.35 * i as f32 / last + 0.65 * chance(i, 7) {
+            return c;
+        }
+        let set = match c {
+            'i' | 'j' | 'l' | 'r' | 't' | 'f' => "ijlrtf",
+            'm' | 'w' => "mw",
+            'M' | 'W' => "MW",
+            'I' | 'J' => "IJ",
+            '0'..='9' => "0123456789",
+            c if c.is_uppercase() => "ABCDEFGHKLNOPQRSTUVXYZ",
+            c if c.is_lowercase() => "abcdeghknopqsuvxyz",
+            _ => "·:;-_/|+",
+        };
+        set.chars().nth((chance(i, 100 + step) * set.chars().count() as f32) as usize).unwrap_or(c)
+    };
+    text.chars().enumerate().map(one).collect()
+}
+
 pub fn block_key(id: Id) -> String {
     format!("block-{id}")
 }
@@ -878,6 +936,15 @@ pub fn field_key(id: Id) -> String {
 
 pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    if let Some(start) = s.noise {
+        let t = ((now - start) / NOISE) as f32;
+        s.title.set(settling(&s.name(), t, ((now - start) / NOISE_STEP) as i32));
+        if t < 1.0 {
+            tx.wake_at(now + NOISE_STEP);
+        } else {
+            s.noise = None;
+        }
+    }
     if let Some(t) = &mut s.toast
         && !matches!(t.act, Some(Act::Conflict))
     {

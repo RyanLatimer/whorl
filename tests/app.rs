@@ -310,7 +310,7 @@ fn an_entry_stays_beside_its_thoughts_while_they_scroll_past() {
         w.rt.update(move |_, tx| tx.scroll_to_instant("page", 0.0, scroll));
         w.settle();
         let y = w.rt.presented(&one).unwrap().0[1];
-        assert_eq!(y, if held { 48.0 + 16.0 } else { 48.0 + 24.0 });
+        assert_eq!(y, if held { 48.0 + 16.0 } else { 48.0 + 152.0 });
     }
 }
 

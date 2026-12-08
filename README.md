@@ -8,7 +8,9 @@ A journal that shows which thought led to which. Native, built with [Rune](https
 
 Your entry runs down the left. A thought's line runs right, to whatever it led to, so three thoughts from one point are three blocks on the same line. Thoughts rest as one line each. Click one and it opens, with the chain it came from and what it led to lit up.
 
-## Run it
+Download it for macOS, Windows or Linux from [ryanlatimer.dev/whorl](https://ryanlatimer.dev/whorl).
+
+## Build it
 
 ```sh
 cargo run --release
@@ -41,6 +43,6 @@ The files are Markdown: see [FORMAT.md](FORMAT.md).
 
 ## Working on it
 
-`cargo test` drives the real interface without a window. `WHORL_DIR` points it at another folder, and `WHORL_PREFS` at other settings. The sketches that led here are in `ideas`.
+`cargo test` drives the real interface without a window. `WHORL_DIR` points it at another folder, and `WHORL_PREFS` at other settings. The Build workflow makes the downloads. The sketches that led here are in `ideas`.
 
-Geist and Geist Mono are under the SIL Open Font License (`assets/fonts`).
+Geist, Geist Mono and Geist Pixel are under the SIL Open Font License (`assets/fonts`).

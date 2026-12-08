@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+// No console window behind it on Windows.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
 

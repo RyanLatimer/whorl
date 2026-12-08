@@ -1,6 +1,6 @@
-//! Every colour comes from three: the page, the ink, and one accent that means "you are here".
+//! Black, white and the greys between. The brightest line on the page is where you are.
 
-use rune::{Color, Spring, SpringPair, TextStyle, oklch};
+use rune::{Color, Family, Spring, SpringPair, TextStyle};
 
 pub struct Theme {
     pub dark: bool,
@@ -15,33 +15,38 @@ pub struct Theme {
     pub line: Color,
     /// The lines from a block to what it led to.
     pub wire: Color,
+    /// Around what the block you're in came from, and what it led to.
+    pub near: Color,
+    /// The dots behind the name of the day.
+    pub speck: Color,
     pub hover: Color,
     pub on: Color,
-    pub accent: Color,
     pub selection: Color,
 }
 
 impl Theme {
     pub fn new(dark: bool) -> Theme {
-        let (from, to) = if dark { (0.145, 0.95) } else { (1.0, 0.21) };
-        let accent = if dark { oklch(0.79, 0.11, 45.0) } else { oklch(0.6, 0.16, 42.0) };
-        // Steps from page to ink, even to the eye. They're solid, so lines that cross don't darken.
-        let step = |t: f32| oklch(from + (to - from) * t, 0.0, 0.0);
-        let (page, ink) = (step(0.0), step(1.0));
+        // The same colours as ryanlatimer.dev.
+        let grey = |d: u8, l: u8| {
+            let v = if dark { d } else { l };
+            rune::color::hex(&format!("#{v:02x}{v:02x}{v:02x}")).expect("a colour")
+        };
+        let (page, ink) = (grey(0x00, 0xff), grey(0xed, 0x0a));
         Theme {
             dark,
             page,
-            side: if dark { step(-0.025) } else { step(0.025) },
-            block: step(if dark { 0.075 } else { 0.045 }),
-            raised: if dark { step(0.095) } else { page },
+            side: page,
+            block: page,
+            raised: grey(0x0a, 0xff),
             ink,
-            muted: step(if dark { 0.62 } else { 0.6 }),
-            line: step(if dark { 0.15 } else { 0.12 }),
-            wire: step(if dark { 0.36 } else { 0.28 }),
+            muted: grey(0x8f, 0x73),
+            line: grey(0x26, 0xe5),
+            wire: grey(0x52, 0xb0),
+            near: grey(0x76, 0x8a),
+            speck: grey(0x3a, 0xc4),
             hover: ink.alpha(0.06),
-            on: ink.alpha(0.09),
-            accent,
-            selection: accent.alpha(if dark { 0.32 } else { 0.24 }),
+            on: ink.alpha(0.1),
+            selection: ink.alpha(if dark { 0.28 } else { 0.18 }),
         }
     }
 }
@@ -49,6 +54,13 @@ impl Theme {
 pub const LINE: f32 = 26.0;
 /// Everything you write is this one size, wherever it is.
 pub const TEXT: TextStyle = TextStyle::new(16.0, 400.0).lh(LINE);
+const PIXEL: Family = Family::Named("Geist Pixel");
+/// The name of the day, over the page and then in the bar.
+pub const DAY: TextStyle = TextStyle::new(52.0, 400.0).family(PIXEL).lh(56.0);
+pub const NAME: TextStyle = TextStyle::new(16.0, 400.0).family(PIXEL).lh(20.0);
+/// Capitals over a group of things.
+pub const HEAD: TextStyle = TextStyle::new(12.0, 400.0).family(PIXEL).lh(16.0).tracking(0.9);
+pub const NUMBER: TextStyle = TextStyle::new(14.0, 400.0).family(PIXEL).lh(20.0);
 pub const TITLE: TextStyle = TextStyle::new(14.0, 550.0).lh(20.0);
 pub const LABEL: TextStyle = TextStyle::new(13.0, 450.0).lh(20.0);
 pub const SMALL: TextStyle = TextStyle::new(12.0, 450.0).lh(16.0);
