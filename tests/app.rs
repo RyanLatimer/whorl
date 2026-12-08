@@ -394,7 +394,7 @@ fn an_essay_is_one_centred_column_until_it_branches() {
     let at = |w: &Window, starts: &str| w.rt.presented(&block_key(w.id(starts))).unwrap().0;
     let [x, _, width, _] = at(&w, "One.");
     // The page starts after the sidebar, and leaves room for a scroll bar.
-    assert_eq!((x - 248.0, width), (1400.0 - 12.0 - x - width, 720.0));
+    assert_eq!((x - 248.0, width), (1400.0 - 12.0 - x - width, 748.0));
     w.write("\ta");
     w.settle();
     let (one, a) = (at(&w, "One."), at(&w, "a"));

@@ -14,9 +14,13 @@ pub const RAIL: f32 = 24.0;
 /// Above and below the words of a paragraph, and of a thought.
 pub const ENTRY_PAD: f32 = 5.0;
 pub const THOUGHT_PAD: f32 = 7.0;
+/// Either side of the words of any block, whether or not there's a box round it.
+pub const SIDE: f32 = 14.0;
 /// From the top of any block to the middle of its first line, so first lines sit level.
 pub const MID: f32 = 19.0;
 const ENTRY_GAP: f32 = 6.0;
+/// Beside a paragraph that has branched, which has a box round it.
+const BOX_GAP: f32 = 14.0;
 const THOUGHT_GAP: f32 = 8.0;
 /// Between the last thought of one paragraph and the first of the next.
 const GROUP_GAP: f32 = 20.0;
@@ -25,7 +29,7 @@ const HEADING_GAP: f32 = 14.0;
 pub const REST: f32 = 2.0 * THOUGHT_PAD + 3.0 * NOTE_LINE;
 
 /// As wide as writing gets. Any wider is hard to read.
-const ENTRY_MAX: f32 = 720.0;
+const ENTRY_MAX: f32 = 720.0 + 2.0 * SIDE;
 const THOUGHT_MIN: f32 = 240.0;
 const THOUGHT_MAX: f32 = 360.0;
 
@@ -61,7 +65,7 @@ impl Widths {
 
 /// The least space there is around the page's content.
 pub fn edge(view: f32) -> f32 {
-    if view < 560.0 { 24.0 } else { 32.0 }
+    if view < 560.0 { 16.0 } else { 32.0 }
 }
 
 /// Where the entry starts, so that everything is centred if it fits.
@@ -110,13 +114,19 @@ impl Place {
 pub fn rest(t: &Tree, full: &dyn Fn(Id) -> f32) -> HashMap<Id, f32> {
     let mut need = HashMap::new();
     let mut out = HashMap::new();
-    for &p in t.paragraphs() {
+    for (n, &p) in t.paragraphs().iter().enumerate() {
         least(t, p, full, &mut need);
         // Down to where the next paragraph would start anyway, less the space between groups.
         let kids = t[p].kids.iter().map(|k| need[k] + THOUGHT_GAP).sum::<f32>() - THOUGHT_GAP;
-        share(t, p, kids.max(full(p) + ENTRY_GAP - GROUP_GAP), full, &need, &mut out);
+        share(t, p, kids.max(full(p) + gap(t, n) - GROUP_GAP), full, &need, &mut out);
     }
     out
+}
+
+/// The space after paragraph `n`.
+fn gap(t: &Tree, n: usize) -> f32 {
+    let boxed = t.paragraphs()[n..].iter().take(2).any(|&p| !t[p].kids.is_empty());
+    if boxed { BOX_GAP } else { ENTRY_GAP }
 }
 
 /// The height `id` takes with everything under it, when thoughts show no more than `REST`.
@@ -148,7 +158,7 @@ fn share(t: &Tree, id: Id, room: f32, full: &dyn Fn(Id) -> f32, need: &HashMap<I
 pub fn lay(t: &Tree, w: Widths, height: &dyn Fn(Id) -> f32) -> (HashMap<Id, Place>, [f32; 2]) {
     let mut out = HashMap::new();
     let (mut y, mut tall) = (0.0f32, 0.0f32);
-    for &p in t.paragraphs() {
+    for (n, &p) in t.paragraphs().iter().enumerate() {
         if y > 0.0 && t.is_heading(p) {
             y += HEADING_GAP;
         }
@@ -156,7 +166,7 @@ pub fn lay(t: &Tree, w: Widths, height: &dyn Fn(Id) -> f32) -> (HashMap<Id, Plac
         let own = out[&p].h;
         tall = y + own.max(kids);
         // An entry with short notes beside it keeps the spacing of plain writing.
-        y += (own + ENTRY_GAP).max(if kids > 0.0 { kids + GROUP_GAP } else { 0.0 });
+        y += (own + gap(t, n)).max(if kids > 0.0 { kids + GROUP_GAP } else { 0.0 });
     }
     let wide = out.values().map(|p| p.x + p.w).fold(0.0, f32::max);
     (out, [wide, tall])
@@ -226,7 +236,7 @@ mod tests {
     #[test]
     fn the_entry_gives_way_to_thoughts() {
         let w = |columns| Widths::of(1100.0, columns);
-        assert_eq!((w(1).entry, left(1100.0, 1)), (720.0, 190.0));
+        assert_eq!((w(1).entry, left(1100.0, 1)), (748.0, 176.0));
         assert_eq!(w(2), Widths { entry: 659.0, thought: 329.0 });
         assert_eq!(w(3), Widths { entry: 460.0, thought: 240.0 });
         assert_eq!(w(6), w(3));

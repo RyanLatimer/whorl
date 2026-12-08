@@ -7,7 +7,7 @@ use rune::{
 
 use crate::app::{Act, App, Command, Go, Page, TITLE, block_key, field_key};
 use crate::{icons, journal};
-use crate::layout::{self, ENTRY_PAD, GAP_X, MID, RAIL, THOUGHT_PAD, Widths};
+use crate::layout::{self, ENTRY_PAD, GAP_X, MID, RAIL, SIDE, THOUGHT_PAD, Widths};
 use crate::theme::{self, Theme};
 use crate::tree::{Id, ROOT};
 
@@ -271,9 +271,9 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
         Page::File(_) => "A page from elsewhere".into(),
     };
     // It stays put when the page slides along.
-    let head_w = if columns == 1 { widths.entry } else { w - left - layout::edge(w) };
+    let head_w = if columns == 1 { widths.entry } else { w - left - layout::edge(w) } - 2.0 * SIDE;
     let note = matches!(s.page, Page::Note(_));
-    let head = col().key("head").absolute(left, 44.0).w(head_w).gap(10.0).motion(theme::MOVE);
+    let head = col().key("head").absolute(left + SIDE, 44.0).w(head_w).gap(10.0).motion(theme::MOVE);
     let head = if note { head.child(title(s, t, head_w.min(720.0))) } else {
         head.inert().child(text(s.name()).key("title").role("heading").label(s.name()).font(theme::DAY).color(t.ink).w_full().truncate().live_text(&s.title))
     };
@@ -406,7 +406,8 @@ fn dots(s: &App, t: &Theme, w: f32) -> El {
 }
 
 /// One block of writing: a paragraph of the entry, or a thought.
-/// The entry has no boxes round it, so it reads like any other page. `folded` is how tall to make
+/// A paragraph only has a box round it once it has led to something, so plain writing reads like
+/// any other page. `folded` is how tall to make
 /// a thought that isn't open, and whether that cuts it short.
 fn block(s: &App, t: &Theme, id: Id, w: f32, folded: Option<(f32, bool)>, lit: &[Id]) -> El {
     let node = &s.tree[id];
@@ -419,9 +420,8 @@ fn block(s: &App, t: &Theme, id: Id, w: f32, folded: Option<(f32, bool)>, lit: &
     // Thoughts beside it came from the same place, so they stay.
     let parallel = s.me.is_some_and(|me| s.tree.has(me) && s.tree[me].parent == node.parent && !paragraph);
     let shown = if is_lit || parallel || !in_thought { 1.0 } else { 0.4 };
-    let side = if paragraph { 0.0 } else { 14.0 };
-    let words = field(s, t, id, w - 2.0 * side).opacity(shown).opacity_motion(theme::MOVE);
-    let mut words = col().key("words").w(w).px(side).py(pad).child(words);
+    let words = field(s, t, id, w - 2.0 * SIDE).opacity(shown).opacity_motion(theme::MOVE);
+    let mut words = col().key("words").w(w).px(SIDE).py(pad).child(words);
     if !paragraph {
         // Cut off at the block's edge, for while it opens or closes. The last line there's room
         // for fades, to show that there's more.
@@ -432,18 +432,18 @@ fn block(s: &App, t: &Theme, id: Id, w: f32, folded: Option<(f32, bool)>, lit: &
     }
     // Brightest here, then where this came from and everything it led to.
     let ring = if here { t.ink } else if is_lit { t.near } else { t.line };
-    let mut b = col().key(block_key(id)).w(w).child(words);
+    let boxed = !paragraph || !node.kids.is_empty();
+    let ring = if boxed { ring } else { t.ink.alpha(0.0) };
+    let mut b = col().key(block_key(id)).w(w).radius(4.0).border(if here && boxed { 2.0 } else { 1.0 }, ring).child(words);
     if !paragraph {
-        b = b.radius(4.0).fill(t.block).border(if here { 2.0 } else { 1.0 }, ring);
+        b = b.fill(t.block);
     }
     if folded.is_some() {
         b = b.role("button").label(node.first_line().to_owned()).focusable(true).cursor(Cursor::Text).hover(t.hover).on_press_tx(move |s: &mut App, tx| s.press(id, tx));
     }
     if !node.kids.is_empty() {
-        // Clear of the words, which have no box to keep them in.
-        let gap = if paragraph { 10.0 } else { 0.0 };
         let color = if is_lit && node.kids.iter().any(|k| lit.contains(k)) { t.ink } else { t.wire };
-        b = b.child(el().a11y_hidden().inert().absolute(w + gap, MID - WIRE / 2.0).size(RAIL - gap + WIRE / 2.0, WIRE).fill(color));
+        b = b.child(el().a11y_hidden().inert().absolute(w, MID - WIRE / 2.0).size(RAIL + WIRE / 2.0, WIRE).fill(color));
     }
     if here && s.hands && !(node.is_blank() && node.kids.is_empty()) {
         // Each one sits where the new block will go.
@@ -451,8 +451,7 @@ fn block(s: &App, t: &Theme, id: Id, w: f32, folded: Option<(f32, bool)>, lit: &
             press(format!("{key}-{id}"), label, t, move |s, tx| f(s, id, tx)).size(20.0, 20.0).radius(10.0).fill(t.raised).border(1.0, t.wire).hover_border(t.ink)
                 .tab_index(-1).press_scale(0.88).transition(Transition::scale(0.7).allow_small_scale().springs(theme::FADE)).enter_delay(0.16).help(format!("{label}   {keys}")).paint_order(3).child(icon(i, 12.0).color(t.ink))
         };
-        // Beside a paragraph it's out in the margin, clear of the words.
-        b = b.child(dot("led", "A thought this led to", "Tab", &icons::PLUS, App::led_to).pin(None, Some(MID - 10.0), Some(if paragraph { -24.0 } else { -10.0 }), None));
+        b = b.child(dot("led", "A thought this led to", "Tab", &icons::PLUS, App::led_to).pin(None, Some(MID - 10.0), Some(-10.0), None));
         if !paragraph {
             b = b.child(dot("beside", "Another beside it", "Enter", &icons::PLUS, App::beside).pin(Some(16.0), None, None, Some(-10.0)))
                 .child(dot("delete", "Delete", &format!("{MOD}Shift Backspace"), &icons::TRASH, App::delete).pin(None, None, Some(16.0), Some(-10.0)));
@@ -526,7 +525,7 @@ fn hint(s: &App, t: &Theme, w: f32, places: &std::collections::HashMap<Id, layou
         return None;
     }
     let p = places[&me];
-    let x = left + p.w + 32.0;
+    let x = left + p.w + 16.0;
     if x + 130.0 > w {
         return None;
     }

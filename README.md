@@ -6,7 +6,7 @@ A journal and notebook that shows which thought led to which. For macOS, Windows
 
 ![A day in Whorl, with one thought open](assets/screenshot.png)
 
-It starts as a plain page: one centred column, and Markdown that formats as you type. You can write a whole essay and never branch. Press Tab and the writing moves over to make room for a thought beside it, two thirds to one. Branch again and it's a half and two quarters, and after that the page slides along.
+It starts as a plain page: one centred column, and Markdown that formats as you type. You can write a whole essay and never branch. Press Tab and the paragraph gets a box, and the writing moves over to make room for a thought beside it, two thirds to one. Branch again and it's a half and two quarters, and after that the page slides along.
 
 A thought's line runs right, to whatever it led to, so three thoughts from one point are three blocks on the same line. Long thoughts fold, but only when there isn't room for them. Click one and it opens, with the chain it came from and what it led to lit up.
 
