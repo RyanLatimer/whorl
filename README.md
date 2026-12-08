@@ -2,13 +2,13 @@
 
 # Whorl
 
-A journal that shows which thought led to which. Native, built with [Rune](https://github.com/anomalyco/rune).
+A journal that shows which thought led to which. For macOS, Windows and Linux, built with [Rune](https://github.com/anomalyco/rune).
 
 ![A day in Whorl, with one thought open](assets/screenshot.png)
 
 Your entry runs down the left. A thought's line runs right, to whatever it led to, so three thoughts from one point are three blocks on the same line. Thoughts rest as one line each. Click one and it opens, with the chain it came from and what it led to lit up.
 
-Download it for macOS, Windows or Linux from [ryanlatimer.dev/whorl](https://ryanlatimer.dev/whorl).
+Download it from [ryanlatimer.dev/whorl](https://ryanlatimer.dev/whorl). The downloads aren't signed, so the first time you open one your system will ask.
 
 ## Build it
 
