@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>A journal with parallel thoughts</title>
+<style>
+:root{--w-ink:var(--foreground,CanvasText);--w-soft:var(--muted-foreground,GrayText);--w-bg:var(--background,Canvas);
+--w-line:color-mix(in srgb,var(--w-ink) 14%,transparent);--w-hover:color-mix(in srgb,var(--w-ink) 6%,transparent);--w-a:light-dark(#b0481c,#f2a07b);--row:28px}
+html:not([class]){color-scheme:light dark}
+*{box-sizing:border-box}
+body{margin:0;color:var(--w-ink);font:13px/1.45 var(--font-sans,system-ui,sans-serif)}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer;text-align:left}
+button:focus-visible{outline:2px solid var(--w-ink);outline-offset:2px;border-radius:6px}
+main{max-width:1240px;height:740px;margin:auto;display:grid;grid-template-rows:auto 1fr;border:1px solid var(--w-line);border-radius:14px;overflow:hidden}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px 10px 24px;border-bottom:1px solid var(--w-line);color:var(--w-soft)}
+kbd{font:inherit;color:var(--w-ink)}
+.btn{padding:6px 12px;border-radius:8px;border:1px solid var(--w-line);color:var(--w-ink)}
+.btn:hover,.btn[aria-pressed=true]{background:var(--w-hover)}
+/* Every word of the journal is this one size on this one line height. */
+.page{overflow:auto;padding:var(--row) 24px calc(var(--row)*4);font:17px/var(--row) Literata,Georgia,serif}
+.line{position:relative;display:flex;align-items:baseline;gap:12px;width:100%;height:var(--row);color:var(--w-soft)}
+.line:hover{color:var(--w-ink)}
+.line .o{flex:none;width:9px;height:9px;border-radius:9px;border:1.5px solid currentColor}
+.line.on{color:var(--w-ink)}.line.on .o,.line.up .o{background:var(--w-a);border-color:var(--w-a)}
+.line .t{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.line u{position:absolute;top:0;bottom:0;width:1px;background:var(--w-line)}
+textarea{display:block;width:100%;border:0;outline:0;padding:0;margin:0;resize:none;overflow:hidden;background:none;color:inherit;font:inherit}
+textarea::placeholder{color:var(--w-soft);opacity:1}
+.open{max-width:660px;margin:var(--row) 0}
+.open.top{margin-top:0}
+.stem{height:calc(var(--row)/2);width:1px;margin-left:4px;background:var(--w-line)}
+.side{display:flex;gap:20px;align-items:stretch;overflow-x:auto;scroll-snap-type:x proximity;padding-bottom:6px}
+.th{flex:1 0 205px;max-width:420px;display:flex;flex-direction:column;border-top:2px solid var(--w-line);padding-top:calc(var(--row)/2 - 2px);scroll-snap-align:start}
+.th:focus-within{border-color:var(--w-a)}
+.clip{position:relative;flex:1;max-height:calc(var(--row)*9);overflow:hidden}
+.th:focus-within .clip{max-height:none}
+.th.long:not(:focus-within) .clip{-webkit-mask:linear-gradient(#000 75%,#0000);mask:linear-gradient(#000 75%,#0000)}
+.go{height:var(--row);margin-top:calc(var(--row)/2);color:var(--w-soft);font:13px/var(--row) var(--font-sans,system-ui,sans-serif)}
+.go:hover{color:var(--w-ink);text-decoration:underline;text-underline-offset:3px}
+.go b{font-weight:500;color:var(--w-a)}
+.add{display:block;margin-top:calc(var(--row)/2);color:var(--w-soft)}
+.add:hover{color:var(--w-ink)}
+@media(max-width:520px){.th{flex-basis:78%}header{padding-left:14px}.page{padding-left:16px;padding-right:16px}.hint{display:none}}
+</style>
+<main>
+<header><span class="hint"><kbd>Ctrl+Enter</kbd> adds a thought. <kbd>Esc</kbd> goes up.</span><button class="btn" id="tree" aria-pressed="false">Whole tree</button></header>
+<div class="page"></div>
+</main>
+<script>
+const $=(s,r=document)=>r.querySelector(s),page=$('.page');let seq=0;
+const N={},make=(text,kids=[],parent=null)=>{const n={id:'n'+seq++,text,parent,kids:[]};N[n.id]=n;n.kids=kids.map(([t,k])=>make(t,k,n));return n};
+const root=make('Walked to work the long way today instead of taking the bus. It only adds twenty minutes, and I got in feeling like I’d already had a morning. I want to know why I ever stopped doing it.',[
+ ['I think better when I’m moving. Two things I’d been stuck on all week came loose before I’d reached the bridge, and I wasn’t even trying to think about them.\n\nIt isn’t really the exercise. It’s that there’s nothing to answer. No screen, nobody waiting on me, and my hands have nothing to do. My head seems to need about ten minutes of that before it stops replaying things and starts making new ones.\n\nWhich makes me wonder how much of what I call being stuck is just never having those ten minutes.',[
+   ['Try it on purpose: take one question with me tomorrow and see what comes back.'],
+   ['Same thing happens in the shower, and when I’m washing up. Boring hands, free head.'],
+   ['Meetings are the exact opposite of this.',[['Could one of them be a walk?'],['Or could I just decline the Tuesday one.']]]]],
+ ['I stopped in winter. It was dark and wet, so that was fair enough. But then it was spring and I never started again. The reason went away and the habit stayed.',[
+   ['What else am I still not doing because of a winter that ended?'],
+   ['Going the other way: which good habits are only there because nothing has knocked them out yet?']]],
+ ['The bakery on the corner has gone. I must have passed the empty shop on the bus for months and not once seen it.']]);
+let open=root,all=false;
+const first=n=>n.text.trim().split(/\n|(?<=[.?!])\s/)[0]||'Empty thought';
+const fit=t=>{t.style.height='0';t.style.height=t.scrollHeight+'px'};
+const path=n=>n?[...path(n.parent),n]:[];
+const esc=s=>s.replace(/[&<>"]/g,c=>'&#'+c.charCodeAt()+';');
+const line=(n,d,cls)=>`<button class="line ${cls}" data-open="${n.id}" style="padding-left:${d*26}px">${Array.from({length:d},(_,i)=>`<u style="left:${i*26+4}px"></u>`).join('')}<span class="o"></span><span class="t">${esc(first(n))}</span></button>`;
+const box=(n,hint)=>`<textarea rows="1" data-id="${n.id}" aria-label="${hint}" placeholder="${hint}" spellcheck="false">${esc(n.text)}</textarea>`;
+function draw(focus){
+  const p=path(open);
+  if(all){let h='';(function walk(n,d){h+=line(n,d,n==open?'on up':p.includes(n)?'up':'');n.kids.forEach(k=>walk(k,d+1))})(root,0);page.innerHTML=h}
+  else{
+    // Above: where this came from, a line each, with the thoughts beside it. Then this one, open. Then what it led to.
+    const up=open.parent?p.slice(0,-1).map((n,i)=>line(n,i,'up')).join('')+open.parent.kids.map(k=>line(k,p.length-1,k==open?'on':'')).join(''):'';
+    page.innerHTML=up+`<div class="open ${up?'':'top'}">${box(open,'What happened?')}</div><div class="stem"></div><div class="side">`
+      +open.kids.map(k=>`<div class="th"><div class="clip">${box(k,'A thought')}</div><button class="go" data-open="${k.id}">${k.kids.length?`Open, <b>led to ${k.kids.length} more</b>`:'Open'}</button></div>`).join('')
+      +`</div><button class="add" data-add="${open.id}">+ ${open.kids.length?'Another thought':'What did that make you think of?'}</button>`;
+  }
+  page.querySelectorAll('textarea').forEach(fit);long();
+  $('#tree').setAttribute('aria-pressed',all);
+  const t=focus&&$(`[data-id=${focus.id}]`);
+  if(t){t.focus({preventScroll:true});t.setSelectionRange(t.value.length,t.value.length);t.scrollIntoView({block:'nearest',inline:'nearest'})}
+}
+const long=()=>page.querySelectorAll('.th').forEach(e=>{const c=$('.clip',e);e.classList.toggle('long',$('textarea',c).offsetHeight>parseFloat(getComputedStyle(e).lineHeight)*9+2)});
+const go=n=>{tidy();open=n;all=false;draw();page.scrollTop=0};
+const tidy=keep=>Object.values(N).forEach(n=>{if(n!=keep&&n!=open&&n.parent&&!n.text.trim()&&!n.kids.length){n.parent.kids=n.parent.kids.filter(k=>k!=n);delete N[n.id]}});
+const add=(parent,after)=>{tidy();const n=make('',[],parent),i=after?parent.kids.indexOf(after)+1:parent.kids.length;parent.kids.splice(i||parent.kids.length,0,n);draw(n)};
+page.addEventListener('input',e=>{N[e.target.dataset.id].text=e.target.value;fit(e.target);long()});
+page.addEventListener('click',e=>{const o=e.target.closest('[data-open]'),a=e.target.closest('[data-add]');if(o)go(N[o.dataset.open]);else if(a)add(N[a.dataset.add])});
+page.addEventListener('focusin',e=>{if(e.target.dataset.id)fit(e.target)});
+document.addEventListener('keydown',e=>{const n=N[e.target.dataset?.id];
+  if(e.key=='Enter'&&(e.ctrlKey||e.metaKey)&&n){e.preventDefault();if(n==open)add(open);else if(n.text.trim())add(n.parent,n)}
+  else if(e.key=='Escape'){e.preventDefault();if(all){all=false;draw()}else if(open.parent)go(open.parent)}});
+$('#tree').onclick=()=>{tidy();all=!all;draw()};
+let w=0;new ResizeObserver(([r])=>{if(r.contentRect.width!=w){w=r.contentRect.width;page.querySelectorAll('textarea').forEach(fit);long()}}).observe(page);
+draw();
+</script>
+</html>

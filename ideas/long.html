@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>What led to what, with a lot of text</title>
+<style>
+:root{--w-ink:var(--foreground,CanvasText);--w-soft:var(--muted-foreground,GrayText);--w-bg:var(--background,Canvas);
+--w-line:color-mix(in srgb,var(--w-ink) 32%,transparent);--w-a:light-dark(#b0481c,#f2a07b);--col:275px;--main:440px;--gap:48px;--row:26px;--pad:11px;--mid:24px}
+html:not([class]){color-scheme:light dark}
+*{box-sizing:border-box}
+body{margin:0;color:var(--w-ink);font:13px/1.45 var(--font-sans,system-ui,sans-serif)}
+main{height:740px;display:grid;grid-template-rows:auto 1fr;border:1px solid var(--w-line);border-radius:14px;overflow:hidden}
+header{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:10px 12px 10px 20px;border-bottom:1px solid var(--w-line);color:var(--w-soft)}
+kbd{font:inherit;color:var(--w-ink)}
+.seg{flex:none;display:flex;gap:2px;padding:2px;border-radius:9px;background:color-mix(in srgb,var(--w-ink) 7%,transparent)}
+.seg button{font:inherit;color:var(--w-soft);background:none;border:0;border-radius:7px;padding:5px 12px;cursor:pointer;white-space:nowrap}
+.seg button[aria-checked=true]{background:var(--w-bg);color:var(--w-ink)}
+.seg button:focus-visible{outline:2px solid var(--w-ink)}
+@media(max-width:900px){:root{--main:340px}}
+.page{position:relative;overflow:auto;padding:20px 40px 120px 20px;font:17px/var(--row) Literata,Georgia,serif}
+.node{position:relative;display:flex;width:max-content}
+.node+.node{margin-top:14px}
+.para>.cell{width:var(--main)}
+/* At rest every thought is its first line, in the same type. The entry itself is always in full. */
+.shut>.cell .text textarea{white-space:nowrap;height:var(--row)!important;-webkit-mask:linear-gradient(90deg,#000 91%,#0000);mask:linear-gradient(90deg,#000 91%,#0000);cursor:pointer}
+.fold .node+.node{margin-top:8px}.fold .para+.para{margin-top:10px}
+.fold .kids .text{padding-top:5px;padding-bottom:5px}
+.fold .kids .node{--mid:18px}
+.fold .para>.kids{margin-top:6px}
+.me>.cell .text{z-index:3}.fold .kids .me>.cell .text{padding-bottom:18px}
+.cell{width:var(--col);flex:none;align-self:flex-start}
+/* One block is one thought, however many paragraphs it has. It stays beside what it led to while you scroll. */
+.text{position:sticky;top:0;padding:var(--pad) 14px;border-radius:10px;background:color-mix(in srgb,var(--w-ink) 7%,var(--w-bg))}
+.text textarea{transition:opacity .2s}
+textarea{display:block;width:100%;border:0;outline:0;padding:0;margin:0;resize:none;overflow:hidden;background:none;color:inherit;font:inherit}
+textarea::placeholder{color:var(--w-soft);opacity:1}
+.kids{position:relative;align-self:flex-start;margin-left:var(--gap)}
+/* One line out of a thought, then one line into each thought it led to. */
+.kids:before{content:"";position:absolute;left:-24px;top:calc(var(--top,24px) - 1px);height:var(--rail,0);width:2px;background:var(--w-line)}
+.has>.cell .text:after{content:"";position:absolute;left:100%;width:24px;top:calc(var(--mid) - 1px);height:2px;background:var(--w-line)}
+.kids>.node:before{content:"";position:absolute;left:-24px;width:24px;top:calc(var(--mid) - 1px);height:2px;background:var(--w-line)}
+.lit>.kids:before,.lit>.cell .text:after,.kids>.lit:before{background:var(--w-a)!important}
+.some .text textarea{opacity:.4}
+.some .in>.cell .text textarea{opacity:1}
+.me>.cell .text{box-shadow:0 0 0 2px var(--w-a)}
+.add{position:absolute;font:13px/20px var(--font-sans,system-ui,sans-serif);color:var(--w-soft);background:var(--w-bg);border:1px solid var(--w-line);border-radius:20px;padding:1px 10px;cursor:pointer;opacity:0;pointer-events:none;white-space:nowrap;z-index:2}
+.me>.cell .add{opacity:1;pointer-events:auto}
+.add:hover,.add:focus-visible{color:var(--w-ink);border-color:var(--w-ink);outline:0}
+.add.to{left:12px;top:calc(100% - 11px)}
+.add.by{left:108px;top:calc(100% - 11px)}
+@media(max-width:520px){:root{--col:235px;--main:290px}.hint{display:none}.page{padding-left:14px}header{padding:10px 14px}}
+</style>
+<main>
+<header><span class="hint">Click a thought to open it. <kbd>Tab</kbd> adds one it led to, <kbd>Ctrl+Enter</kbd> adds one beside it, <kbd>Esc</kbd> folds it.</span><div class="seg" role="radiogroup" aria-label="Thoughts"><button role="radio">First lines</button><button role="radio">In full</button></div></header>
+<div class="page"></div>
+</main>
+<script>
+const $=(s,r=document)=>r.querySelector(s),page=$('.page');let seq=0;const N={};
+const make=(text,kids=[],parent=null)=>{const n={id:'n'+seq++,text,parent};N[n.id]=n;n.kids=kids.map(([t,k])=>make(t,k,n));return n};
+const root=make('',[
+ ['Walked to work the long way today instead of taking the bus. It only adds twenty minutes, and I got in feeling like I’d already had a morning. I used to do this every day and I want to know why I ever stopped.',[
+   ['I stopped in winter, which was fair enough. But then it was spring and I never started again. The reason went away and the habit stayed.',[
+     ['What else am I still not doing because of a winter that ended?',[['Cooking on Sundays.'],['Calling people instead of texting them.'],['Reading before bed.']]],
+     ['Which good habits have I only kept because nothing has knocked them out yet?']]],
+   ['Twenty minutes is nothing. I lose more than that looking at my phone before I get up.'],
+   ['I could leave my bus pass at home.']]],
+ ['It was one of those mornings where everything is wet but it isn’t raining. The river was high and brown and moving fast, and there was nobody on the path except a man with two dogs who said good morning as if we did this every day.',[
+   ['Nobody has said good morning to me on the bus in four years.']]],
+ ['Somewhere around the bridge I noticed I’d solved the thing with the report. I hadn’t been thinking about it. I’d been looking at the water. It just turned up, whole, as if someone had handed it to me, and I had to stop and type it into my phone before it went.',[
+   ['I think better when I’m moving. It isn’t really the exercise. It’s that there’s nothing to answer.\n\nMy head seems to need about ten minutes of that before it stops replaying things and starts making new ones. Which makes me wonder how much of what I call being stuck is just never having those ten minutes.',[
+     ['Try it on purpose: take one question with me tomorrow and see what comes back.',[['Start with whether to move desks.'],['Don’t check on it. That’s the whole point.']]],
+     ['Same thing happens in the shower, and when I’m washing up. Boring hands, free head.'],
+     ['Meetings are the exact opposite of this.',[['Could one of them be a walk?'],['Or I could just decline the Tuesday one.',[['Say it’s an experiment. Nobody argues with an experiment.']]]]]]],
+   ['Carry a notebook. The phone nearly lost it, because there were six notifications in the way.'],
+   ['I should tell Sam, who has been saying this for years.',[['Ask how it’s going with the new place, too.']]]]],
+ ['The bakery on the corner has gone. The sign is still up but the window is papered over, and the paper has already faded. I must have passed it on the bus for months and not once seen it.',[
+   ['How long had it been shut? Long enough for paper to fade.'],
+   ['That was where we went the morning I got the job.',[['I don’t have a single photo of it.'],['I remember the order, though. Two coffees and the thing with pears.']]],
+   ['What else on that road has changed that I’ve been driven past?']]],
+ ['Got in at ten to nine. People were surprised to see me without headphones. I made a proper coffee and wrote the first page of the report before anyone asked me for anything, which I don’t think has happened since spring.',[
+   ['First hour with no messages: make that a rule, not luck.',[['Block it in the calendar.'],['Tell the team, so it isn’t rude.']]],
+   ['I felt like myself. That’s the actual headline of today.']]],
+ ['The afternoon was the usual. Three calls, one of which could have been a sentence. I noticed I was tired in a better way than normal, in my legs and not behind my eyes.'],
+ ['Took the bus home because it really was raining by then. Sat upstairs at the front. It was nice, honestly. I don’t want to turn walking into another thing I can fail at.',[
+   ['I do that with everything. One good day and I’ve made a rule out of it.',[['Running, 2023.'],['The language app.'],['This journal, twice.']]],
+   ['So no target. Just leave the house at ten past eight and see.']]]]);
+let folded=true,me=null;
+const esc=s=>s.replace(/[&<>"]/g,c=>'&#'+c.charCodeAt()+';');
+const para=n=>n.parent==root;
+const html=n=>`<div class="node ${n.kids.length?'has':''} ${para(n)?'para':''}" id="${n.id}"><div class="cell"><div class="text"><textarea rows="1" data-id="${n.id}" tabindex="${para(n)?0:-1}" spellcheck="false" aria-label="${para(n)?'Entry':'Thought that came from: '+esc(n.parent.text.slice(0,60))}" placeholder="${para(n)?'What happened?':'A thought'}">${esc(n.text)}</textarea><button class="add to" tabindex="-1" data-to="${n.id}">+ Led to…</button>${!para(n)?`<button class="add by" tabindex="-1" data-by="${n.id}">+ Beside</button>`:''}</div></div>${n.kids.length?`<div class="kids">${n.kids.map(html).join('')}</div>`:''}</div>`;
+// A thought taller than the window sticks by its end, so all of it can still be read.
+const stick=t=>{const x=t.closest('.text');x.style.top=Math.min(0,page.clientHeight-x.offsetHeight-40)+'px'};
+const fit=t=>{t.style.height='0';t.style.height=t.scrollHeight+'px';stick(t)};
+// The line down the side runs from the first thought to the last, and the parent's block never slides past the last one.
+const wire=()=>[...page.querySelectorAll('.has')].reverse().forEach(e=>{const kids=e.lastElementChild,d=kids.lastElementChild.offsetTop,cell=e.firstElementChild;const top=folded?18:24;kids.style.setProperty('--top',top+'px');kids.style.setProperty('--rail',d+2+'px');const h=cell.firstElementChild.offsetHeight;cell.style.height=Math.max(h,Math.min(d+h,kids.offsetHeight))+'px'});
+// Moves are shown, and whatever was clicked stays under the pointer.
+function settle(change,hold){
+  const texts=()=>[...page.querySelectorAll('.text')],top=e=>e.getBoundingClientRect().top,was=new Map(texts().map(e=>[e.parentNode.parentNode.id,top(e)]));
+  const at=hold&&was.get(hold.id);change();
+  if(at!=null&&$('#'+hold.id))page.scrollTop+=top($('#'+hold.id+'>.cell>.text'))-at;
+  if(!matchMedia('(prefers-reduced-motion:reduce)').matches)texts().forEach(e=>{const o=was.get(e.parentNode.parentNode.id),d=o-top(e);if(o!=null&&Math.abs(d)>1&&Math.abs(d)<1500)e.animate([{transform:`translateY(${d}px)`},{transform:'none'}],{duration:220,easing:'cubic-bezier(.3,.7,.2,1)'})});
+}
+const ups=n=>{const a=[];for(let p=n;p&&p!=root;p=p.parent)a.push(p);return a};
+function mark(){
+  page.classList.toggle('fold',folded);page.classList.toggle('some',!!me);
+  const up=me?ups(me):[],open=new Set([...up,...(me?.kids||[])]);
+  page.querySelectorAll('.node').forEach(e=>{const n=N[e.id];e.classList.remove('lit','in','me');e.classList.toggle('shut',folded&&!para(n)&&!open.has(n))});
+  if(me){$('#'+me.id).classList.add('me');up.forEach(p=>$('#'+p.id).classList.add('in','lit'));(function down(k){$('#'+k.id).classList.add('in','lit');k.kids.forEach(down)})(me)}
+  page.querySelectorAll('textarea').forEach(t=>{if(t.closest('.node').classList.contains('shut'))t.scrollTop=t.scrollLeft=0;fit(t)});wire();
+}
+const light=n=>{if(n!=me)settle(()=>{me=n;mark()},n||me)};
+function draw(focus,caret){
+  settle(()=>{const x=page.scrollLeft,y=page.scrollTop;page.innerHTML=root.kids.map(html).join('');me=focus||null;mark();page.scrollTo(x,y)});
+  const t=focus&&$(`[data-id=${focus.id}]`);
+  if(t){t.focus({preventScroll:true});const c=caret??t.value.length;t.setSelectionRange(c,c);t.closest('.text').scrollIntoView({block:'nearest',inline:'nearest',behavior:'smooth'})}
+}
+const blank=n=>n!=root&&!n.text.trim()&&!n.kids.length;
+const drop=n=>{n.parent.kids=n.parent.kids.filter(k=>k!=n);delete N[n.id]};
+const sweep=()=>Object.values(N).filter(n=>blank(n)&&!(para(n)&&root.kids.length==1)).forEach(drop);
+const to=n=>{if(blank(n))return;sweep();const k=make('',[],n);n.kids.push(k);draw(k)};
+const by=n=>{if(para(n))return to(n);if(blank(n))return;sweep();const k=make('',[],n.parent);n.parent.kids.splice(n.parent.kids.indexOf(n)+1,0,k);draw(k)};
+page.addEventListener('input',e=>{N[e.target.dataset.id].text=e.target.value;fit(e.target);wire()});
+page.addEventListener('focusin',e=>{const n=N[e.target.dataset.id];if(n)light(n)});
+page.addEventListener('pointerdown',e=>{if(e.target.closest('.add'))e.preventDefault();else if(!e.target.closest('textarea'))let_go()});
+page.addEventListener('click',e=>{const b=e.target.closest('.add');if(b)b.dataset.to?to(N[b.dataset.to]):by(N[b.dataset.by])});
+const let_go=()=>{document.activeElement?.blur();if(Object.values(N).some(blank)){sweep();draw()}else light(null)};
+page.addEventListener('keydown',e=>{const n=N[e.target.dataset.id];if(!n)return;
+  if(e.key=='Tab'&&!e.shiftKey){e.preventDefault();to(n)}
+  else if(e.key=='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();by(n)}
+  else if(e.key=='Enter'&&!e.shiftKey&&para(n)){ // The entry is one text: Enter starts its next paragraph.
+    e.preventDefault();const t=e.target,k=make(n.text.slice(t.selectionEnd),[],root);n.text=n.text.slice(0,t.selectionStart);
+    root.kids.splice(root.kids.indexOf(n)+1,0,k);draw(k,0)}
+  else if(e.key=='Backspace'&&para(n)&&!e.target.selectionEnd&&root.kids[0]!=n){
+    e.preventDefault();const p=root.kids[root.kids.indexOf(n)-1],at=p.text.length;p.text+=(/[.?!…”]$/.test(p.text)&&/^\S/.test(n.text)?' ':'')+n.text;n.kids.forEach(k=>{k.parent=p;p.kids.push(k)});n.kids=[];drop(n);draw(p,at)}
+  else if(e.key=='Backspace'&&!para(n)&&blank(n)){e.preventDefault();const p=n.parent;drop(n);draw(p)}
+  else if(e.key=='Escape'){e.preventDefault();let_go()}});
+let w=0;new ResizeObserver(([r])=>{if(r.contentRect.width!=w){w=r.contentRect.width;mark()}}).observe(page);
+const seg=document.querySelectorAll('.seg button'),show=()=>seg.forEach((b,i)=>b.setAttribute('aria-checked',folded==!i));
+seg.forEach((b,i)=>b.onclick=()=>{settle(()=>{folded=!i;mark()},me);show()});show();
+draw();
+</script>
+</html>

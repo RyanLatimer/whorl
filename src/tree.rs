@@ -1,0 +1,643 @@
+//! One day of the journal: paragraphs, and the thoughts each one set off.
+//!
+//! On disk a day is ordinary Markdown. A paragraph's thoughts are the list under it, and what a
+//! thought led to is the list nested under that:
+//!
+//! ```text
+//! Walked to work the long way today.
+//!
+//! - I stopped in winter, which was fair enough.
+//!   - What else am I still not doing?
+//! - Twenty minutes is nothing.
+//! ```
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+use rune::{Block, MarkRange, TextEdit};
+
+use crate::format::{self, Anchor};
+
+pub type Id = u32;
+/// Holds the paragraphs. It has no text of its own and is never shown.
+pub const ROOT: Id = 0;
+
+#[derive(Clone)]
+pub struct Node {
+    pub parent: Id,
+    pub kids: Vec<Id>,
+    pub body: TextEdit,
+}
+
+impl Node {
+    pub fn is_blank(&self) -> bool {
+        self.body.text.trim().is_empty() && !self.body.blocks().contains(&Block::Rule)
+    }
+
+    /// What a folded thought shows.
+    pub fn first_line(&self) -> &str {
+        self.body.text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("")
+    }
+}
+
+#[derive(Clone)]
+pub struct Tree {
+    nodes: BTreeMap<Id, Node>,
+    next: Id,
+}
+
+impl Default for Tree {
+    fn default() -> Tree {
+        let mut t = Tree::empty();
+        t.add(ROOT, 0, blank());
+        t
+    }
+}
+
+pub fn blank() -> TextEdit {
+    TextEdit::default().rich()
+}
+
+impl std::ops::Index<Id> for Tree {
+    type Output = Node;
+    fn index(&self, id: Id) -> &Node {
+        &self.nodes[&id]
+    }
+}
+
+impl Tree {
+    fn empty() -> Tree {
+        let root = Node { parent: ROOT, kids: vec![], body: TextEdit::default() };
+        Tree { nodes: BTreeMap::from([(ROOT, root)]), next: 1 }
+    }
+
+    pub fn has(&self, id: Id) -> bool {
+        self.nodes.contains_key(&id)
+    }
+
+    pub fn body(&mut self, id: Id) -> Option<&mut TextEdit> {
+        self.nodes.get_mut(&id).map(|n| &mut n.body)
+    }
+
+    fn node(&mut self, id: Id) -> &mut Node {
+        self.nodes.get_mut(&id).expect("a node in the tree")
+    }
+
+    pub fn paragraphs(&self) -> &[Id] {
+        &self[ROOT].kids
+    }
+
+    pub fn is_paragraph(&self, id: Id) -> bool {
+        id != ROOT && self[id].parent == ROOT
+    }
+
+    /// Everything in reading order: a paragraph, its thoughts and what they led to, then the next.
+    pub fn order(&self) -> Vec<Id> {
+        self.under(ROOT)
+    }
+
+    /// Everything that came from `id`, in reading order.
+    pub fn under(&self, id: Id) -> Vec<Id> {
+        let mut out = Vec::new();
+        let mut stack: Vec<Id> = self[id].kids.iter().rev().copied().collect();
+        while let Some(id) = stack.pop() {
+            out.push(id);
+            stack.extend(self[id].kids.iter().rev());
+        }
+        out
+    }
+
+    /// `id` and everything it came from, paragraph first.
+    pub fn chain(&self, id: Id) -> Vec<Id> {
+        let mut out = vec![];
+        let mut at = id;
+        while at != ROOT {
+            out.insert(0, at);
+            at = self[at].parent;
+        }
+        out
+    }
+
+    pub fn place(&self, id: Id) -> usize {
+        self[self[id].parent].kids.iter().position(|&k| k == id).expect("a child of its parent")
+    }
+
+    pub fn before(&self, id: Id) -> Option<Id> {
+        Some(self[self[id].parent].kids[self.place(id).checked_sub(1)?])
+    }
+
+    pub fn after(&self, id: Id) -> Option<Id> {
+        self[self[id].parent].kids.get(self.place(id) + 1).copied()
+    }
+
+    /// A blank block with nothing under it, which is only there because someone is about to type.
+    pub fn is_stray(&self, id: Id) -> bool {
+        id != ROOT && self[id].is_blank() && self[id].kids.is_empty() && self.order().len() > 1
+    }
+
+    pub fn is_blank(&self) -> bool {
+        self.order().iter().all(|&id| self[id].is_blank())
+    }
+
+    pub fn title(&self) -> &str {
+        self.order().iter().map(|&id| self[id].first_line()).find(|l| !l.is_empty()).unwrap_or("")
+    }
+
+    // ---- changes ----
+
+    pub fn add(&mut self, parent: Id, at: usize, body: TextEdit) -> Id {
+        let id = self.next;
+        self.next += 1;
+        self.nodes.insert(id, Node { parent, kids: vec![], body });
+        let kids = &mut self.node(parent).kids;
+        kids.insert(at.min(kids.len()), id);
+        id
+    }
+
+    /// Moves `id`, with everything under it, to be child `at` of `parent`.
+    pub fn shift(&mut self, id: Id, parent: Id, at: usize) {
+        if id == ROOT || parent == id || self.under(id).contains(&parent) {
+            return;
+        }
+        let from = self[id].parent;
+        self.node(from).kids.retain(|&k| k != id);
+        let kids = &mut self.node(parent).kids;
+        kids.insert(at.min(kids.len()), id);
+        self.node(id).parent = parent;
+        if from != parent && parent != ROOT {
+            // Headings belong to the entry. A thought is only ever its words.
+            self.node(id).body.set_blocks_plain();
+        }
+    }
+
+    /// Takes out `id` and everything under it. The day always keeps somewhere to type.
+    pub fn remove(&mut self, id: Id) {
+        if id == ROOT {
+            return;
+        }
+        for k in self.under(id) {
+            self.nodes.remove(&k);
+        }
+        let parent = self[id].parent;
+        self.node(parent).kids.retain(|&k| k != id);
+        self.nodes.remove(&id);
+        if self.paragraphs().is_empty() {
+            self.add(ROOT, 0, blank());
+        }
+    }
+
+    /// Makes `id` a neighbour of what it came from. A thought that came straight from a paragraph
+    /// becomes the next paragraph.
+    pub fn outdent(&mut self, id: Id) -> bool {
+        let parent = self[id].parent;
+        if parent == ROOT {
+            return false;
+        }
+        let (above, at) = (self[parent].parent, self.place(parent) + 1);
+        self.shift(id, above, at);
+        true
+    }
+
+    /// Makes `id` something that the block before it led to.
+    pub fn indent(&mut self, id: Id) -> bool {
+        let Some(before) = self.before(id) else { return false };
+        self.shift(id, before, usize::MAX);
+        true
+    }
+
+    /// Moves `id` one place up or down, into the neighbouring block's thoughts at the end of its own.
+    pub fn nudge(&mut self, id: Id, down: bool) -> bool {
+        let (parent, at) = (self[id].parent, self.place(id));
+        if down && self.after(id).is_some() {
+            self.shift(id, parent, at + 1);
+        } else if !down && at > 0 {
+            self.shift(id, parent, at - 1);
+        } else {
+            if parent == ROOT {
+                return false;
+            }
+            let next = if down { self.after(parent) } else { self.before(parent) };
+            let Some(next) = next else { return false };
+            self.shift(id, next, if down { 0 } else { usize::MAX });
+        }
+        true
+    }
+
+    /// Breaks `id` in two at its selection. What it led to stays with the first part.
+    pub fn split(&mut self, id: Id) -> Id {
+        let (a, b) = self[id].body.range();
+        let len = self[id].body.text.len();
+        let (head, tail) = (slice(&self[id].body, 0..a), slice(&self[id].body, b..len));
+        self.node(id).body = head;
+        let (parent, at) = (self[id].parent, self.place(id) + 1);
+        let new = self.add(parent, at, tail);
+        self.node(new).body.set_caret(0);
+        new
+    }
+
+    /// Adds `id` to the end of the block before it, along with everything it led to.
+    pub fn join(&mut self, id: Id) -> Option<Id> {
+        let into = self.before(id)?;
+        let kids = std::mem::take(&mut self.node(id).kids);
+        for &k in &kids {
+            self.node(k).parent = into;
+        }
+        self.node(into).kids.extend(kids);
+        let tail = self[id].body.clone();
+        let body = &mut self.node(into).body;
+        let at = body.text.len();
+        // Two sentences need a space between them; a word that was split doesn't.
+        let gap = body.text.ends_with(['.', '?', '!', '…', '”']) && tail.text.starts_with(|c: char| !c.is_whitespace());
+        *body = glue(body, &tail, if gap { " " } else { "" });
+        body.set_caret(at);
+        self.remove(id);
+        Some(into)
+    }
+
+    /// Pasted text can bring line breaks into a paragraph. Each line becomes its own, so a
+    /// paragraph is always one block. Gives the last of them when there was something to break.
+    pub fn settle(&mut self, id: Id) -> Option<Id> {
+        if !self.is_paragraph(id) {
+            return None;
+        }
+        let mut last = None;
+        let mut id = id;
+        while let Some(cut) = hard_break(&self[id].body) {
+            let caret = self[id].body.focus;
+            self.node(id).body.set_selection(cut, cut + 1);
+            let new = self.split(id);
+            self.node(new).body.set_caret(caret.saturating_sub(cut + 1));
+            (id, last) = (new, Some(new));
+        }
+        last
+    }
+
+    // ---- files ----
+
+    pub fn parse(source: &str) -> Tree {
+        let source = source.strip_prefix('\u{feff}').unwrap_or(source).replace("\r\n", "\n").replace('\t', "    ");
+        if is_strands(&source) {
+            return Tree::from_strands(&source);
+        }
+        let mut t = Tree::empty();
+        // The open items, outermost first, with the column their text starts in.
+        let mut open: Vec<(usize, Id)> = vec![];
+        let mut chunk: Vec<String> = vec![];
+        // Where the chunk being read goes: under the last of `open` as a new item, or on to it.
+        let mut to: Option<Id> = None;
+        let mut fence: Option<usize> = None;
+        let mut gap = false;
+        let flush = |t: &mut Tree, chunk: &mut Vec<String>, to: Option<Id>| {
+            while chunk.last().is_some_and(|l| l.trim().is_empty()) {
+                chunk.pop();
+            }
+            if chunk.is_empty() {
+                return;
+            }
+            let lines: Vec<&str> = chunk.iter().map(String::as_str).collect();
+            let mut body = format::parse_body(&lines);
+            match to {
+                Some(id) => {
+                    body.set_blocks_plain();
+                    t.node(id).body = body;
+                }
+                None => {
+                    // A list is always thoughts, so one inside a paragraph was only punctuation.
+                    if body.blocks().iter().any(|b| matches!(b, Block::Bullet(_))) {
+                        body.set_blocks_plain();
+                    }
+                    let id = t.add(ROOT, usize::MAX, body);
+                    t.settle(id);
+                }
+            }
+            chunk.clear();
+        };
+        for line in source.lines() {
+            let indent = line.len() - line.trim_start_matches(' ').len();
+            let text = &line[indent..];
+            if let Some(ticks) = fence {
+                let cut = open.last().map_or(0, |o| o.0).min(indent);
+                let inner = &line[cut..];
+                chunk.push(inner.to_owned());
+                if format::closes_fence(inner, ticks) {
+                    fence = None;
+                }
+                continue;
+            }
+            if text.is_empty() {
+                gap = true;
+                if to.is_some() {
+                    chunk.push(String::new());
+                } else {
+                    flush(&mut t, &mut chunk, to);
+                }
+                continue;
+            }
+            let item = ["- ", "* ", "+ "].iter().find_map(|m| text.strip_prefix(m)).or((text == "-").then_some(""));
+            if let Some(rest) = item {
+                flush(&mut t, &mut chunk, to);
+                while open.last().is_some_and(|o| indent < o.0) {
+                    open.pop();
+                }
+                let parent = match open.last() {
+                    Some(o) => o.1,
+                    None => match t.paragraphs().last() {
+                        Some(&p) => p,
+                        None => t.add(ROOT, 0, blank()),
+                    },
+                };
+                let id = t.add(parent, usize::MAX, blank());
+                open.push((indent + 2, id));
+                to = Some(id);
+                chunk.push(rest.trim_start().to_owned());
+                fence = format::fence_len(rest);
+                gap = false;
+                continue;
+            }
+            // Text out at the margin after a blank line is the entry carrying on.
+            if to.is_some() && gap && indent < 2 {
+                flush(&mut t, &mut chunk, to);
+                open.clear();
+                to = None;
+            }
+            let heading = to.is_none() && text.starts_with('#');
+            if heading {
+                flush(&mut t, &mut chunk, to);
+            }
+            let cut = open.last().map_or(0, |o| o.0).min(indent);
+            let inner = if to.is_some() { &line[cut..] } else { line };
+            fence = format::fence_len(inner);
+            chunk.push(inner.to_owned());
+            if heading {
+                flush(&mut t, &mut chunk, to);
+            }
+            gap = false;
+        }
+        flush(&mut t, &mut chunk, to);
+        if t.paragraphs().is_empty() {
+            t.add(ROOT, 0, blank());
+        }
+        t
+    }
+
+    /// The day as a file. Blocks left empty are dropped, unless something came from them.
+    pub fn source(&self) -> String {
+        let mut out = String::new();
+        for &p in self.paragraphs() {
+            let thoughts = self.written(p);
+            if self[p].is_blank() && thoughts.is_empty() {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(&block(&self[p].body));
+            for (i, &k) in thoughts.iter().enumerate() {
+                out.push_str(if i == 0 { "\n\n" } else { "\n" });
+                self.write_thought(k, 0, &mut out);
+            }
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out
+    }
+
+    fn written(&self, id: Id) -> Vec<Id> {
+        self[id].kids.iter().copied().filter(|&k| !self[k].is_blank() || !self.written(k).is_empty()).collect()
+    }
+
+    fn write_thought(&self, id: Id, depth: usize, out: &mut String) {
+        let pad = "  ".repeat(depth);
+        for (i, line) in block(&self[id].body).split('\n').enumerate() {
+            match (i, line.is_empty()) {
+                (0, _) => out.push_str(&format!("{pad}- {line}")),
+                (_, true) => out.push('\n'),
+                _ => out.push_str(&format!("\n{pad}  {line}")),
+            }
+        }
+        for k in self.written(id) {
+            out.push('\n');
+            self.write_thought(k, depth + 1, out);
+        }
+    }
+
+    /// Reads a file from when tangents were separate strands. Each becomes a thought under the
+    /// paragraph, or the thought, whose words it left from.
+    fn from_strands(source: &str) -> Tree {
+        let strands = format::parse(source);
+        let mut t = Tree::empty();
+        let mut done = vec![false; strands.len()];
+        for root in 0..strands.len() {
+            let mut queue = vec![(root, ROOT)];
+            while let Some((i, under)) = queue.pop() {
+                if std::mem::replace(&mut done[i], true) {
+                    continue;
+                }
+                let s = &strands[i];
+                let mut at = under;
+                for (n, line) in s.body.paragraphs().into_iter().enumerate() {
+                    let mut body = slice(&s.body, line.range.clone());
+                    let links: Vec<String> = body.marks().iter().filter_map(|m| m.mark.link_url()).map(str::to_owned).collect();
+                    let web = |m: &MarkRange| m.mark.link_url().is_none_or(|u| matches!(Anchor::of(u), Anchor::Web(_)));
+                    body.set_marks(body.marks().iter().filter(|m| web(m)).cloned().collect());
+                    if n == 0 && !s.title.is_empty() && !body.text.starts_with(&s.title) {
+                        body = glue(&TextEdit::new(s.title.clone()).rich(), &body, ". ");
+                    }
+                    // A tangent's later paragraphs stay part of the one thought.
+                    if under != ROOT && n > 0 {
+                        let whole = glue(&t[at].body, &body, "\n");
+                        t.node(at).body = whole;
+                    } else {
+                        at = t.add(under, usize::MAX, body);
+                    }
+                    for url in links {
+                        if let Anchor::Leave(id) = Anchor::of(&url)
+                            && let Some(k) = strands.iter().position(|s| s.id == id)
+                        {
+                            queue.insert(0, (k, at));
+                        }
+                    }
+                }
+            }
+        }
+        for id in t.order() {
+            if !t.is_paragraph(id) || matches!(t[id].body.blocks()[0], Block::Bullet(_)) {
+                t.node(id).body.set_blocks_plain();
+            }
+        }
+        if t.paragraphs().is_empty() {
+            t.add(ROOT, 0, blank());
+        }
+        t
+    }
+}
+
+/// Whether a file is from when tangents were separate strands.
+pub fn is_strands(source: &str) -> bool {
+    source.lines().any(|l| l.starts_with("~~ ") && !l[3..].contains("~~"))
+}
+
+fn block(body: &TextEdit) -> String {
+    let s = format::write_body(body);
+    if s.is_empty() { "\\".into() } else { s }
+}
+
+/// The first line break that starts a new paragraph, not a line of the same one.
+fn hard_break(body: &TextEdit) -> Option<usize> {
+    let lines = body.paragraphs();
+    let whole = |b: Block| matches!(b, Block::Code | Block::Numbered(_) | Block::Quote);
+    lines.windows(2).find(|w| !w[1].soft_break && !(whole(w[0].block) && w[0].block.same_kind(w[1].block))).map(|w| w[0].range.end)
+}
+
+/// `range` of some rich text, as its own.
+pub fn slice(e: &TextEdit, range: Range<usize>) -> TextEdit {
+    let marks = e.marks().iter().filter_map(|m| {
+        let (a, b) = (m.start.max(range.start), m.end.min(range.end));
+        (a < b).then(|| MarkRange::new(a - range.start..b - range.start, m.mark.clone()))
+    });
+    let (first, last) = (e.line_of_byte(range.start), e.line_of_byte(range.end));
+    let soft = e.soft_breaks().iter().filter(|&&l| l as usize > first && l as usize <= last).map(|l| l - first as u32).collect();
+    let mut out = TextEdit::from_parts(&e.text[range.clone()], marks.collect(), e.blocks()[first..=last].to_vec()).with_soft_breaks(soft);
+    out.clear_history();
+    out
+}
+
+fn glue(a: &TextEdit, b: &TextEdit, between: &str) -> TextEdit {
+    let at = a.text.len() + between.len();
+    let marks = a.marks().iter().cloned().chain(b.marks().iter().map(|m| MarkRange::new(m.start + at..m.end + at, m.mark.clone())));
+    let lines = a.blocks().len() as u32 - u32::from(!between.contains('\n'));
+    let mut blocks = a.blocks().to_vec();
+    blocks.extend(&b.blocks()[usize::from(!between.contains('\n'))..]);
+    let soft = a.soft_breaks().iter().copied().chain(b.soft_breaks().iter().map(|l| l + lines)).collect();
+    let mut out = TextEdit::from_parts(format!("{}{between}{}", a.text, b.text), marks.collect(), blocks).with_soft_breaks(soft);
+    out.clear_history();
+    out
+}
+
+trait Plain {
+    fn set_blocks_plain(&mut self);
+}
+
+impl Plain for TextEdit {
+    /// Drops headings and bullets, which a thought has no use for.
+    fn set_blocks_plain(&mut self) {
+        let plain = |b: &Block| match b {
+            Block::Heading(_) | Block::Bullet(_) => Block::Paragraph,
+            Block::Numbered(_) => Block::Numbered(0),
+            b => *b,
+        };
+        let blocks: Vec<Block> = self.blocks().iter().map(plain).collect();
+        if blocks != self.blocks() {
+            self.set_blocks(blocks);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `source` is already in the form Whorl writes, so a round trip leaves it alone.
+    #[track_caller]
+    fn stable(source: &str) -> Tree {
+        let t = Tree::parse(source);
+        assert_eq!(t.source(), source);
+        t
+    }
+
+    fn texts(t: &Tree) -> Vec<(usize, String)> {
+        t.order().into_iter().map(|id| (t.chain(id).len() - 1, t[id].body.text.clone())).collect()
+    }
+
+    #[test]
+    fn a_day_round_trips() {
+        let t = stable("One.\n\n- a\n  - b\n    - c\n  - d\n- e\n\nTwo with **bold**.\n\nThree.\n\n- f\n");
+        let shape: Vec<_> = texts(&t).into_iter().map(|(d, s)| format!("{d}{s}")).collect();
+        assert_eq!(shape, ["0One.", "1a", "2b", "3c", "2d", "1e", "0Two with bold.", "0Three.", "1f"]);
+    }
+
+    #[test]
+    fn long_thoughts_keep_their_paragraphs() {
+        let t = stable("One.\n\n- a\\\n  b\n\n  second\n  - kid\n\n    more\n- c\n\n# Head\n\n> said\n\n1. x\n2. y\n\n```\n- code\n\n# code\n```\n\n- from code\n");
+        assert_eq!(t[t.paragraphs()[0]].kids.len(), 2);
+        assert_eq!(t.paragraphs().len(), 5);
+    }
+
+    #[test]
+    fn blank_blocks_vanish_unless_something_came_from_them() {
+        let mut t = Tree::default();
+        assert_eq!(t.source(), "");
+        let p = t.paragraphs()[0];
+        let a = t.add(p, 0, blank());
+        assert_eq!(t.source(), "");
+        t.add(a, 0, TextEdit::new("b").rich());
+        assert_eq!(t.source(), "\\\n\n- \\\n  - b\n");
+        stable(&t.source());
+    }
+
+    #[test]
+    fn splitting_and_joining_undo_each_other() {
+        let mut t = Tree::parse("One **two** three.\n\n- a\n");
+        let before = t.source();
+        let p = t.paragraphs()[0];
+        t.body(p).unwrap().set_caret(6);
+        let new = t.split(p);
+        assert_eq!(t.source(), "One **tw**\n\n- a\n\n**o** three.\n");
+        assert_eq!(t.join(new), Some(p));
+        assert_eq!(t.source(), before);
+        assert_eq!(t[p].body.focus, 6);
+    }
+
+    #[test]
+    fn moving_keeps_everything_under_a_thought() {
+        let mut t = Tree::parse("One\n\n- a\n  - b\n- c\n\nTwo\n\n- d\n");
+        let find = |t: &Tree, s: &str| t.order().into_iter().find(|&i| t[i].body.text == s).unwrap();
+        let a = find(&t, "a");
+        assert!(t.nudge(a, true) && t.nudge(a, true));
+        assert_eq!(t.source(), "One\n\n- c\n\nTwo\n\n- a\n  - b\n- d\n");
+        assert!(t.outdent(a));
+        assert_eq!(t.source(), "One\n\n- c\n\nTwo\n\n- d\n\na\n\n- b\n");
+        assert!(t.indent(a) && !t.indent(find(&t, "One")));
+        assert_eq!(t.source(), "One\n\n- c\n\nTwo\n\n- d\n- a\n  - b\n");
+        let b = find(&t, "b");
+        t.shift(a, b, 0);
+        assert_eq!(t.source(), "One\n\n- c\n\nTwo\n\n- d\n- a\n  - b\n");
+    }
+
+    #[test]
+    fn pasted_lines_become_paragraphs() {
+        let mut t = Tree::default();
+        let p = t.paragraphs()[0];
+        t.body(p).unwrap().paste("one\ntwo\nthree");
+        let last = t.settle(p).unwrap();
+        assert_eq!(t.source(), "one\n\ntwo\n\nthree\n");
+        assert_eq!(t[last].body.focus, 5);
+    }
+
+    #[test]
+    fn old_files_open_with_their_tangents_as_thoughts() {
+        let t = Tree::parse("The [lamp](~a) was [lit](a~).\n\nNext.\n\n~~ a: Old lamp\n\nIt had [nine](~b) keepers.\n\nMore.\n\n~~ b\n\nDeep.\n\n~~ lost\n\nNobody.\n");
+        assert_eq!(t.source(), "The lamp was lit.\n\n- Old lamp. It had nine keepers.\n\n  More.\n  - Deep.\n\nNext.\n\nNobody.\n");
+    }
+
+    /// Hand-typed or damaged files may be read oddly, but nothing is lost after the first save.
+    #[test]
+    fn any_file_settles_after_one_save() {
+        let pieces = ["- ", "  ", "    ", "\n", "\n\n", "a", "b c", "# ", "> ", "1. ", "```\n", "\\", "*", "**", "é", "* ", "-", "\t", "~~ x", "---\n", "`"];
+        let mut seed = 11u64;
+        for _ in 0..30_000 {
+            let mut source = String::new();
+            for _ in 0..14 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                source.push_str(pieces[(seed >> 33) as usize % pieces.len()]);
+            }
+            let once = Tree::parse(&source).source();
+            assert_eq!(Tree::parse(&once).source(), once, "{source:?}");
+            let letters = |s: &str| s.chars().filter(|c| c.is_alphabetic()).collect::<String>();
+            if !source.contains("~~") && !source.contains("```") {
+                assert_eq!(letters(&once), letters(&source), "{source:?}");
+            }
+        }
+    }
+}

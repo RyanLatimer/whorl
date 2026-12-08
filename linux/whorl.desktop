@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Whorl
+Comment=A journal that shows which thought led to which
+Exec=whorl %f
+Icon=whorl
+Terminal=false
+Categories=Office;Utility;
+MimeType=text/x-whorl;
+StartupWMClass=whorl

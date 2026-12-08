@@ -1,0 +1,37 @@
+//! Whorl: a journal that shows which thought led to which.
+#![forbid(unsafe_code)]
+
+pub mod app;
+pub mod format;
+pub mod icons;
+pub mod journal;
+pub mod layout;
+pub mod theme;
+pub mod tree;
+pub mod typing;
+pub mod view;
+
+use app::{App, Page};
+
+/// The app, ready to run in a window or headless.
+pub fn program(init: fn() -> App) -> rune::App<App> {
+    let spec = rune::AppSpec::<App> {
+        min_size: Some((380.0, 420.0)),
+        fonts: view::FONTS,
+        families: ("Geist", "Geist Mono"),
+        poll: Some(app::poll),
+        ..rune::AppSpec::new("Whorl", (1360.0, 860.0), init, view::view)
+    };
+    let app = rune::App::new(spec);
+    let handle = app.handle();
+    app.color_scheme(rune::ColorScheme::System)
+        .on_key_capture(app::shortcut)
+        .on_focus(app::window_focus)
+        .on_close_request(app::close_request)
+        .on_open_files(|s, files, tx| {
+            if let Some(path) = files.first() {
+                s.go(Page::File(path.clone()), tx);
+            }
+        })
+        .on_ready(move |_| handle.update(|s, tx| s.arrive(tx)))
+}
