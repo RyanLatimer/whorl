@@ -22,6 +22,8 @@ The bakery on the corner has gone.
 
 Blocks can hold `**bold**`, `*italic*`, `~~strikethrough~~`, `<u>underline</u>`, `` `code` ``, links, `> ` quotes, `1. ` lists and fenced code. The entry can have `#` headings. A backslash at the end of a line breaks the line without ending the paragraph. A backslash on its own is an empty block that something came from. Anything else is kept as plain text.
 
+A table is a GitHub-style pipe table: a header row, a `| --- |` row, then the rows, with no blank line between them. Its rows are kept as they're written and drawn as a grid away from the caret. A footnote is `[^name]` where it's referred to, and `[^name]: text` on a paragraph of its own, which is drawn at the foot of the page. Maths is `$inline$` or `$$display$$` TeX, kept as written, with `$` closing on the same line and not before a digit, so prices stay text.
+
 When Whorl saves a page it rewrites the whole file in this style. The language after a code fence isn't kept.
 
 Files from before version 0.2, with `~~ id` headers, open with their tangents as thoughts. They're never changed: anything you write goes to a copy beside them.

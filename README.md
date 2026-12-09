@@ -38,6 +38,8 @@ That folder is a vault. Click its name at the bottom of the sidebar to open anot
 | Ctrl+Enter | Another thought below this one, or the next paragraph |
 | Ctrl+Enter on an empty thought | Step back out |
 | - or 1. and a space | A list. Tab at the start of an item nests it |
+| Enter in a table | Another row. On an empty row, out of the table |
+| Tab in a table | The next cell. Shift+Tab goes back |
 | Arrow keys | Move through the page |
 | Alt+arrow | Go from thought to thought |
 | Shift+Tab | Back to what this came from |
@@ -57,6 +59,8 @@ That folder is a vault. Click its name at the bottom of the sidebar to open anot
 Drag the edge of the sidebar, or the line between notes and days, to resize them. Double-click to put them back.
 
 On a Mac it's Cmd and Option instead of Ctrl and Alt. Right-click a page in the sidebar to rename, copy, find or delete it.
+
+Ctrl+K also inserts a table or a footnote. Tables, footnotes and `$maths$` are drawn as they read when the caret is elsewhere, and written as they're typed when it isn't: see [FORMAT.md](FORMAT.md).
 
 Search ignores case, accents and curly quotes, and forgives a typo when nothing else matches. Put quotes round words to find exactly those. It remembers what you chose for a search, for three weeks, in Whorl's own settings.
 

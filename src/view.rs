@@ -5,7 +5,10 @@ use rune::{
     Block, CaretStyle, Color, Cursor, Cx, Edge, El, HelpLook, Icon, RichStyle, ScrollSpec, Span, Spring, Transition, Tx, col, edit_access, el, icon, row, text, text_input,
 };
 
+use rune_kit::markdown::{Markdown, MarkdownStyle};
+
 use crate::app::{Act, App, Command, Go, Item, LISTS, NAMING, Naming, On, Page, TITLE, block_key, field_key, here_key, vault_name};
+use crate::format::{self, Notes};
 use crate::{icons, journal};
 use crate::layout::{self, ENTRY_PAD, GAP_X, MID, RAIL, SIDE, THOUGHT_PAD, Widths};
 use crate::theme::{self, Theme};
@@ -38,6 +41,9 @@ const GONE: f32 = 72.0;
 /// How far from the top a block holds while what it led to scrolls past.
 const HOLD: f32 = 16.0;
 const WIRE: f32 = 1.0;
+/// The notes at the foot of the entry: the space above them, and what each takes before its text.
+const FOOT_TOP: f32 = 40.0;
+const FOOT_NOTE: f32 = 28.0;
 /// Kept clear for the scroll bars, so they never lie over the writing.
 const GUTTER: f32 = 12.0;
 /// How long scroll bars stay after the page stops.
@@ -471,6 +477,7 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
     // A long title pushes the writing down.
     let top = TOP + if matches!(s.page, Page::Note(_)) { cx.layout_size(TITLE).map_or(0.0, |z| (z[1] - theme::HEADING_LINE).max(0.0)) } else { 0.0 };
     let order = tree.order();
+    let notes = Notes::of(order.iter().map(|&id| &tree[id].body));
     let lit: Vec<Id> = match s.me.filter(|&me| tree.has(me)) {
         Some(me) => tree.chain(me).into_iter().chain(tree.under(me)).collect(),
         None => vec![],
@@ -482,7 +489,9 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
     let full_w = w.max(left + wide + layout::edge(w));
     let sheet_w = full_w.max(if s.is_sliding() { s.seen.get().1 + w } else { 0.0 });
     let h = if full_w > w { h - GUTTER } else { h };
-    let sheet_h = (top + tall + h * 0.4).max(h);
+    // The notes sit at the foot of the entry, under everything.
+    let foot = if notes.list.is_empty() { 0.0 } else { FOOT_TOP + notes.list.iter().map(|n| FOOT_NOTE + n.source.lines().count() as f32 * 20.0).sum::<f32>() };
+    let sheet_h = (top + tall + foot + h * 0.4).max(h);
     let mut sheet = el().key("sheet").w(sheet_w).h(sheet_h).on_press_tx(|s: &mut App, tx| s.let_go(tx));
 
     // ---- head ----
@@ -548,7 +557,8 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
     // Each lies over the ones after it, so a new one comes out from under what it follows.
     for (n, &id) in order.iter().enumerate() {
         let p = places[&id];
-        let mut b = block(s, &tree, t, id, p.w, (!s.is_open(id)).then_some((p.h, p.h < full[&id])), &lit);
+        let focus = Focus { lit: &lit, notes: &notes };
+        let mut b = block(s, &tree, t, id, p.w, (!s.is_open(id)).then_some((p.h, p.h < full[&id])), focus);
         // One too tall for the window has to scroll, or its end could never be read.
         if p.slide > 0.0 && p.h + 2.0 * HOLD < h {
             b = b.sticky_top(HOLD);
@@ -562,6 +572,9 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
     }
     if let Some(hint) = hint(s, t, w, &places, left, top) {
         sheet = sheet.child(hint);
+    }
+    if !notes.list.is_empty() {
+        sheet = sheet.child(foot_notes(t, &notes, widths.entry).absolute(left, top + tall + FOOT_TOP));
     }
 
     let mut spot = el().key("spot").a11y_hidden().inert().absolute(0.0, 0.0).size(1.0, sheet_h);
@@ -640,11 +653,19 @@ fn dots(s: &App, t: &Theme, w: f32) -> El {
     el().key("dots").a11y_hidden().inert().absolute(0.0, 0.0).size(w, FIELD).fill(t.page).shader(shader).live_offset(&s.lift)
 }
 
+/// What a block is drawn with besides itself: the thoughts that are lit, and the entry's footnotes.
+#[derive(Clone, Copy)]
+struct Focus<'a> {
+    lit: &'a [Id],
+    notes: &'a Notes,
+}
+
 /// One block of writing: a paragraph of the entry, or a thought.
 /// A paragraph only has a box round it once it has led to something, so plain writing reads like
 /// any other page. `folded` is how tall to make
 /// a thought that isn't open, and whether that cuts it short.
-fn block(s: &App, tree: &Tree, t: &Theme, id: Id, w: f32, folded: Option<(f32, bool)>, lit: &[Id]) -> El {
+fn block(s: &App, tree: &Tree, t: &Theme, id: Id, w: f32, folded: Option<(f32, bool)>, focus: Focus) -> El {
+    let Focus { lit, notes } = focus;
     let node = &tree[id];
     let paragraph = node.parent == ROOT;
     let here = s.me == Some(id);
@@ -655,7 +676,7 @@ fn block(s: &App, tree: &Tree, t: &Theme, id: Id, w: f32, folded: Option<(f32, b
     // Thoughts beside it came from the same place, so they stay.
     let parallel = s.me.is_some_and(|me| tree.has(me) && tree[me].parent == node.parent && !paragraph);
     let shown = if is_lit || parallel || !in_thought { 1.0 } else { 0.4 };
-    let words = field(s, t, id, w - 2.0 * SIDE).opacity(shown).opacity_motion(theme::MOVE);
+    let words = field(s, t, id, w - 2.0 * SIDE, notes).opacity(shown).opacity_motion(theme::MOVE);
     let mut words = col().key("words").w(w).px(SIDE).py(pad).child(words);
     if !paragraph {
         // Cut off at the block's edge, for while it opens or closes. The last line there's room
@@ -695,8 +716,12 @@ fn block(s: &App, tree: &Tree, t: &Theme, id: Id, w: f32, folded: Option<(f32, b
     b
 }
 
-fn field(s: &App, t: &Theme, id: Id, w: f32) -> El {
+fn field(s: &App, t: &Theme, id: Id, w: f32, notes: &Notes) -> El {
     let node = &s.tree[id];
+    // Away from the caret, a table, maths or a footnote is drawn as it reads.
+    if s.me != Some(id) && format::is_rich(&node.body) {
+        return drawn(t, id, w, &format::read_source(&node.body, notes));
+    }
     let paragraph = node.parent == ROOT;
     let hint = match (paragraph, s.tree.is_blank(), &s.page) {
         (false, ..) => "A thought",
@@ -729,13 +754,47 @@ fn field(s: &App, t: &Theme, id: Id, w: f32) -> El {
                 url.is_some_and(|url| tx.open_url(&url).is_ok())
             });
         // Space between the paragraphs of one block, which the text itself doesn't hold.
-        body.paragraphs().windows(2).fold(input, |input, pair| {
-            let together = pair[1].soft_break || (pair[0].block.is_list() && pair[1].block.is_list()) || (pair[0].block == pair[1].block && pair[0].block != Block::Paragraph);
+        let parts = body.paragraphs();
+        let rows = format::table_rows(&parts, &body.text);
+        parts.windows(2).enumerate().fold(input, |input, (k, pair)| {
+            // A table's rows sit together, and the table has space above and below it.
+            let together = if rows[k] || rows[k + 1] {
+                rows[k] && rows[k + 1]
+            } else {
+                pair[1].soft_break || (pair[0].block.is_list() && pair[1].block.is_list()) || (pair[0].block == pair[1].block && pair[0].block != Block::Paragraph)
+            };
             // A list sits close under the line that introduces it.
             let gap = if pair[0].block == Block::Paragraph && pair[1].block.is_list() { 4.0 } else { 10.0 };
             if together { input } else { input.line_widget(pair[0].range.end, gap, el().inert()) }
         })
     })
+}
+
+/// A block as the page draws it, while the caret is somewhere else. Maths is drawn once it's
+/// ready, which is why its version is in the key.
+fn drawn(t: &Theme, id: Id, w: f32, src: &str) -> El {
+    let key = field_key(id);
+    let version = rune_kit::math::version(&key);
+    let md = rune::memo(format!("drawn-{key}"), (src.to_owned(), t.dark, w.to_bits(), version), || {
+        rune_kit::math::collect(&key, || Markdown::new(src.to_owned()).render(&read_style(t)))
+    });
+    el().key(key).w(w).cursor(Cursor::Text).on_press_tx(move |s: &mut App, tx| s.press(id, tx)).child(md)
+}
+
+/// The notes at the foot of the entry, each with its number.
+fn foot_notes(t: &Theme, notes: &Notes, w: f32) -> El {
+    let mut list = col().key("foot").w(w).pt(FOOT_TOP - 16.0).gap(10.0).child(el().w_full().h(1.0).fill(t.line));
+    for note in &notes.list {
+        list = list.child(row().w_full().gap(10.0).items_start().child(text(note.number.to_string()).font(theme::SMALL).color(t.muted).w(12.0))
+            .child(Markdown::new(note.source.clone()).render(&read_style(t)).grow(1.0).min_w(0.0)));
+    }
+    list
+}
+
+/// How Markdown reads on the page, in the page's own colours and type.
+fn read_style(t: &Theme) -> MarkdownStyle {
+    MarkdownStyle::neutral(t.dark).text(t.ink).muted(t.muted).link(t.ink).link_underline(t.muted).body_font(theme::TEXT)
+        .inline_code_bg(t.ink.alpha(0.08)).code_block(t.ink.alpha(0.06), t.line).quote_rule(t.wire).rule(t.line).selection(t.selection)
 }
 
 fn pad(paragraph: bool) -> f32 {

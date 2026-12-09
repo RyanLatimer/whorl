@@ -170,6 +170,10 @@ pub enum Command {
     /// Looking for new versions, on or off.
     Updates,
     Restart,
+    /// A table where the caret is.
+    Table,
+    /// A footnote where the caret is, with its note at the foot of the entry.
+    Footnote,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -181,6 +185,8 @@ pub enum Go {
 }
 
 pub struct App {
+    /// Display maths is typeset in the background; this is how the page hears that it's done.
+    pub math: rune_kit::math::Client,
     pub journal: Journal,
     pub page: Page,
     /// A note's title, which is also the name of its file.
@@ -267,6 +273,7 @@ impl App {
     pub fn new(prefs: Prefs, folder: PathBuf) -> App {
         let tree = Tree::default();
         App {
+            math: rune_kit::math::Client::default(),
             journal: Journal::open(folder),
             page: Page::Day(journal::today()),
             last: Snap { head: String::new(), tree: tree.clone(), me: None },
@@ -641,9 +648,36 @@ impl App {
         self.toast = Some(Toast { text, act: Some(Act::Undo), until: None });
     }
 
+    /// The block the caret is in, or else the last paragraph of the entry.
+    fn here(&self) -> Id {
+        self.me.filter(|&me| self.tree.has(me)).unwrap_or_else(|| *self.tree.paragraphs().last().expect("a paragraph"))
+    }
+
+    /// A footnote where the caret is, numbered after any on the page, and its note at the foot of
+    /// the entry, which the caret goes to.
+    fn insert_footnote(&mut self, tx: &mut Tx) {
+        let mut n = 1;
+        while self.tree.order().iter().any(|&id| self.tree[id].body.text.contains(&format!("[^{n}]"))) {
+            n += 1;
+        }
+        let id = self.here();
+        self.field(id).insert(&format!("[^{n}]"));
+        let last = *self.tree.paragraphs().last().expect("a paragraph");
+        let note = self.tree.add(ROOT, self.tree.place(last) + 1, blank());
+        self.field(note).insert(&format!("[^{n}]: "));
+        self.step(tx);
+        self.focus(note, Some(usize::MAX), tx);
+    }
+
     /// Enter: a new line. A thought, and a paragraph with a box round it, keep it inside. Plain
     /// writing has no box to keep it in, so there each paragraph is its own, ready to branch.
     fn enter(&mut self, id: Id, tx: &mut Tx) -> bool {
+        if typing::in_table(&self.tree[id].body) {
+            typing::table_enter(self.field(id));
+            self.step(tx);
+            self.focus(id, None, tx);
+            return true;
+        }
         let body = &self.tree[id].body;
         let line = body.line_range(body.line_of_byte(body.focus));
         match body.active_block() {
@@ -778,6 +812,10 @@ impl App {
             Key::Enter if plain => return self.format_key(id, ev, tx) || self.enter(id, tx),
             Key::Enter if m.cmd && !m.alt && !m.shift => {
                 self.beside(id, tx);
+                return true;
+            }
+            Key::Tab if (plain || m.shift) && typing::in_table(&self.tree[id].body) => {
+                typing::table_tab(self.field(id), m.shift);
                 return true;
             }
             Key::Tab if (plain || m.shift) && self.nest(id, m.shift, tx) => return true,
@@ -1270,6 +1308,9 @@ impl App {
         if self.update.is_some() {
             commands.insert(0, Command::Restart);
         }
+        if matches!(self.page, Page::Day(_) | Page::Note(_)) {
+            commands.splice(1..1, [Command::Table, Command::Footnote]);
+        }
         if matches!(self.page, Page::Note(_)) {
             commands.push(Command::Delete);
         }
@@ -1686,6 +1727,13 @@ impl App {
             }
             Command::Bigger => self.set_zoom(self.zoom + 0.1),
             Command::Smaller => self.set_zoom(self.zoom - 0.1),
+            Command::Table => {
+                let id = self.here();
+                typing::insert_table(self.field(id));
+                self.step(tx);
+                return self.focus(id, None, tx);
+            }
+            Command::Footnote => return self.insert_footnote(tx),
             Command::Updates => {
                 let on = !update::ON.fetch_xor(true, Ordering::Relaxed);
                 let _ = self.prefs.set("updates", &on);
@@ -1771,6 +1819,8 @@ impl Command {
             Command::Updates if update::ON.load(Ordering::Relaxed) => "Turn off automatic updates",
             Command::Updates => "Turn on automatic updates",
             Command::Restart => "Restart to update",
+            Command::Table => "Insert a table",
+            Command::Footnote => "Insert a footnote",
         }
     }
 
@@ -1788,6 +1838,8 @@ impl Command {
             Command::Keys => &["help", "hotkeys"],
             Command::Bigger | Command::Smaller => &["zoom", "size", "font size", "scale", "make everything"],
             Command::Updates => &["upgrade", "version"],
+            Command::Table => &["grid", "columns", "rows"],
+            Command::Footnote => &["note", "reference", "citation", "endnote"],
             Command::Today | Command::Sidebar | Command::Restart => &[],
         }
     }
@@ -1850,8 +1902,14 @@ pub fn field_key(id: Id) -> String {
 
 // ---- hooks ----
 
+/// Gives the maths client the window's waker, so that a finished render wakes the page.
+pub fn setup(s: &mut App, wake: rune::Waker) {
+    s.math.set_waker(wake);
+}
+
 pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
-    let mut changed = false;
+    // Starts queued renders and says whether any finished, so the page draws them.
+    let mut changed = s.math.changed();
     if let Some(start) = s.noise {
         let t = ((now - start) / NOISE) as f32;
         s.title.set(settling(&s.name(), t, ((now - start) / NOISE_STEP) as i32));
