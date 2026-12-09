@@ -74,6 +74,10 @@ On a Mac it's Cmd and Option instead of Ctrl and Alt. Right-click a page in the 
 
 Pages keep their earlier versions, in a hidden `.history` folder in the vault. A version is kept as you save, at most one every few minutes, and each time a page is opened. Ctrl+K and type "history" to look back through them. The list shows what bringing one back would add and take out, and it can be undone like any other change. Older versions are thinned out over time: all of the last two days, then one a day for a month, then one a month.
 
+### Changes from outside
+
+Whorl looks at the folder every couple of seconds, so a file changed by sync or another editor shows up without a restart. A page with nothing unsaved is read again, and the caret stays where it was. If you have writing there that isn't saved, Whorl asks which version to keep. The other one is saved as a note in `Notes`, so nothing is lost. A page deleted outside stays on screen until you write again.
+
 Search ignores case, accents and curly quotes, and forgives a typo when nothing else matches. Put quotes round words to find exactly those. It remembers what you chose for a search, for three weeks, in Whorl's own settings.
 
 The map draws a page as its entry and the thoughts that branch from it, left to right, and the vault as its pages, joined by their `[[wikilinks]]`. Where nothing links a page, it's joined to the day or the note before it. Click anything on it to go there.

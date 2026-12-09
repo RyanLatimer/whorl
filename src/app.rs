@@ -32,6 +32,8 @@ const PICKED: i64 = 21 * 24 * 60 * 60;
 /// How long the name of the day takes to settle, and how often it changes on the way.
 const NOISE: f64 = 0.6;
 const NOISE_STEP: f64 = 0.055;
+/// How often the files are looked at for changes made outside Whorl.
+const CHECK: f64 = 2.0;
 
 /// The writing as it stood, and where the caret was.
 #[derive(Clone)]
@@ -296,6 +298,8 @@ pub struct App {
     save_at: Option<f64>,
     /// When to take back the room that's kept while the page slides out of a column that went.
     slid_at: Option<f64>,
+    /// When to look at the files again for changes made outside Whorl.
+    check_at: Option<f64>,
     /// The page's scroll offset, and whether it was drawn dark, kept by the view.
     pub scroll: Rc<Cell<f32>>,
     pub drawn_dark: Rc<Cell<bool>>,
@@ -379,6 +383,7 @@ impl App {
             disk: None,
             save_at: None,
             slid_at: None,
+            check_at: None,
             scroll: Rc::default(),
             drawn_dark: Rc::default(),
             seen: Rc::new(Cell::new((1000.0, 0.0))),
@@ -1314,6 +1319,7 @@ impl App {
     }
 
     pub fn arrive(&mut self, tx: &mut Tx) {
+        self.watch(tx);
         if matches!(self.page, Page::Note(_)) && self.source().is_empty() {
             self.focus_title(tx);
         } else if self.page == Page::Day(journal::today()) || self.tree.is_blank() {
@@ -1433,7 +1439,7 @@ impl App {
             return self.say(format!("Couldn’t bring it back: {e}. It’s still in {}.", from.display()));
         }
         history::follow(&self.journal.folder, from, &to);
-        self.journal.read_notes();
+        self.journal.refresh();
         self.listed += 1;
         if open {
             self.go(Page::Note(to), tx);
@@ -1507,12 +1513,32 @@ impl App {
             Some(Act::Download) => drop(tx.open_url(update::PAGE)),
             Some(Act::Show(path)) => self.reveal(&path, tx),
             Some(Act::Conflict) if keep => {
-                self.disk = std::fs::read_to_string(self.path()).ok();
-                self.save();
+                // The other version is kept as a note of its own, so neither is lost.
+                let page = self.page.clone();
+                let theirs = std::fs::read_to_string(self.path()).ok();
+                let copy = theirs.as_deref().filter(|t| !t.trim().is_empty()).map(|t| self.keep_copy(&page, t, "outside version")).transpose();
+                match copy {
+                    Err(e) => self.say(format!("Couldn’t keep the other version: {e}. Nothing was saved.")),
+                    Ok(copy) => {
+                        self.disk = theirs;
+                        if self.save() {
+                            self.say_kept("Kept your version.", copy);
+                        }
+                    }
+                }
             }
             Some(Act::Conflict) => {
-                self.load(self.page.clone());
-                self.arrive(tx);
+                let page = self.page.clone();
+                let mine = self.source();
+                let copy = if mine.trim().is_empty() { Ok(None) } else { self.keep_copy(&page, &mine, "your version").map(Some) };
+                match copy {
+                    Err(e) => self.say(format!("Couldn’t keep your version: {e}. Nothing was changed.")),
+                    Ok(copy) => {
+                        self.load(page);
+                        self.arrive(tx);
+                        self.say_kept("Took the outside version.", copy);
+                    }
+                }
             }
             None => {}
         }
@@ -1541,6 +1567,100 @@ impl App {
 
     fn say(&mut self, text: String) {
         self.toast = Some(Toast { text, act: None, until: None });
+    }
+
+    /// Keeps `text` as a note of its own, named after the page and `version`, in the notes folder,
+    /// where it shows in the list. Returns its file.
+    fn keep_copy(&mut self, page: &Page, text: &str, version: &str) -> std::io::Result<PathBuf> {
+        let (name, body) = match page {
+            Page::Day(d) => (journal::long(*d), text),
+            Page::Note(p) | Page::File(p) => {
+                let (title, body) = journal::titled(text, p);
+                (if title.is_empty() { journal::UNTITLED.to_owned() } else { title }, body)
+            }
+        };
+        let label = format!("{name} ({version})");
+        let body = body.trim_start_matches(['\n', '\r']);
+        let source = if body.trim().is_empty() { format!("# {label}\n") } else { format!("# {label}\n\n{body}") };
+        let folder = self.journal.notes_folder();
+        std::fs::create_dir_all(&folder)?;
+        let file = journal::free(&folder, &label, None);
+        journal::write_whole(&file, &source)?;
+        self.journal.refresh();
+        self.listed += 1;
+        Ok(file)
+    }
+
+    /// Says what was chosen, and where the version that wasn't is, if it was kept.
+    fn say_kept(&mut self, what: &str, copy: Option<PathBuf>) {
+        let text = match copy.and_then(|c| c.file_stem().map(|s| s.to_string_lossy().into_owned())) {
+            Some(name) => format!("{what} The other is in Notes, as “{name}”."),
+            None => what.to_owned(),
+        };
+        self.say(text);
+    }
+
+    /// Starts looking at the files for changes made outside Whorl, once there's a page to look at.
+    fn watch(&mut self, tx: &mut Tx) {
+        if self.check_at.is_none() {
+            let at = tx.clock() + CHECK;
+            self.check_at = Some(at);
+            tx.wake_at(at);
+        }
+    }
+
+    /// Looks for changes made outside Whorl, to this page or to the lists around it. A page with
+    /// nothing unsaved is read again, or says it was deleted. One with writing that isn't saved
+    /// waits: the next save finds the conflict and asks which version to keep. True when the page
+    /// or a list changed.
+    fn outside(&mut self, tx: &mut Tx) -> bool {
+        let listed = self.journal.refresh();
+        if listed {
+            self.listed += 1;
+        }
+        if self.dirty || self.disk.as_deref().is_some_and(crate::tree::is_strands) {
+            return listed;
+        }
+        let now = match std::fs::read_to_string(self.path()) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            // Unreadable for now, such as while another program has it open: try again later.
+            Err(_) => return listed,
+        };
+        if now == self.disk {
+            return listed;
+        }
+        let name = self.name();
+        if now.is_some() {
+            self.reread(tx);
+            self.say(format!("“{name}” changed outside Whorl, so it’s up to date."));
+        } else {
+            // What's written here stays on screen, and writing again makes the file again.
+            self.disk = None;
+            self.say(format!("“{name}” was deleted outside Whorl. Anything you write here makes it again."));
+        }
+        tx.animated();
+        true
+    }
+
+    /// Reads the page from its file again. The caret goes back to its thought if that's still
+    /// there in the same place with the same words.
+    fn reread(&mut self, tx: &mut Tx) {
+        let at = self.me.filter(|&me| self.tree.has(me)).and_then(|me| {
+            let i = self.tree.order().iter().position(|&k| k == me)?;
+            Some((i, self.tree[me].body.text.clone(), self.tree[me].body.focus))
+        });
+        let page = self.page.clone();
+        self.load(page);
+        // Whatever has the caret elsewhere, such as the palette or a folder's name, keeps it.
+        let elsewhere = self.palette.is_some() || self.naming.is_some() || self.menu.is_some();
+        if let Some((i, text, at)) = at.filter(|_| !elsewhere)
+            && let Some(&id) = self.tree.order().get(i)
+            && self.tree[id].body.text == text
+        {
+            self.focus(id, Some(at), tx);
+        }
+        tx.set_title(format!("{} – Whorl", self.name()));
     }
 
     // ---- everything else ----
@@ -2322,7 +2442,7 @@ impl App {
         {
             self.page = Page::Note(to.join(rest));
         }
-        self.journal.read_notes();
+        self.journal.refresh();
     }
 
     pub fn move_note(&mut self, page: Page, folder: &Path) {
@@ -2367,7 +2487,7 @@ impl App {
         }
         self.unpin(folder);
         history::follow(&self.journal.folder, folder, &to);
-        self.journal.read_notes();
+        self.journal.refresh();
         self.listed += 1;
         if matches!(&self.page, Page::Note(p) if p.starts_with(folder)) {
             self.go(Page::Day(journal::today()), tx);
@@ -2700,21 +2820,21 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
             tx.animated();
         }
     }
+    if s.check_at.is_some_and(|t| t <= now) {
+        s.check_at = Some(now + CHECK);
+        tx.wake_at(now + CHECK);
+        changed |= s.outside(tx);
+    }
     changed
 }
 
-/// Coming back to the window. A page someone else changed is read again if there's nothing to lose.
+/// Coming back to the window. Anything changed outside while it was away is looked for at once.
 pub fn window_focus(s: &mut App, on: bool, tx: &mut Tx) {
     if !on {
         s.save();
         return;
     }
-    let now = std::fs::read_to_string(s.path()).ok();
-    let old = s.disk.as_deref().is_some_and(crate::tree::is_strands);
-    if !s.dirty && !old && now != s.disk && now.is_some() {
-        s.load(s.page.clone());
-        s.arrive(tx);
-    }
+    s.outside(tx);
 }
 
 pub fn close_request(s: &mut App, _: &mut Tx) -> CloseResponse {
