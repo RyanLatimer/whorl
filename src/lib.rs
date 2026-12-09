@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod format;
+pub mod history;
 pub mod icons;
 pub mod journal;
 pub mod layout;
