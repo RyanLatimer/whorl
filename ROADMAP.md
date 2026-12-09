@@ -19,10 +19,9 @@ What Whorl was missing next to other note and writing apps, and what's been deci
 - **A thought into its own note.** The thought becomes a link, and the note keeps a link back to where it came from and sits indented under that page in the sidebar.
 - **Pinned notes** at the top of the sidebar, per vault.
 - **Export and print.** PDF, HTML and printing, with the thoughts nested under what they came from.
+- **A mobile app.** Kotlin and Jetpack Compose in `android/`, built for a Pixel 9 Pro first: the same vault format and look, with thoughts nested under a rail instead of in columns beside the writing. Encryption, the map, pins, export and history are still desktop-only (see `android/README.md`).
 
 ## Maybe
-
-- **A mobile app.**
 - **Sync.** Plain files in a synced folder may be enough now that outside changes are watched.
 - **A calendar.** A month you can see, with the days that have writing marked.
 - **Becoming a Notion replacement**, with calendar and planning alongside notes. Not sold on growing that much.

@@ -1,0 +1,185 @@
+package dev.ryanlatimer.whorl
+
+import android.content.Context
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import kotlinx.coroutines.launch
+import java.io.File
+import android.graphics.Color as AndroidColor
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent { WhorlApp(this) }
+    }
+}
+
+enum class Route { Page, Search, Stats, Settings }
+enum class ThemeMode { System, Light, Dark }
+
+@Composable
+fun WhorlApp(activity: ComponentActivity) {
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("whorl", Context.MODE_PRIVATE) }
+    var themeMode by remember {
+        mutableStateOf(
+            runCatching { ThemeMode.valueOf(prefs.getString("theme_mode", "System") ?: "System") }
+                .getOrDefault(ThemeMode.System),
+        )
+    }
+    var zoom by remember { mutableFloatStateOf(prefs.getFloat("zoom", 1f)) }
+    val systemDark = isSystemInDarkTheme()
+    val dark = when (themeMode) {
+        ThemeMode.System -> systemDark
+        ThemeMode.Light -> false
+        ThemeMode.Dark -> true
+    }
+    val colors = remember(dark) { whorlColors(dark) }
+
+    // The status and navigation bar icons follow Whorl's theme, not the system's,
+    // so a light page under a dark system still has dark icons on it.
+    LaunchedEffect(dark) {
+        val style = if (dark) SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+        else SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+        activity.enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
+    }
+
+    val vault = remember {
+        val base = context.getExternalFilesDir(null) ?: context.filesDir
+        Vault(File(base, "Journal")).also { it.ensureSeeded() }
+    }
+    val state = remember { EditorState(vault).also { it.open(PageRef.Day(journalToday())) } }
+    var route by remember { mutableStateOf(Route.Page) }
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
+    // Kept here, so a trip to Settings and back leaves the page where it was.
+    val pageScroll = rememberScrollState()
+    LaunchedEffect(state.opened) { pageScroll.scrollTo(0) }
+
+    // Never lose the last few words: write as soon as the app leaves the screen.
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { state.flush() }
+    // The files may have changed while away (a sync, the desktop): read again.
+    LifecycleEventEffect(Lifecycle.Event.ON_START) { state.sidebarTick++ }
+
+    fun persistTheme(mode: ThemeMode) {
+        themeMode = mode
+        prefs.edit().putString("theme_mode", mode.name).apply()
+    }
+    fun persistZoom(value: Float) {
+        zoom = value
+        prefs.edit().putFloat("zoom", value).apply()
+    }
+    fun go(to: Route) {
+        route = to
+        scope.launch { drawerState.close() }
+    }
+    fun openPage(ref: PageRef) {
+        state.open(ref)
+        go(Route.Page)
+    }
+    fun newNote() {
+        val file = vault.newNoteFile()
+        state.open(PageRef.Note(file.name), focusTitleField = true)
+        go(Route.Page)
+    }
+
+    WhorlTheme(colors) {
+        BackHandler(enabled = route != Route.Page) { route = Route.Page }
+
+        ModalNavigationDrawer(
+            drawerState = drawerState,
+            gesturesEnabled = route == Route.Page,
+            scrimColor = androidx.compose.ui.graphics.Color.Black.copy(alpha = if (dark) 0.6f else 0.32f),
+            drawerContent = {
+                DrawerSheet(
+                    colors = colors,
+                    state = state,
+                    onSearch = { go(Route.Search) },
+                    onOpenPage = ::openPage,
+                    onNewNote = ::newNote,
+                    onStats = { go(Route.Stats) },
+                    onSettings = { go(Route.Settings) },
+                )
+            },
+        ) {
+            AnimatedContent(
+                targetState = route,
+                transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(120)) },
+                label = "route",
+                modifier = Modifier.fillMaxSize().background(colors.page),
+            ) { shown ->
+                Box(Modifier.fillMaxSize().background(colors.page)) {
+                    when (shown) {
+                        Route.Page -> PageScreen(
+                            colors = colors,
+                            zoom = zoom,
+                            state = state,
+                            scroll = pageScroll,
+                            onMenu = { scope.launch { drawerState.open() } },
+                            onSearch = { route = Route.Search },
+                            onOpenPage = { ref -> state.open(ref) },
+                        )
+                        Route.Search -> SearchScreen(
+                            colors = colors,
+                            vault = vault,
+                            onClose = { route = Route.Page },
+                            onOpenPage = ::openPage,
+                            onNewNote = ::newNote,
+                            onStats = { route = Route.Stats },
+                            onSettings = { route = Route.Settings },
+                        )
+                        Route.Stats -> StatsScreen(
+                            colors = colors,
+                            vault = vault,
+                            state = state,
+                            onBack = { route = Route.Page },
+                            onOpenDay = { date -> openPage(PageRef.Day(date)) },
+                        )
+                        Route.Settings -> SettingsScreen(
+                            colors = colors,
+                            vault = vault,
+                            themeMode = themeMode,
+                            zoom = zoom,
+                            onThemeMode = ::persistTheme,
+                            onZoom = ::persistZoom,
+                            onBack = { route = Route.Page },
+                        )
+                    }
+                }
+            }
+        }
+
+        // Registered last, so back closes the drawer before anything else.
+        BackHandler(enabled = drawerState.isOpen) { scope.launch { drawerState.close() } }
+    }
+}

@@ -1,0 +1,370 @@
+package dev.ryanlatimer.whorl
+
+import android.os.Build
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.time.DayOfWeek
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import kotlin.math.roundToInt
+
+// ---------------------------------------------------------------------------
+// Statistics: figures, streaks, and a year of days.
+
+private class Stats(
+    val wordsByDay: Map<LocalDate, Int>,
+    val totalWords: Int,
+    val daysWritten: Int,
+    val current: Int,
+    val longest: Int,
+)
+
+private fun computeStats(vault: Vault): Stats {
+    val today = journalToday()
+    val wordsByDay = vault.days().associateWith { vault.dayWords(it) }
+    val written = wordsByDay.filterValues { it > 0 }.keys.sorted()
+    val writtenSet = written.toHashSet()
+    var current = 0
+    var cursor = today
+    // A streak isn't broken until today is over.
+    if (cursor !in writtenSet) cursor = cursor.minusDays(1)
+    while (cursor in writtenSet) {
+        current++
+        cursor = cursor.minusDays(1)
+    }
+    var longest = 0
+    var run = 0
+    var previous: LocalDate? = null
+    for (day in written) {
+        run = if (previous != null && day == previous.plusDays(1)) run + 1 else 1
+        longest = maxOf(longest, run)
+        previous = day
+    }
+    return Stats(wordsByDay, wordsByDay.values.sum(), written.size, current, longest)
+}
+
+private val monthShortFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM", Locale.getDefault())
+private val Cell = 14.dp
+private val CellGap = 3.dp
+
+@Composable
+fun StatsScreen(
+    colors: WhorlColors,
+    vault: Vault,
+    state: EditorState,
+    onBack: () -> Unit,
+    onOpenDay: (LocalDate) -> Unit,
+) {
+    val stats by produceState<Stats?>(null, state.sidebarTick) {
+        value = withContext(Dispatchers.IO) { computeStats(vault) }
+    }
+    val scroll = rememberScrollState()
+
+    Column(Modifier.fillMaxSize().background(colors.page)) {
+        ScreenBar(colors, "Statistics", onBack, scrolled = scroll.value > 0)
+        Column(
+            Modifier.weight(1f).fillMaxWidth().verticalScroll(scroll)
+                .navigationBarsPadding()
+                .padding(horizontal = Metrics.gutter, vertical = 8.dp),
+        ) {
+            val s = stats
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Figure(colors, s?.totalWords?.let(::grouped), "Words", Modifier.weight(1f))
+                Figure(colors, s?.daysWritten?.let(::grouped), "Days written", Modifier.weight(1f))
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Figure(colors, s?.current?.let { "$it" }, "Current streak", Modifier.weight(1f))
+                Figure(colors, s?.longest?.let { "$it" }, "Longest streak", Modifier.weight(1f))
+            }
+            if (s != null && s.daysWritten > 0) {
+                Spacer(Modifier.height(10.dp))
+                val average = (s.totalWords.toFloat() / s.daysWritten).roundToInt()
+                Text(
+                    "About ${grouped(average)} words on a day you write.",
+                    fontFamily = Geist, fontSize = 13.sp, color = colors.muted,
+                    
+                )
+            }
+
+            Spacer(Modifier.height(32.dp))
+            SectionLabel(colors, "A year of days")
+            Spacer(Modifier.height(12.dp))
+            YearGrid(colors, s?.wordsByDay.orEmpty(), onOpenDay)
+
+            Spacer(Modifier.height(14.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Less", fontFamily = Geist, fontSize = 12.sp, color = colors.muted)
+                Spacer(Modifier.width(8.dp))
+                for (level in 0..4) {
+                    Box(Modifier.size(11.dp).clip(RoundedCornerShape(2.5.dp)).background(shade(colors, level)))
+                    Spacer(Modifier.width(3.dp))
+                }
+                Spacer(Modifier.width(5.dp))
+                Text("More", fontFamily = Geist, fontSize = 12.sp, color = colors.muted)
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "Tap a square to open that day.",
+                fontFamily = Geist, fontSize = 12.sp, color = colors.muted,
+            )
+            Spacer(Modifier.height(24.dp))
+        }
+    }
+}
+
+private fun grouped(n: Int): String = String.format(Locale.getDefault(), "%,d", n)
+
+private fun level(words: Int): Int = when {
+    words <= 0 -> 0
+    words < 50 -> 1
+    words < 200 -> 2
+    words < 500 -> 3
+    else -> 4
+}
+
+private fun shade(colors: WhorlColors, level: Int): Color = when (level) {
+    0 -> colors.line
+    1 -> colors.ink.copy(alpha = 0.32f)
+    2 -> colors.ink.copy(alpha = 0.54f)
+    3 -> colors.ink.copy(alpha = 0.78f)
+    else -> colors.ink
+}
+
+/** Weeks as columns, months along the top, ending on this week, scrolled to it. */
+@Composable
+private fun YearGrid(colors: WhorlColors, wordsByDay: Map<LocalDate, Int>, onOpenDay: (LocalDate) -> Unit) {
+    val today = journalToday()
+    val weeks = remember(today) {
+        val start = today.minusDays(364)
+        var weekStart = start.minusDays((start.dayOfWeek.value - 1).toLong())
+        val out = mutableListOf<List<LocalDate>>()
+        while (!weekStart.isAfter(today)) {
+            out.add((0..6).map { weekStart.plusDays(it.toLong()) })
+            weekStart = weekStart.plusWeeks(1)
+        }
+        out
+    }
+    val scroll = rememberScrollState()
+    LaunchedEffect(scroll.maxValue) { scroll.scrollTo(scroll.maxValue) }
+
+    Row {
+        // Weekday initials down the side, every other row, as calendars do.
+        Column(Modifier.padding(top = 18.dp, end = 6.dp)) {
+            for (day in DayOfWeek.entries) {
+                Box(Modifier.height(Cell + CellGap), contentAlignment = Alignment.CenterStart) {
+                    if (day == DayOfWeek.MONDAY || day == DayOfWeek.WEDNESDAY || day == DayOfWeek.FRIDAY) {
+                        Text(
+                            day.getDisplayName(java.time.format.TextStyle.SHORT, Locale.getDefault()).take(3),
+                            fontFamily = Geist, fontSize = 10.sp, color = colors.muted,
+                        )
+                    }
+                }
+            }
+        }
+        Row(Modifier.horizontalScroll(scroll)) {
+            weeks.forEachIndexed { index, week ->
+                Column(Modifier.padding(end = CellGap)) {
+                    // The month's name over the week it starts in.
+                    Box(Modifier.width(Cell).height(18.dp)) {
+                        val first = week.firstOrNull { it.dayOfMonth == 1 }
+                        if (first != null && index < weeks.lastIndex - 1) {
+                            Text(
+                                first.format(monthShortFmt),
+                                fontFamily = Geist, fontSize = 10.sp, color = colors.muted,
+                                softWrap = false,
+                                modifier = Modifier.wrapContentWidth(Alignment.Start, unbounded = true),
+                            )
+                        }
+                    }
+                    for (date in week) {
+                        val future = date.isAfter(today)
+                        Box(
+                            Modifier.padding(bottom = CellGap).size(Cell)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(if (future) Color.Transparent else shade(colors, level(wordsByDay[date] ?: 0)))
+                                .then(
+                                    if (date == today) Modifier.border(1.5.dp, colors.ink, RoundedCornerShape(3.dp))
+                                    else Modifier,
+                                )
+                                .then(if (!future) Modifier.clickable { onOpenDay(date) } else Modifier),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Figure(colors: WhorlColors, value: String?, label: String, modifier: Modifier = Modifier) {
+    Column(
+        modifier
+            .clip(RoundedCornerShape(Metrics.corner))
+            .border(1.dp, colors.line, RoundedCornerShape(Metrics.corner))
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+    ) {
+        Text(
+            value ?: "–",
+            fontFamily = GeistPixel, fontSize = 32.sp, lineHeight = 38.sp, color = colors.ink,
+            maxLines = 1,
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(label, fontFamily = Geist, fontSize = 13.sp, color = colors.muted, maxLines = 1)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings.
+
+/** The text sizes offered: a few clear steps rather than a fiddly slider. */
+private val Sizes = listOf(0.9f to "Small", 1f to "Default", 1.15f to "Large", 1.3f to "Larger")
+
+@Composable
+fun SettingsScreen(
+    colors: WhorlColors,
+    vault: Vault,
+    themeMode: ThemeMode,
+    zoom: Float,
+    onThemeMode: (ThemeMode) -> Unit,
+    onZoom: (Float) -> Unit,
+    onBack: () -> Unit,
+) {
+    val scroll = rememberScrollState()
+    val context = LocalContext.current
+    val version = remember {
+        runCatching {
+            val pm = context.packageManager
+            val info = if (Build.VERSION.SDK_INT >= 33) {
+                pm.getPackageInfo(context.packageName, android.content.pm.PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION") pm.getPackageInfo(context.packageName, 0)
+            }
+            info.versionName
+        }.getOrNull() ?: ""
+    }
+
+    Column(Modifier.fillMaxSize().background(colors.page)) {
+        ScreenBar(colors, "Settings", onBack, scrolled = scroll.value > 0)
+        Column(
+            Modifier.weight(1f).fillMaxWidth().verticalScroll(scroll)
+                .navigationBarsPadding()
+                .padding(horizontal = Metrics.gutter),
+        ) {
+            SettingsSection(colors, "Theme") {
+                Segmented(
+                    colors,
+                    options = ThemeMode.entries.map { it.name },
+                    selected = themeMode.ordinal,
+                    onSelect = { onThemeMode(ThemeMode.entries[it]) },
+                )
+            }
+
+            SettingsSection(colors, "Text size") {
+                val selected = Sizes.indices.minBy { kotlin.math.abs(Sizes[it].first - zoom) }
+                Segmented(
+                    colors,
+                    options = Sizes.map { it.second },
+                    selected = selected,
+                    onSelect = { onZoom(Sizes[it].first) },
+                )
+                Spacer(Modifier.height(12.dp))
+                // What the writing will look like.
+                Box(
+                    Modifier.fillMaxWidth()
+                        .clip(RoundedCornerShape(Metrics.corner))
+                        .border(1.dp, colors.line, RoundedCornerShape(Metrics.corner))
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                ) {
+                    Text(
+                        "The light on the way home was worth the walk.",
+                        fontFamily = Geist, fontSize = 17.sp * zoom, lineHeight = 27.sp * zoom,
+                        color = colors.ink,
+                    )
+                }
+            }
+
+            SettingsSection(colors, "Journal") {
+                Column(
+                    Modifier.fillMaxWidth()
+                        .clip(RoundedCornerShape(Metrics.corner))
+                        .background(colors.surface)
+                        .border(1.dp, colors.line, RoundedCornerShape(Metrics.corner))
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                ) {
+                    Text(
+                        vault.root.absolutePath,
+                        fontFamily = GeistMono, fontSize = 12.sp, lineHeight = 18.sp, color = colors.soft,
+                    )
+                }
+                Text(
+                    "Plain .whorl Markdown files, readable by the desktop app. A day runs until 4am, so a late night still counts.",
+                    fontFamily = Geist, fontSize = 14.sp, lineHeight = 21.sp, color = colors.muted,
+                    modifier = Modifier.padding(top = 10.dp),
+                )
+            }
+
+            SettingsSection(colors, "About") {
+                Row(verticalAlignment = Alignment.Bottom) {
+                    Text("Whorl", fontFamily = GeistPixel, fontSize = 22.sp, color = colors.ink)
+                    if (version.isNotEmpty()) {
+                        Text(
+                            "  $version for Android",
+                            fontFamily = Geist, fontSize = 13.sp, color = colors.muted,
+                            modifier = Modifier.padding(bottom = 3.dp),
+                        )
+                    }
+                }
+                Text(
+                    "A journal and notebook that shows which thought led to which. Tap a paragraph, then Thought, and what it led to hangs beneath it.",
+                    fontFamily = Geist, fontSize = 14.sp, lineHeight = 21.sp, color = colors.muted,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+            }
+            Spacer(Modifier.height(24.dp))
+        }
+    }
+}
+
+@Composable
+private fun SettingsSection(colors: WhorlColors, title: String, content: @Composable () -> Unit) {
+    Column(Modifier.padding(top = 20.dp, bottom = 8.dp)) {
+        SectionLabel(colors, title, Modifier.padding(bottom = 10.dp))
+        content()
+    }
+}
+

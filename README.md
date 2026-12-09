@@ -23,6 +23,10 @@ cargo run --release
 linux/install.sh      # install it for your user
 ```
 
+On Android there's a native app in [android/](android/), built for a Pixel 9
+Pro first: the same vault and look, with thoughts nested under a rail instead
+of beside the writing. `./gradlew :app:assembleDebug` there makes the APK.
+
 It opens on today, ready to type. Everything saves itself as plain text in `~/Documents/Journal`, or `~/Journal` if you don't have a Documents folder. Notes go in `Notes` inside it, and deleted ones in `Deleted`. A day runs until 4am, so a late night still counts.
 
 ### Vaults and folders
