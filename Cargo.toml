@@ -1,6 +1,6 @@
 [package]
 name = "whorl"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 description = "A journal and notebook that shows which thought led to which"
 
