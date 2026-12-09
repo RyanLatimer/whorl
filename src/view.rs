@@ -24,7 +24,7 @@ const SIDE_W: f32 = 264.0;
 const SIDE_MIN: f32 = 900.0;
 /// The name of the page goes here, over a field of dots, and scrolls away with it.
 const TOP: f32 = 152.0;
-const FIELD: f32 = 154.0;
+const FIELD: f32 = BAR_H + 154.0;
 /// Where the pointer is when it's nowhere near the dots.
 pub const AWAY: [f32; 2] = [-999.0, -999.0];
 /// How far the page scrolls before the bar takes over the name.
@@ -56,7 +56,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         body = body.child(sidebar(s, &t, h - BAR_H));
     }
     body = body.child(page(s, cx, &t, if side { w - SIDE_W } else { w } - GUTTER, h - BAR_H));
-    let mut root = col().key("root").w_full().h_full().fill(t.page).child(bar(s, cx, &t, w)).child(body);
+    let mut root = col().key("root").w_full().h_full().fill(t.page).child(dots(s, &t, w)).child(bar(s, cx, &t, w)).child(body);
     if let Some(toast) = toast(s, &t, w) {
         root = root.child(toast);
     }
@@ -73,12 +73,11 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         root = root.child(menu);
     }
     let bars = s.bars.clone();
-    let left = if side { SIDE_W } else { 0.0 };
     root.on_pointer_move_local(move |s: &mut App, at, tx| {
         bars.pulse(1.0, 0.0, LINGER);
         // The dots near it light up.
-        let y = at.y - BAR_H + s.scroll.get();
-        s.pointer.set(if y < FIELD + 110.0 && !s.still.get() { [at.x - left, y] } else { AWAY });
+        let y = at.y + s.scroll.get();
+        s.pointer.set(if y < FIELD + 110.0 && !s.still.get() { [at.x, y] } else { AWAY });
         if std::mem::replace(&mut s.hands, true) {
             tx.live_only();
         }
@@ -121,23 +120,31 @@ fn floating(t: &Theme) -> El {
 fn bar(s: &App, cx: &Cx<App>, t: &Theme, w: f32) -> El {
     let inset = if cfg!(target_os = "macos") { cx.titlebar_inset() } else { 0.0 };
     // A new name, its date and what follows land together. Sliding, they'd cross.
-    let mut left = row().key("bar-left").instant_changes().items_center().gap(2.0).grow(1.0).shrink().min_w(0.0).pl(inset + 8.0);
+    let mut left = row().key("bar-left").instant_changes().items_center().gap(2.0).grow(1.0).shrink().min_w(0.0);
+    // The top of the sidebar, with the button for it. What's about the page starts over the page.
+    let side = s.sidebar && w >= SIDE_MIN;
+    let mut corner = row().key("bar-side").h_full().w(if side { SIDE_W } else { inset + if w >= SIDE_MIN { 42.0 } else { 8.0 } }).pl(inset + 8.0).items_center().motion(theme::MOVE);
+    if side {
+        corner = corner.fill(t.side).border_sides([0.0, 1.0, 0.0, 0.0], t.line);
+    }
     if w >= SIDE_MIN {
-        left = left.child(tool("sidebar", if s.sidebar { "Hide the sidebar" } else { "Show the sidebar" }, &format!("{MOD}\\"), &icons::SIDEBAR, s.sidebar, t, |s, tx| s.run(Command::Sidebar, tx)));
+        corner = corner.child(tool("sidebar", if s.sidebar { "Hide the sidebar" } else { "Show the sidebar" }, &format!("{MOD}\\"), &icons::SIDEBAR, s.sidebar, t, |s, tx| s.run(Command::Sidebar, tx)).fill(t.page));
     }
     let date = match s.page {
         Page::Day(d) => Some(d),
         _ => None,
     };
     let can = |later| date.is_none_or(|d| s.journal.beside(d, later).is_some());
-    left = left
+    // The dots stop short of the buttons, so they're easy to make out.
+    let clear = |key: &str| row().key(key.to_owned()).items_center().gap(2.0).radius(4.0).fill(t.page);
+    let mut days = clear("bar-left-days")
         .child(off(tool("older", "Earlier day", &format!("{MOD}["), &icons::BACK, false, t, |s, tx| s.turn(false, tx)), can(false)))
         .child(off(tool("newer", "Later day", &format!("{MOD}]"), &icons::ON, false, t, |s, tx| s.turn(true, tx)), can(true)));
     if date != Some(journal::today()) {
-        left = left.child(press("today", "Today", t, |s, tx| s.run(Command::Today, tx)).h(28.0).px(10.0).mx(6.0).border(1.0, t.line).help(format!("Go to today   {MOD}T"))
+        days = days.child(press("today", "Today", t, |s, tx| s.run(Command::Today, tx)).h(28.0).px(10.0).mx(6.0).border(1.0, t.line).help(format!("Go to today   {MOD}T"))
             .child(text("Today").font(theme::LABEL).color(t.ink)));
     }
-    left = left.child(text(s.name()).key("name").font(theme::NAME).color(t.ink).ml(8.0).truncate().live_opacity(s.named.smooth(theme::MOVE)));
+    left = left.child(days).child(text(s.name()).key("name").font(theme::NAME).color(t.ink).ml(8.0).truncate().live_opacity(s.named.smooth(theme::MOVE)));
     // How you got here, once the start of the chain is off the side of the page.
     let view = if s.sidebar && w >= SIDE_MIN { w - SIDE_W } else { w } - GUTTER;
     if let Some(me) = s.me.filter(|&me| s.tree.has(me) && w >= 900.0 && layout::far(view, s.shown().columns(), s.tree.chain(me).len() - 1)) {
@@ -153,7 +160,7 @@ fn bar(s: &App, cx: &Cx<App>, t: &Theme, w: f32) -> El {
         }
         left = left.child(line);
     }
-    let mut right = row().items_center().gap(2.0);
+    let mut right = clear("bar-right");
     if matches!(s.page, Page::Note(_)) {
         right = right.child(tool("delete-note", "Delete this note", "", &icons::TRASH, false, t, |s, tx| s.run(Command::Delete, tx)));
     }
@@ -163,7 +170,7 @@ fn bar(s: &App, cx: &Cx<App>, t: &Theme, w: f32) -> El {
             |s, tx| s.run(Command::Fold, tx)))
         .child(tool("search", "Search and commands", &format!("{MOD}K"), &icons::SEARCH, false, t, |s, tx| s.open_palette(tx)))
         .child(tool("keys", "Keyboard shortcuts", &format!("{MOD}/"), &icons::KEYS, s.keys, t, |s, tx| s.run(Command::Keys, tx)));
-    row().key("bar").w_full().h(BAR_H).pr(8.0).window_drag().gap(12.0).items_center().fill(t.side).child(left).child(right)
+    row().key("bar").w_full().h(BAR_H).pr(8.0).window_drag().gap(if side { 8.0 } else { 0.0 }).items_center().child(corner).child(left.motion(theme::MOVE)).child(right)
 }
 
 // ---- sidebar ----
@@ -176,7 +183,7 @@ fn sidebar(s: &App, t: &Theme, h: f32) -> El {
     let naming = s.naming.as_ref().map(|n| &n.name);
     let version = (s.listed, t.dark, h.to_bits(), s.turned, s.path(), now.to_string(), menu, naming, s.over.clone());
     rune::memo("sidebar-list", version, || {
-        let list = |key: &str, inner: El| col().key(key.to_owned()).w_full().min_h(0.0).shrink().scroll(ScrollSpec { stick_bottom: false }).scroll_edge_fade(16.0).scroll_margin(32.0).child(inner);
+        let list = |key: &str, inner: El| col().key(key.to_owned()).w_full().min_h(0.0).shrink().scroll(ScrollSpec { stick_bottom: false }).scroll_margin(32.0).child(inner);
         let add = |key: &str, label: &str, keys: String, i: &'static Icon, f: fn(&mut App, &mut Tx)| press(key, label, t, f).size(28.0, 28.0).help(format!("{label}{keys}")).child(icon(i, 16.0).color(t.muted));
         let home = s.journal.notes_folder();
         let top = row().w_full().h(40.0).pl(16.0).pr(8.0).items_center().child(text("Notes").font(theme::GROUP).color(t.muted).grow(1.0))
@@ -185,15 +192,13 @@ fn sidebar(s: &App, t: &Theme, h: f32) -> El {
         let vault = row().key("vault").role("button").label(format!("Vault: {}", vault_name(&s.journal.folder))).w_full().h(32.0).px(8.0).gap(8.0).items_center().radius(4.0).motion(Spring::NONE).hover(t.hover).press(t.on).focusable(true)
             .preserve_focus_on_press(true).cursor(Cursor::Pointer).help(s.journal.folder.display().to_string()).on_press_tx(move |s: &mut App, tx| s.open_menu(On::Vaults, 8.0, BAR_H + h - 48.0, tx))
             .child(icon(&icons::VAULT, 16.0).color(t.muted)).child(text(vault_name(&s.journal.folder)).font(theme::LABEL).color(t.soft).truncate().grow(1.0).min_w(0.0)).child(icon(&icons::CHOOSE, 12.0).color(t.muted));
-        col().role("navigation").label("Notes and days").w(SIDE_W).h_full().fill(t.side)
+        col().role("navigation").label("Notes and days").w(SIDE_W).h_full().fill(t.side).border_sides([0.0, 1.0, 0.0, 0.0], t.line)
             .transition(Transition::move_edge(Edge::Leading).fade_last(0.01).springs(theme::MOVES))
             .child(drop_in(top, home, s, t))
             .child(list("notes", notes(s, t)).max_h(h * 0.5))
             .child(el().w_full().px(16.0).pt(4.0).child(el().w_full().h(1.0).fill(t.line)))
             .child(list("days", days(s, t)).grow(1.0))
             .child(el().w_full().padding(8.0).child(vault))
-            // Up at the bar it's faint, so nothing is boxed in.
-            .child(el().a11y_hidden().inert().pin(None, Some(0.0), Some(0.0), Some(0.0)).w(1.0).clip_fade(0.0, 64.0, 0.0, 0.0).child(el().w(1.0).h(h).fill(t.line)))
     })
 }
 
@@ -499,17 +504,17 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
     let slide = if s.later { 24.0 } else { -24.0 };
     let turn = Transition::asymmetric(Transition::offset(slide, 0.0).combined(Transition::opacity()), Transition::opacity());
     // Every page is its own, so turning to another never moves one day's writing into the next.
-    let named = s.named.clone();
+    let (named, lift) = (s.named.clone(), s.lift.clone());
     let view = el().key(format!("view-{}", s.turned)).absolute(0.0, 0.0).w_full().h(h).clip_fade(0.0, 0.0, 0.0, if full_w > w { 24.0 } else { 0.0 }).transition(turn).transition_motion(theme::MOVE, Spring::new(0.1, 0.0)).child(
-        el().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).scroll_edge_fade(24.0).scroll_margin(48.0)
+        el().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).scroll_margin(48.0)
             .on_scroll_offset(move |at| {
                 if at.offset[1] != scroll.replace(at.offset[1]) {
                     bars.pulse(1.0, 0.0, LINGER);
                 }
                 named.set(if at.offset[1] > GONE { 1.0 } else { 0.0 });
+                lift.set([0.0, -at.offset[1]]);
                 thumb.set([0.0, at.offset[1] / at.max[1].max(1.0) * (room - bar_h)]);
             })
-            .child(dots(s, t, w + GUTTER))
             .child(head.paint_order(i16::from(note)))
             .child(spot)
             .child(el().key("across").w(w).h(sheet_h).scroll_x().scroll_margin(48.0).scroll_edge_fade(24.0)
@@ -550,10 +555,11 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
     frame
 }
 
-/// The field of dots behind the name of the day. Where shaders can't run it's just the page.
+/// The field of dots behind the name of the day, from the very top of the window, so nothing
+/// divides the bar from the page. Where shaders can't run it's just the page.
 fn dots(s: &App, t: &Theme, w: f32) -> El {
     let shader = rune::ElementShader::new(include_str!("dots.wgsl")).uniforms(rune::ShaderUniforms::new().color(t.page).color(t.speck).color(t.ink).live_vec2(&s.pointer));
-    el().key("dots").a11y_hidden().inert().absolute(0.0, 0.0).size(w, FIELD).fill(t.page).shader(shader)
+    el().key("dots").a11y_hidden().inert().absolute(0.0, 0.0).size(w, FIELD).fill(t.page).shader(shader).live_offset(&s.lift)
 }
 
 /// One block of writing: a paragraph of the entry, or a thought.

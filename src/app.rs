@@ -217,6 +217,8 @@ pub struct App {
     pub tops: Rc<RefCell<Vec<(Id, f32)>>>,
     pub thumb: rune::Live<[f32; 2]>,
     pub across: rune::Live<[f32; 2]>,
+    /// Moves the dots behind everything along with the page.
+    pub lift: rune::Live<[f32; 2]>,
     /// How much the scroll bars show. They fade once the page is still.
     pub bars: rune::Live<f32>,
     /// The pointer moved since the last letter. The round buttons keep out of the way of typing.
@@ -276,6 +278,7 @@ impl App {
             tops: Rc::default(),
             thumb: rune::Live::new([0.0, 0.0]),
             across: rune::Live::new([0.0, 0.0]),
+            lift: rune::Live::new([0.0, 0.0]),
             bars: rune::Live::new(0.0),
             hands: true,
             later: true,
@@ -991,6 +994,7 @@ impl App {
             self.seen.set((self.seen.get().0, 0.0));
             self.scroll.set(0.0);
             self.named.set(0.0);
+        self.lift.set([0.0, 0.0]);
             self.start_noise(tx);
             self.arrive(tx);
         }
@@ -1446,6 +1450,7 @@ impl App {
         self.seen.set((self.seen.get().0, 0.0));
         self.scroll.set(0.0);
         self.named.set(0.0);
+        self.lift.set([0.0, 0.0]);
         self.start_noise(tx);
         self.arrive(tx);
     }
