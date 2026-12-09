@@ -11,7 +11,7 @@
 //! - Twenty minutes is nothing.
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
 use rune::{Block, MarkRange, TextEdit};
@@ -128,10 +128,13 @@ impl Tree {
 
     /// How many columns the page takes: one for an entry that hasn't branched.
     pub fn columns(&self) -> usize {
-        fn deepest(t: &Tree, id: Id) -> usize {
-            t[id].kids.iter().map(|&k| 1 + deepest(t, k)).max().unwrap_or(0)
+        // Without recursion, so a page of any depth can be laid out.
+        let (mut most, mut stack) = (0, vec![(ROOT, 0)]);
+        while let Some((id, depth)) = stack.pop() {
+            most = most.max(depth);
+            stack.extend(self[id].kids.iter().map(|&k| (k, depth + 1)));
         }
-        deepest(self, ROOT)
+        most
     }
 
     /// The alt text and link of a block that is a picture.
@@ -434,19 +437,16 @@ impl Tree {
 
     /// The day as a file. Blocks left empty are dropped, unless something came from them.
     pub fn source(&self) -> String {
+        let kept = self.kept();
         let mut out = String::new();
-        for &p in self.paragraphs() {
-            let thoughts = self.written(p);
-            if self[p].is_blank() && thoughts.is_empty() {
-                continue;
-            }
+        for &p in self.paragraphs().iter().filter(|p| kept.contains(p)) {
             if !out.is_empty() {
                 out.push_str("\n\n");
             }
             out.push_str(&whole(format::write_entry(&self[p].body)));
-            for (i, &k) in thoughts.iter().enumerate() {
+            for (i, &k) in self[p].kids.iter().filter(|k| kept.contains(k)).enumerate() {
                 out.push_str(if i == 0 { "\n\n" } else { "\n" });
-                self.write_thought(k, 0, &mut out);
+                self.write_thought(k, &kept, &mut out);
             }
         }
         if !out.is_empty() {
@@ -455,22 +455,36 @@ impl Tree {
         out
     }
 
-    fn written(&self, id: Id) -> Vec<Id> {
-        self[id].kids.iter().copied().filter(|&k| !self[k].is_blank() || !self.written(k).is_empty()).collect()
-    }
-
-    fn write_thought(&self, id: Id, depth: usize, out: &mut String) {
-        let pad = "  ".repeat(depth);
-        for (i, line) in whole(format::write_body(&self[id].body)).split('\n').enumerate() {
-            match (i, line.is_empty()) {
-                (0, _) => out.push_str(&format!("{pad}- {line}")),
-                (_, true) => out.push('\n'),
-                _ => out.push_str(&format!("\n{pad}  {line}")),
+    /// The blocks worth writing: any with words, and any that something worth writing came from.
+    /// Read from the end, so what a block led to is known before the block is.
+    fn kept(&self) -> HashSet<Id> {
+        let mut kept = HashSet::new();
+        for id in self.order().into_iter().rev() {
+            if !self[id].is_blank() || self[id].kids.iter().any(|k| kept.contains(k)) {
+                kept.insert(id);
             }
         }
-        for k in self.written(id) {
-            out.push('\n');
-            self.write_thought(k, depth + 1, out);
+        kept
+    }
+
+    /// A thought and what it led to, each a step further in. Without recursion, so however deep
+    /// a page goes it can be saved.
+    fn write_thought(&self, top: Id, kept: &HashSet<Id>, out: &mut String) {
+        let mut stack = vec![(top, 0)];
+        let mut first = true;
+        while let Some((id, depth)) = stack.pop() {
+            if !std::mem::replace(&mut first, false) {
+                out.push('\n');
+            }
+            let pad = "  ".repeat(depth);
+            for (i, line) in whole(format::write_body(&self[id].body)).split('\n').enumerate() {
+                match (i, line.is_empty()) {
+                    (0, _) => out.push_str(&format!("{pad}- {line}")),
+                    (_, true) => out.push('\n'),
+                    _ => out.push_str(&format!("\n{pad}  {line}")),
+                }
+            }
+            stack.extend(self[id].kids.iter().rev().filter(|k| kept.contains(k)).map(|&k| (k, depth + 1)));
         }
     }
 
