@@ -27,6 +27,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -51,8 +55,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -60,6 +66,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
@@ -771,6 +778,21 @@ private fun BodyField(
     )
     val requester = state.requesterFor(block.id)
     LaunchedEffect(block.id) { runCatching { requester.requestFocus() } }
+
+    // Keep the caret on screen: as the words run onto new lines, and as the
+    // keyboard comes up. The field only does this itself when it takes focus.
+    val caretView = remember { BringIntoViewRequester() }
+    var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val density = LocalDensity.current
+    val imeBottom = WindowInsets.ime.getBottom(density)
+    LaunchedEffect(bodyValue.text, bodyValue.selection, layout, imeBottom) {
+        val laid = layout ?: return@LaunchedEffect
+        val caret = laid.getCursorRect(bodyValue.selection.end.coerceIn(0, laid.layoutInput.text.length))
+        // A line's room above and below, so the caret isn't pressed to the edge.
+        val room = with(density) { 24.dp.toPx() }
+        caretView.bringIntoView(Rect(caret.left, caret.top - room, caret.right, caret.bottom + room))
+    }
+
     BasicTextField(
         value = bodyValue,
         onValueChange = { changed ->
@@ -787,7 +809,9 @@ private fun BodyField(
         textStyle = style,
         cursorBrush = SolidColor(colors.ink),
         keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+        onTextLayout = { layout = it },
         modifier = Modifier.fillMaxWidth()
+            .bringIntoViewRequester(caretView)
             .focusRequester(requester)
             .onFocusChanged { if (it.isFocused) state.focusedId = block.id },
         decorationBox = { inner ->
