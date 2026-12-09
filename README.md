@@ -47,6 +47,7 @@ That folder is a vault. Click its name at the bottom of the sidebar to open anot
 | Ctrl+B, Ctrl+I, Ctrl+U | Bold, italic, underline |
 | Ctrl+N | New note |
 | Ctrl+K | Search, go to a day, or run a command |
+| Map button, or Ctrl+K then Map | A picture of where thoughts lead, for this page or the whole vault. Esc goes back |
 | Ctrl+[ and Ctrl+] | Earlier or later day |
 | Ctrl+T | Today |
 | Ctrl+E | Hide or show thoughts, leaving just the entry |
@@ -59,6 +60,8 @@ Drag the edge of the sidebar, or the line between notes and days, to resize them
 On a Mac it's Cmd and Option instead of Ctrl and Alt. Right-click a page in the sidebar to rename, copy, find or delete it.
 
 Search ignores case, accents and curly quotes, and forgives a typo when nothing else matches. Put quotes round words to find exactly those. It remembers what you chose for a search, for three weeks, in Whorl's own settings.
+
+The map draws a page as its entry and the thoughts that branch from it, left to right, and the vault as its pages, joined by their `[[wikilinks]]`. Where nothing links a page, it's joined to the day or the note before it. Click anything on it to go there.
 
 The files are Markdown: see [FORMAT.md](FORMAT.md).
 

@@ -6,6 +6,8 @@ pub mod format;
 pub mod icons;
 pub mod journal;
 pub mod layout;
+pub mod map;
+pub mod map_view;
 pub mod search;
 pub mod theme;
 pub mod tree;
