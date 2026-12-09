@@ -430,6 +430,16 @@ pub struct App {
     pub pictures: ImageCache,
     /// How many pixels wide and tall each picture is, once its header has been read.
     sizes: RefCell<HashMap<PathBuf, [u32; 2]>>,
+    /// How tall each block's field measured on screen (`field width bits, text length, height`),
+    /// kept so a block that isn't drawn right now still takes the room it measured last time.
+    /// Cleared when a different writing is loaded or undone to.
+    pub heights: RefCell<crate::layout::IdMap<(u32, usize, f32)>>,
+    /// The blocks drawn by the last view build. A block not drawn then has no measured size to
+    /// ask the layout for this time, so asking would only come back empty.
+    pub drawn: RefCell<crate::layout::IdMap<()>>,
+    /// Where the page was scrolled to at the last view build. Scrolling on its own doesn't
+    /// rebuild the view, so `poll` watches for it carrying the viewport past what was built.
+    pub built_at: Cell<(f32, f32)>,
 }
 
 impl App {
@@ -506,6 +516,9 @@ impl App {
             scratch: TextEdit::default(),
             pictures: ImageCache::new(Arc::new(|| {})),
             sizes: RefCell::default(),
+            heights: RefCell::default(),
+            drawn: RefCell::default(),
+            built_at: Cell::new((0.0, 0.0)),
         }
     }
 
@@ -537,7 +550,17 @@ impl App {
         if !self.fold || self.tree.is_paragraph(id) || self.tree[id].is_blank() || self.tree.picture(id).is_some() {
             return true;
         }
-        self.me.is_some_and(|me| self.tree[id].parent == me || self.tree.chain(me).contains(&id))
+        // `id` is on the chain from the caret's block up to its paragraph, or it is the caret's
+        // block's parent (which that chain already includes).
+        self.me.is_some_and(|me| {
+            let mut at = me;
+            loop {
+                if at == id || at == ROOT {
+                    return at == id;
+                }
+                at = self.tree[at].parent;
+            }
+        })
     }
 
     // ---- where you are ----
@@ -566,7 +589,7 @@ impl App {
     /// does, so a thought that starts a new column comes in with the page.
     fn slide(&mut self, id: Id, tx: &mut Tx) {
         let (w, x) = self.seen.get();
-        let to = layout::along(w, self.shown().columns(), x, self.tree.chain(id).len() - 1, self.is_boxed(id));
+        let to = layout::along(w, self.shown().columns(), x, self.tree.depth(id), self.is_boxed(id));
         // Even when it's in view already, so a slide to somewhere else stops.
         tx.scroll_to_with("across", to.unwrap_or(x), 0.0, theme::MOVE);
         if x > 0.0 {
@@ -774,6 +797,8 @@ impl App {
         self.history.run = None;
         self.whole = false;
         self.tree = snap.tree;
+        self.heights.borrow_mut().clear();
+        self.drawn.borrow_mut().clear();
         self.me = snap.me.filter(|&id| self.tree.has(id));
         for id in self.tree.order() {
             self.field(id).focused = false;
@@ -1394,6 +1419,8 @@ impl App {
             *body = wiki_text(&format!("[[{title}]]"));
         }
         self.tree = left;
+        self.heights.borrow_mut().clear();
+        self.drawn.borrow_mut().clear();
         self.journal.read_path(&path);
         self.listed += 1;
         self.me = Some(id);
@@ -1643,6 +1670,8 @@ impl App {
             self.keep_version(&self.path(), text, Pace::Now);
         }
         self.me = None;
+        self.heights.borrow_mut().clear();
+        self.drawn.borrow_mut().clear();
         self.last = self.snap();
         self.history = History::default();
         (self.dirty, self.save_at) = (false, None);
@@ -2120,6 +2149,8 @@ impl App {
     /// Takes what was written out of memory, so none of it is kept while the vault is locked.
     fn forget_writing(&mut self) {
         self.tree = Tree::default();
+        self.heights.borrow_mut().clear();
+        self.drawn.borrow_mut().clear();
         self.me = None;
         self.head = TextEdit::default();
         self.retitled = false;
@@ -2335,6 +2366,8 @@ impl App {
         self.head = TextEdit::new(title);
         self.retitled = true;
         self.tree = Tree::parse(&body);
+        self.heights.borrow_mut().clear();
+        self.drawn.borrow_mut().clear();
         self.me = None;
         self.record(tx);
         self.toast = Some(Toast { text: format!("Brought back the version from {}.", history::label(&version.when)), act: Some(Act::Undo), until: None });
@@ -2666,10 +2699,10 @@ impl App {
     /// Looks through every block again, keeping the current match if there's still one.
     fn find_look(&mut self) {
         let Some(f) = &self.find else { return };
-        let needle = f.query.text.clone();
+        let needle = search::folded_needle(&f.query.text);
         let mut hits = vec![];
         for id in self.tree.order() {
-            for r in search::occurrences(&needle, &self.tree[id].body.text) {
+            for r in search::occurrences_of(&needle, &self.tree[id].body.text) {
                 hits.push((id, r));
             }
         }
@@ -2683,8 +2716,8 @@ impl App {
 
     /// The first match at or after `at` in block `id`, in reading order, or the first one there is.
     fn find_from(&mut self, id: Id, at: usize) {
-        let order = self.tree.order();
-        let rank = |k: &Id| order.iter().position(|o| o == k).unwrap_or(0);
+        let ranks: HashMap<Id, usize> = self.tree.order().into_iter().enumerate().map(|(n, id)| (id, n)).collect();
+        let rank = |k: &Id| ranks.get(k).copied().unwrap_or(0);
         let here = (rank(&id), at);
         let Some(f) = &mut self.find else { return };
         f.at = f.hits.iter().position(|(k, r)| (rank(k), r.start) >= here).or((!f.hits.is_empty()).then_some(0));
@@ -3491,6 +3524,15 @@ pub fn setup(s: &mut App, wake: rune::Waker) {
 pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     // Starts queued renders and says whether any finished, so the page draws them.
     let mut changed = s.math.changed();
+    // A long page draws only the blocks near the viewport, and scrolling doesn't rebuild the
+    // view by itself: once the scroll carries past the margin that was built, build again so
+    // what's scrolled to gets drawn.
+    if s.tree.len() > 200 {
+        let (y, x) = s.built_at.get();
+        if (s.scroll.get() - y).abs() > 600.0 || (s.seen.get().1 - x).abs() > 600.0 {
+            changed = true;
+        }
+    }
     if let Some(start) = s.noise {
         let t = ((now - start) / NOISE) as f32;
         s.title.set(settling(&s.name(), t, ((now - start) / NOISE_STEP) as i32));

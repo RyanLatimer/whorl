@@ -675,9 +675,18 @@ impl Notes {
         let mut defs: HashMap<String, String> = HashMap::new();
         let mut def_order: Vec<String> = Vec::new();
         for body in bodies {
+            // A body with no `[^` in it has no footnote to give or take, definitions included.
+            if !body.text.contains("[^") {
+                continue;
+            }
             for p in body.paragraphs() {
                 let text = &body.text[p.range.clone()];
                 if p.block == Block::Code && !row_line(p.block, p.soft_break, text) {
+                    continue;
+                }
+                // Both a definition and a reference start with `[^`; a paragraph without one
+                // can contribute neither, whatever else it says.
+                if !text.contains("[^") {
                     continue;
                 }
                 // A definition's own label isn't a reference, but what it says can be.
@@ -717,6 +726,26 @@ impl Notes {
     pub fn number(&self, label: &str) -> Option<usize> {
         self.numbers.get(label).copied()
     }
+
+    /// A cheap stand-in for the whole thing, for memo keys: the same notes, numbered the same,
+    /// hash the same. (The map's iteration order isn't stable, so its entries are summed.)
+    pub fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut sum = 0u64;
+        for (label, number) in &self.numbers {
+            let mut e = std::collections::hash_map::DefaultHasher::new();
+            label.hash(&mut e);
+            number.hash(&mut e);
+            sum = sum.wrapping_add(e.finish());
+        }
+        sum.hash(&mut h);
+        for note in &self.list {
+            note.number.hash(&mut h);
+            note.source.hash(&mut h);
+        }
+        h.finish()
+    }
 }
 
 /// The Markdown of a span of a block's text.
@@ -734,7 +763,13 @@ fn row_line(block: Block, soft: bool, text: &str) -> bool {
 pub fn is_rich(edit: &TextEdit) -> bool {
     edit.paragraphs().iter().any(|p| {
         let text = &edit.text[p.range.clone()];
-        if p.block == Block::Code { row_line(p.block, p.soft_break, text) } else { !raw_spans(text).is_empty() }
+        if p.block == Block::Code {
+            row_line(p.block, p.soft_break, text)
+        } else {
+            // A raw span starts at a `$` or a `[^`: without either there is none to find, and
+            // `contains` (a substring search) is far cheaper than scanning char by char.
+            (text.contains('$') || text.contains("[^")) && !raw_spans(text).is_empty()
+        }
     })
 }
 

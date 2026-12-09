@@ -212,27 +212,82 @@ impl Journal {
         let mut changed = folders != self.folders;
         self.folders = folders;
         let gone: Vec<PathBuf> = self.stamps.keys().filter(|p| !found.contains_key(*p)).cloned().collect();
-        for path in gone {
-            self.stamps.remove(&path);
-            changed |= self.read_path(&path);
+        for path in &gone {
+            self.stamps.remove(path);
         }
-        for (path, stamp) in found {
-            // A file the lists don't hold is read again even when it's unchanged: it may have
-            // been taken out here, and brought back by an undo.
-            if self.stamps.get(&path) != Some(&stamp) || !self.is_listed(&path) {
-                changed |= self.read_path(&path);
-                self.stamps.insert(path, stamp);
+        // A file the lists don't hold is read again even when it's unchanged: it may have been
+        // taken out here, and brought back by an undo.
+        let reload: Vec<(PathBuf, Stamp)> = found
+            .into_iter()
+            .filter(|(path, stamp)| self.stamps.get(path) != Some(stamp) || !self.is_listed(path))
+            .collect();
+        let todo = gone.len() + reload.len();
+        if todo < 64 {
+            for path in &gone {
+                changed |= self.read_path(path);
             }
+            for (path, stamp) in &reload {
+                changed |= self.read_path(path);
+                self.stamps.insert(path.clone(), *stamp);
+            }
+            return changed;
+        }
+        // Opening a vault reads everything: reading and parsing files in parallel is several
+        // times faster, and putting them into the lists afterwards is the same either way.
+        let loaded = self.load_many(&gone, &reload);
+        for (path, stamp) in &reload {
+            self.stamps.insert(path.clone(), *stamp);
+        }
+        for one in loaded {
+            changed |= match one {
+                Loaded::Day(date, day) => {
+                    let was = self.days.remove(&date).is_some();
+                    let is = day.is_some();
+                    if let Some(day) = day {
+                        self.days.insert(date, day);
+                    }
+                    was || is
+                }
+                Loaded::Note(path, note) => {
+                    let was = self.notes.remove(&path).is_some();
+                    let is = note.is_some();
+                    if let Some(note) = note {
+                        self.notes.insert(path, note);
+                    }
+                    was || is
+                }
+            };
         }
         changed
     }
 
+    /// Reads and parses the given files on several threads at once, in the order given.
+    fn load_many(&self, gone: &[PathBuf], reload: &[(PathBuf, Stamp)]) -> Vec<Loaded> {
+        let paths: Vec<&PathBuf> = gone.iter().chain(reload.iter().map(|(p, _)| p)).collect();
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).max(1);
+        let each = paths.len().div_ceil(cores * 4).max(1);
+        let parts: Vec<Vec<Loaded>> = std::thread::scope(|s| {
+            let parts: Vec<_> = paths.chunks(each).map(|part| s.spawn(|| part.iter().map(|p| self.load_one(p)).collect::<Vec<_>>())).collect();
+            parts.into_iter().map(|p| p.join().expect("a load that ends")).collect()
+        });
+        parts.into_iter().flatten().collect()
+    }
+
+    /// One file read and parsed, without touching the lists: the reading half of `read_path`.
+    fn load_one(&self, path: &Path) -> Loaded {
+        match date_of(path).filter(|_| path.parent() == Some(&self.folder)) {
+            Some(date) => Loaded::Day(date, self.read_page(path).ok().filter(|s| !s.trim().is_empty()).map(|s| Day::of(&Tree::parse(&s)))),
+            None => Loaded::Note(path.to_path_buf(), self.read_page(path).ok().and_then(|s| Note::of(path, &s))),
+        }
+    }
+
     /// Every day and note file in the folder, with its stamp, and every folder of notes.
     fn scan(&self) -> (BTreeMap<PathBuf, Stamp>, BTreeSet<PathBuf>) {
-        let (mut files, mut folders) = (BTreeMap::new(), BTreeSet::new());
+        let (mut paths, mut folders) = (Vec::new(), BTreeSet::new());
         for entry in std::fs::read_dir(&self.folder).into_iter().flatten().flatten() {
-            if date_of(&entry.path()).is_some() {
-                files.insert(entry.path(), stamp(&entry));
+            let path = entry.path();
+            if date_of(&path).is_some() {
+                paths.push(path);
             }
         }
         let mut left = vec![self.notes_folder()];
@@ -244,11 +299,24 @@ impl Journal {
                     folders.insert(path.clone());
                     left.push(path);
                 } else if path.extension().is_some_and(|e| e == "whorl") {
-                    files.insert(path.clone(), stamp(&entry));
+                    paths.push(path);
                 }
             }
         }
-        (files, folders)
+        // Stamping a file is a stat each; on a large vault that dominates a refresh, so the
+        // stats are spread over threads once there are enough of them to be worth it.
+        let stamped: Vec<(PathBuf, Stamp)> = if paths.len() > 512 {
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).max(1);
+            let each = paths.len().div_ceil(cores).max(1);
+            let parts: Vec<Vec<(PathBuf, Stamp)>> = std::thread::scope(|s| {
+                let parts: Vec<_> = paths.chunks(each).map(|part| s.spawn(|| part.iter().map(|p| (p.clone(), stamp_of(p))).collect::<Vec<_>>())).collect();
+                parts.into_iter().map(|p| p.join().expect("a scan that ends")).collect()
+            });
+            parts.into_iter().flatten().collect()
+        } else {
+            paths.iter().map(|p| (p.clone(), stamp_of(p))).collect()
+        };
+        (stamped.into_iter().collect(), folders)
     }
 
     fn is_listed(&self, path: &Path) -> bool {
@@ -636,8 +704,10 @@ fn search_pages(pages: &[Searched], q: &Query, typos: bool) -> [Vec<Hit>; 3] {
         }
         let before = writing.len();
         for (i, block) in text.blocks.iter().enumerate() {
-            // Most writing is ruled out here, without a closer look.
-            if !typos && !q.needed().all(|n| q.is_in(n, &text.folded[i])) {
+            // Most writing is ruled out here, without a closer look. With typos forgiven the
+            // screen widens to `might_match`, which still only rules out the impossible.
+            let ruled_out = if typos { !q.might_match(&text.folded[i]) } else { !q.needed().all(|n| q.is_in(n, &text.folded[i])) };
+            if ruled_out {
                 continue;
             }
             if let Some(p) = search::passage(q, &search::Field::new(block), typos) {
@@ -688,9 +758,15 @@ pub struct Hit {
     score: f32,
 }
 
-fn stamp(entry: &std::fs::DirEntry) -> Stamp {
-    let meta = entry.metadata().ok();
+fn stamp_of(path: &Path) -> Stamp {
+    let meta = std::fs::metadata(path).ok();
     (meta.as_ref().and_then(|m| m.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH), meta.map_or(0, |m| m.len()))
+}
+
+/// A file read and parsed by `load_one`, ready to put in the lists.
+enum Loaded {
+    Day(jiff::civil::Date, Option<Day>),
+    Note(PathBuf, Option<Note>),
 }
 
 fn date_of(path: &Path) -> Option<Date> {
