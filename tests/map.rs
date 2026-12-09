@@ -247,9 +247,9 @@ impl Window {
 fn the_map_opens_from_the_palette_and_escape_returns() {
     let mut w = Window::new("palette", EXAMPLE);
     w.ctrl('k');
-    w.write("map of this");
+    w.write("page map");
     let first = w.rt.state.palette.as_ref().unwrap().offers.first().map(|o| o.label.clone());
-    assert_eq!(first.as_deref(), Some("Map of this page"));
+    assert_eq!(first.as_deref(), Some("Page map"));
     w.press(Key::Enter);
     w.settle();
     assert_eq!(w.map().scope, Scope::Page);

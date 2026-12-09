@@ -668,7 +668,7 @@ fn search_forgives_and_remembers() {
     };
     for (query, found) in [
         ("don't", "We don’t go to the café."), ("cafe", "We don’t go to the café."), ("bakrey", "The bakery has gone."), ("icecream", "Ice cream by the river"), ("go", "We don’t go to the café."),
-        ("\"has gone\"", "The bakery has gone."), ("\"gone has\"", ""), ("river bakery", "Ice cream by the river"), ("theme", "Switch between light and dark"), ("new note", "New note"), ("zzz", ""),
+        ("\"has gone\"", "The bakery has gone."), ("\"gone has\"", ""), ("river bakery", "Ice cream by the river"), ("theme", "Dark mode"), ("new note", "New note"), ("zzz", ""),
     ] {
         assert_eq!(first(&mut w, query), found, "{query}");
     }

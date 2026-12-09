@@ -351,7 +351,7 @@ impl Journal {
     /// changed if it can't be done.
     pub fn encrypt(&mut self, passphrase: &str) -> Result<(), String> {
         if self.is_encrypted() {
-            return Err("This vault is already encrypted.".into());
+            return Err("Already encrypted".into());
         }
         let (lock, key) = Lock::new(passphrase);
         self.convert(Some((lock, key)))
@@ -360,7 +360,7 @@ impl Journal {
     /// Writes every page back as plain Markdown, and takes the lock file away.
     pub fn decrypt(&mut self) -> Result<(), String> {
         if !matches!(self.seal, Seal::Open(..)) {
-            return Err("This vault isn’t open, so it can’t be made plain.".into());
+            return Err("Vault isn’t open — can’t decrypt it.".into());
         }
         self.convert(None)
     }
@@ -424,7 +424,7 @@ impl Journal {
         discard(&temps);
         let lock_gone = !turning_on || std::fs::remove_file(&lock_path).is_ok() || !lock_path.exists();
         let pages_back = pages[..swapped].iter().all(|(path, text)| write_whole(path, &form(was, text)).is_ok());
-        let undone = if lock_gone && pages_back { "Nothing was changed." } else { "Some of it couldn’t be put back, so check the vault." };
+        let undone = if lock_gone && pages_back { "Nothing was changed." } else { "Partly restored — check the vault." };
         Err(format!("Couldn’t change the vault: {e}. {undone}"))
     }
 

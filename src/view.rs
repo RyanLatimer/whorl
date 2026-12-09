@@ -209,7 +209,7 @@ fn bar(s: &App, cx: &Cx<App>, t: &Theme, w: f32) -> El {
         corner = corner.fill(t.side).border_sides([0.0, 1.0, 0.0, 0.0], t.line);
     }
     if w >= SIDE_MIN {
-        corner = corner.child(tool("sidebar", if s.sidebar { "Hide the sidebar" } else { "Show the sidebar" }, &format!("{MOD}\\"), &icons::SIDEBAR, s.sidebar, t, |s, tx| s.run(Command::Sidebar, tx)).fill(t.page));
+        corner = corner.child(tool("sidebar", if s.sidebar { "Hide sidebar" } else { "Show sidebar" }, &format!("{MOD}\\"), &icons::SIDEBAR, s.sidebar, t, |s, tx| s.run(Command::Sidebar, tx)).fill(t.page));
     }
     let date = match s.page {
         Page::Day(d) => Some(d),
@@ -222,7 +222,7 @@ fn bar(s: &App, cx: &Cx<App>, t: &Theme, w: f32) -> El {
         .child(off(tool("older", "Earlier day", &format!("{MOD}["), &icons::BACK, false, t, |s, tx| s.turn(false, tx)), can(false)))
         .child(off(tool("newer", "Later day", &format!("{MOD}]"), &icons::ON, false, t, |s, tx| s.turn(true, tx)), can(true)));
     if date != Some(journal::today()) {
-        days = days.child(press("today", "Today", t, |s, tx| s.run(Command::Today, tx)).h(28.0).px(10.0).mx(6.0).border(1.0, t.line).help(format!("Go to today   {MOD}T"))
+        days = days.child(press("today", "Today", t, |s, tx| s.run(Command::Today, tx)).h(28.0).px(10.0).mx(6.0).border(1.0, t.line).help(format!("Today   {MOD}T"))
             .child(text("Today").font(theme::LABEL).color(t.ink)));
     }
     left = left.child(days).child(text(s.name()).key("name").font(theme::NAME).color(t.ink).ml(8.0).truncate().live_opacity(s.named.smooth(theme::MOVE)));
@@ -250,20 +250,20 @@ fn bar(s: &App, cx: &Cx<App>, t: &Theme, w: f32) -> El {
     }
     let mut right = clear("bar-right");
     if matches!(s.page, Page::Note(_)) {
-        right = right.child(tool("delete-note", "Delete this note", "", &icons::TRASH, false, t, |s, tx| s.run(Command::Delete, tx)));
+        right = right.child(tool("delete-note", "Delete note", "", &icons::TRASH, false, t, |s, tx| s.run(Command::Delete, tx)));
     }
     let right = right
         .child(off(tool("alone", Command::Alone.label(s), &format!("{MOD}E"), if s.alone { &icons::ALONE } else { &icons::BRANCHED }, s.alone, t, |s, tx| s.run(Command::Alone, tx)), s.tree.columns() > 1))
         .child(tool("fold", Command::Fold.label(s), &format!("{MOD}."), if s.fold { &icons::FOLD } else { &icons::FULL }, !s.fold, t,
             |s, tx| s.run(Command::Fold, tx)));
-    let right = right.child(tool("map", "Map of this page", "", &icons::MAP, s.map.is_some(), t, |s, tx| {
+    let right = right.child(tool("map", "Page map", "", &icons::MAP, s.map.is_some(), t, |s, tx| {
         if s.map.is_some() { s.close_map(tx) } else { s.open_map(map::Scope::Page, tx) }
     }));
     let right = right.child(tool("sizes", "Text size", &format!("{MOD}+   {MOD}−"), &icons::SIZE, s.sizing.is_some(), t, |s, _| s.sizing = if s.sizing.is_some() { None } else { Some(s.zoom) }));
     // The sidebar has its own.
-    let right = if side { right } else { right.child(tool("search", "Search and commands", &format!("{MOD}K"), &icons::SEARCH, false, t, |s, tx| s.open_palette(tx))) };
+    let right = if side { right } else { right.child(tool("search", "Search", &format!("{MOD}K"), &icons::SEARCH, false, t, |s, tx| s.open_palette(tx))) };
     let right = right
-        .child(tool("keys", "Keyboard shortcuts", &format!("{MOD}/"), &icons::KEYS, s.keys, t, |s, tx| s.run(Command::Keys, tx)));
+        .child(tool("keys", "Shortcuts", &format!("{MOD}/"), &icons::KEYS, s.keys, t, |s, tx| s.run(Command::Keys, tx)));
     row().key("bar").w_full().h(BAR_H).pr(8.0).window_drag().gap(if side { 8.0 } else { 0.0 }).items_center().child(corner).child(left.motion(theme::MOVE)).child(right)
 }
 
@@ -306,7 +306,7 @@ fn sidebar(s: &App, t: &Theme, w: f32, h: f32) -> El {
             .child(add("new-folder", "New folder", String::new(), &icons::NEW_FOLDER, |s, tx| s.run(Command::NewFolder, tx)))
             .child(add("new-note", "New note", format!("   {MOD}N"), &icons::PLUS, |s, tx| s.new_note(&s.journal.notes_folder(), tx)));
         let top = section(t, "Notes", Some(s.journal.notes.len()), buttons);
-        let search = row().key("search").role("button").label("Search and commands").w_full().h(32.0).px(8.0).gap(8.0).items_center().radius(4.0).border(1.0, t.line).hover(t.hover).press(t.on).focusable(true)
+        let search = row().key("search").role("button").label("Search").w_full().h(32.0).px(8.0).gap(8.0).items_center().radius(4.0).border(1.0, t.line).hover(t.hover).press(t.on).focusable(true)
             .preserve_focus_on_press(true).cursor(Cursor::Text).on_press_tx(|s: &mut App, tx| s.open_palette(tx))
             .child(icon(&icons::SEARCH, 16.0).color(t.muted)).child(text("Search").font(theme::LABEL).color(t.muted).grow(1.0)).child(text(format!("{MOD}K")).font(theme::SMALL).color(t.muted));
         let vault = row().key("vault").role("button").label(format!("Vault: {}", vault_name(&s.journal.folder))).grow(1.0).min_w(0.0).h(32.0).px(8.0).gap(8.0).items_center().radius(4.0).motion(Spring::NONE).hover(t.hover).press(t.on).focusable(true)
@@ -413,7 +413,7 @@ fn notes(s: &App, t: &Theme, branches: &Branches) -> (El, usize) {
     };
     let (mut list, mut rows) = (col().w_full().px(8.0), 0);
     if all.is_empty() && s.journal.folders.is_empty() && s.naming.is_none() {
-        list = list.child(row().key("notes-empty").w_full().h(ROW_H).px(8.0).items_center().child(text("For anything that isn’t about a day.").font(theme::SMALL).color(t.muted).truncate()));
+        list = list.child(row().key("notes-empty").w_full().h(ROW_H).px(8.0).items_center().child(text("No notes").font(theme::SMALL).color(t.muted).truncate()));
         rows += 1;
     }
     if let Some(n) = s.naming.as_ref().filter(|n| n.folder.is_none()) {
@@ -627,7 +627,7 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
     let day = match s.page {
         Page::Day(d) => journal::long(d),
         Page::Note(_) => "Note".into(),
-        Page::File(_) => "A page from elsewhere".into(),
+        Page::File(_) => "File".into(),
     };
     // It stays put when the page slides along.
     let head_w = if columns == 1 { widths.entry } else { w - left - layout::edge(w) } - 2.0 * SIDE;
@@ -731,7 +731,7 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
             .child(list)
             .child(el().w_full().h(1.0).fill(t.line))
             .child(row().w_full().h(26.0).px(10.0).items_center().gap(10.0)
-                .child(text("Enter to link · Esc to leave it").font(theme::SMALL).color(t.muted)));
+                .child(text("Enter link · Esc close").font(theme::SMALL).color(t.muted)));
         sheet = sheet.child(picker);
     }
     let foot_at = top + tall + notes_h;
@@ -901,9 +901,9 @@ fn block(s: &App, tree: &Tree, t: &Theme, id: Id, w: f32, folded: Option<(f32, b
             press(format!("{key}-{id}"), label, t, move |s, tx| f(s, id, tx)).size(20.0, 20.0).radius(10.0).fill(t.raised).border(1.0, t.wire).hover_border(t.ink)
                 .tab_index(-1).press_scale(0.88).transition(Transition::scale(0.7).allow_small_scale().springs(theme::FADE)).enter_delay(0.16).help(format!("{label}   {keys}")).paint_order(3).child(icon(i, 12.0).color(t.ink))
         };
-        b = b.child(dot("led", "A thought this led to", "Tab", &icons::PLUS, App::led_to).pin(None, Some(MID - 10.0), Some(-10.0), None));
+        b = b.child(dot("led", "New thought", "Tab", &icons::PLUS, App::led_to).pin(None, Some(MID - 10.0), Some(-10.0), None));
         if !paragraph {
-            b = b.child(dot("beside", "Another below it", &format!("{MOD}Enter"), &icons::PLUS, App::beside).pin(Some(16.0), None, None, Some(-10.0)))
+            b = b.child(dot("beside", "New below", &format!("{MOD}Enter"), &icons::PLUS, App::beside).pin(Some(16.0), None, None, Some(-10.0)))
                 .child(dot("delete", "Delete", &format!("{MOD}Shift Backspace"), &icons::TRASH, App::delete).pin(None, None, Some(16.0), Some(-10.0)));
         }
     }
@@ -1118,7 +1118,7 @@ fn hint(s: &App, t: &Theme, w: f32, places: &std::collections::HashMap<Id, layou
     if x + 130.0 > w {
         return None;
     }
-    Some(row().key("hint").role("button").label("Add a thought this led to").absolute(x, top + p.mid() - 14.0).h(28.0)
+    Some(row().key("hint").role("button").label("New thought").absolute(x, top + p.mid() - 14.0).h(28.0)
         .px(6.0).gap(8.0).items_center().radius(4.0).hover(t.hover).cursor(Cursor::Pointer).preserve_focus_on_press(true)
         .transition(Transition::opacity()).enter_delay(0.5).on_press_tx(move |s: &mut App, tx| s.led_to(me, tx))
         .child(cap("Tab", t)).child(text("to branch").font(theme::LABEL).color(t.muted)))
@@ -1146,14 +1146,14 @@ fn find_bar(s: &App, t: &Theme, w: f32) -> El {
     };
     let can = n > 0;
     let query = text_input(&f.query, theme::ROW).key(FIND).label("Find").single_line().grow(1.0).min_w(0.0).color(t.ink).caret_color(t.ink).caret_style(caret())
-        .selection_color(t.selection).placeholder("Find in this page", t.muted).no_focus_ring().on_edit(|s: &mut App| s.find_query())
+        .selection_color(t.selection).placeholder("Find", t.muted).no_focus_ring().on_edit(|s: &mut App| s.find_query())
         .on_input_change(|s: &mut App, tx| s.find_typed(tx));
     let top = row().w_full().h(44.0).pl(12.0).pr(6.0).gap(4.0).items_center()
         .child(icon(&icons::SEARCH, 16.0).color(t.muted))
         .child(query)
         .child(text(count).font(theme::SMALL).color(t.muted).pl(4.0).pr(4.0))
-        .child(off(tool("find-prev", "Previous match", "Shift Enter", &icons::UP, false, t, |s, tx| s.step_find(false, tx)), can))
-        .child(off(tool("find-next", "Next match", "Enter", &icons::OPEN, false, t, |s, tx| s.step_find(true, tx)), can))
+        .child(off(tool("find-prev", "Previous", "Shift Enter", &icons::UP, false, t, |s, tx| s.step_find(false, tx)), can))
+        .child(off(tool("find-next", "Next", "Enter", &icons::OPEN, false, t, |s, tx| s.step_find(true, tx)), can))
         .child(tool("find-replace", if f.replacing { "Hide replace" } else { "Show replace" }, &format!("{MOD}H"), if f.replacing { &icons::OPEN } else { &icons::ON }, false, t, |s, tx| s.toggle_replace(tx)))
         .child(tool("find-close", "Close", "Esc", &icons::CLOSE, false, t, |s, tx| s.close_find(tx)));
     let mut bar = floating(t).key("find-bar").role("dialog").label("Find and replace").w(bw).absolute((w - bw - 16.0).max(8.0), BAR_H + 12.0)
@@ -1229,14 +1229,14 @@ fn palette(s: &App, t: &Theme, w: f32, h: f32) -> El {
         list = list.child(r);
     }
     if offers.is_empty() {
-        list = list.child(text("Nothing matches. Try fewer words, or a date like “dec 3”.").font(theme::LABEL).color(t.muted).px(10.0).py(10.0));
+        list = list.child(text("No matches").font(theme::LABEL).color(t.muted).px(10.0).py(10.0));
     }
     floating(t).key("palette").role("dialog").label("Search").w(pw).max_h(h * 0.7).absolute((w - pw) / 2.0, (h * 0.12).max(16.0))
         .transition(Transition::scale(0.96).springs(theme::FADE)).modal_tx(true, |s: &mut App, tx| s.close_palette(tx))
         .child(row().w_full().h(52.0).px(16.0).gap(10.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line)
             .child(icon(&icons::SEARCH, 16.0).color(t.muted))
             .child(text_input(&p.query, theme::TITLE.lh(20.0)).key("query").label("Search").single_line().grow(1.0).min_w(0.0).color(t.ink).caret_color(t.ink).caret_style(caret()).selection_color(t.selection)
-                .placeholder("Search your writing, or go to a day", t.muted).no_focus_ring().on_edit(|s: &mut App| s.query())
+                .placeholder("Search", t.muted).no_focus_ring().on_edit(|s: &mut App| s.query())
                 .on_input_change(|s: &mut App, tx| {
                     s.look();
                     tx.scroll_to_instant("offers", 0.0, 0.0);
@@ -1275,7 +1275,7 @@ fn sizes(s: &App, t: &Theme, zoom: f32, from: f32) -> El {
     floating(t).key("sizes-menu").role("dialog").label("Text size").radius(6.0 * k).padding(4.0 * k).pin(None, Some(BAR_H * from), Some(8.0 * from), None).motion(Spring::NONE)
         .transition(Transition::opacity().springs(theme::FADE)).modal(true, |s: &mut App| s.sizing = None)
         .child(row().items_center().gap(2.0 * k).child(step("smaller", "Smaller text", &icons::MINUS, -0.1, s.zoom > 0.7))
-            .child(press("size-reset", "Put the text size back", t, |s, tx| {
+            .child(press("size-reset", "Reset size", t, |s, tx| {
                 s.set_zoom(1.0);
                 tx.instant();
             }).size(56.0 * k, 32.0 * k).radius(4.0 * k).child(text(format!("{:.0}%", s.zoom * 100.0)).font(font).color(t.ink)))
@@ -1285,7 +1285,7 @@ fn sizes(s: &App, t: &Theme, zoom: f32, from: f32) -> El {
 /// The lock screen: the vault's name, and where its passphrase goes. Nothing else of it is shown.
 fn lock_screen(s: &App, t: &Theme, w: f32, h: f32) -> El {
     let wrong = s.unlock_wrong;
-    let said = if wrong { "That isn’t the passphrase for this vault.".to_owned() } else { s.locked_why.unwrap_or_default().to_owned() };
+    let said = if wrong { "Wrong passphrase".to_owned() } else { s.locked_why.unwrap_or_default().to_owned() };
     let field = row().w_full().h(40.0).px(12.0).items_center().radius(4.0).border(1.0, if wrong { t.ink } else { t.line }).child(
         text_input(&s.unlock, theme::TITLE).key(UNLOCK).label("Passphrase").single_line().secure().grow(1.0).min_w(0.0).color(t.ink).caret_color(t.ink).caret_style(caret())
             .selection_color(t.selection).placeholder("Passphrase", t.muted).no_focus_ring().on_edit(|s: &mut App| &mut s.unlock)
@@ -1297,7 +1297,7 @@ fn lock_screen(s: &App, t: &Theme, w: f32, h: f32) -> El {
     let card = col().w(320.0).gap(16.0).role("dialog").label("Lock screen").child(mark).child(name).child(field)
         .child(text(said).font(theme::LABEL).color(if wrong { t.ink } else { t.muted }).wrap().w_full().min_h(20.0))
         .child(go)
-        .child(text("Without the passphrase, the pages in this vault can’t be read.").font(theme::SMALL).color(t.muted).wrap().w_full());
+        .child(text("Pages can’t be read without it.").font(theme::SMALL).color(t.muted).wrap().w_full());
     col().key("lock-screen").w_full().h_full().fill(t.page).items_center().justify_center().child(dots(s, t, w)).child(card.pb(h * 0.08))
 }
 
@@ -1318,21 +1318,21 @@ fn vault_dialog(s: &App, t: &Theme, w: f32, h: f32) -> El {
             };
             let note = match say {
                 Some(problem) => text(problem.clone()).font(theme::LABEL).color(t.ink),
-                None => text("At least eight characters. Pick one you’ll remember, and keep a copy somewhere safe.").font(theme::LABEL).color(t.muted),
+                None => text("At least 8 characters. Keep a copy safe.").font(theme::LABEL).color(t.muted),
             };
             let body = col().w_full().gap(14.0)
-                .child(text("Each page is sealed with a key made from this passphrase, so the files on disk are no longer plain text. File and folder names stay as they are.").font(theme::LABEL).color(t.ink).wrap().w_full())
-                .child(text("If you lose this passphrase, nothing in the vault can be read again, and Whorl can’t reset it.").font(theme::TITLE).color(t.ink).wrap().w_full())
-                .child(field(PASS, pass, "Passphrase", "At least eight characters", App::pass_field))
-                .child(field(AGAIN, again, "Again", "The same again", App::again_field))
+                .child(text("Pages are encrypted on disk. File and folder names stay plain.").font(theme::LABEL).color(t.ink).wrap().w_full())
+                .child(text("Lose the passphrase and nothing can be read again. There’s no reset.").font(theme::TITLE).color(t.ink).wrap().w_full())
+                .child(field(PASS, pass, "Passphrase", "At least 8 characters", App::pass_field))
+                .child(field(AGAIN, again, "Again", "Same passphrase", App::again_field))
                 .child(note.wrap().w_full().min_h(20.0));
             let go = press("vault-go", "Encrypt", t, |s, tx| s.encrypt_now(tx)).px(14.0).fill(t.ink).child(text("Encrypt").font(theme::LABEL).color(t.page));
-            ("Encrypt this vault", body, go)
+            ("Encrypt vault", body, go)
         }
         Some(VaultDialog::Decrypt) | None => {
-            let body = col().w_full().child(text("Every page is saved as plain text again, so anyone who can open the folder can read them.").font(theme::LABEL).color(t.ink).wrap().w_full());
-            let go = press("vault-go", "Turn off encryption", t, |s, tx| s.decrypt_now(tx)).px(14.0).fill(t.ink).child(text("Turn off encryption").font(theme::LABEL).color(t.page));
-            ("Turn off encryption", body, go)
+            let body = col().w_full().child(text("Pages become plain text. Anyone with this folder can read them.").font(theme::LABEL).color(t.ink).wrap().w_full());
+            let go = press("vault-go", "Decrypt", t, |s, tx| s.decrypt_now(tx)).px(14.0).fill(t.ink).child(text("Decrypt").font(theme::LABEL).color(t.page));
+            ("Decrypt vault", body, go)
         }
     };
     let bottom = row().w_full().gap(8.0).justify_end().child(button("vault-cancel", "Cancel", t, |s, _| s.vault = None)).child(go);
@@ -1346,10 +1346,10 @@ fn vault_dialog(s: &App, t: &Theme, w: f32, h: f32) -> El {
 
 fn keys(t: &Theme, w: f32, h: f32) -> El {
     let groups: [(&str, &[(&str, &str)]); 4] = [
-        ("Writing", &[("Enter", "New line"), ("Tab", "A thought this led to"), ("{}Enter", "Another thought below this one, or the next paragraph"), ("{}Enter on an empty thought", "Step back out"), ("- and a space", "A list. Tab at the start of an item nests it"), ("[ ] and a space", "A box to tick, in a list or a thought"), ("{}Shift H", "Highlight")]),
-        ("Getting around", &[("Arrow keys", "Through the page, as it looks"), (if cfg!(target_os = "macos") { "Option and an arrow" } else { "Alt and an arrow" }, "From thought to thought"), ("Shift Tab", "Back to what this came from"), ("{}Click", "A [[link]] to the page it names"), ("Esc", "Let go, and see everything")]),
-        ("Rearranging", &[(if cfg!(target_os = "macos") { "Option Shift and an arrow" } else { "Alt Shift and an arrow" }, "Move this, with everything it led to"), ("{}Shift Backspace", "Delete it"), ("{}Z", "Undo anything")]),
-        ("Journal", &[("{}N", "New note"), ("{}K", "Search, or go to a day"), ("{}[   {}]", "Earlier or later day"), ("{}T", "Today"), ("{}E", "Hide or show thoughts"), ("{}.", "Fold or unfold long thoughts"), ("{}+   {}−", "Text size"), ("{}F", "Find in this page"), ("{}H", "Find and replace"), ("{}L", "Lock the vault")]),
+        ("Writing", &[("Enter", "New line"), ("Tab", "New thought"), ("{}Enter", "New thought or paragraph below"), ("{}Enter on an empty thought", "Back out"), ("- and a space", "List · Tab at start nests"), ("[ ] and a space", "Tick box (list or thought)"), ("{}Shift H", "Highlight")]),
+        ("Getting around", &[("Arrow keys", "Move around the page"), (if cfg!(target_os = "macos") { "Option and an arrow" } else { "Alt and an arrow" }, "From thought to thought"), ("Shift Tab", "Back to parent thought"), ("{}Click", "Open [[link]]"), ("Esc", "Show everything")]),
+        ("Rearranging", &[(if cfg!(target_os = "macos") { "Option Shift and an arrow" } else { "Alt Shift and an arrow" }, "Move with its thoughts"), ("{}Shift Backspace", "Delete it"), ("{}Z", "Undo anything")]),
+        ("Journal", &[("{}N", "New note"), ("{}K", "Search or day"), ("{}[   {}]", "Earlier or later day"), ("{}T", "Today"), ("{}E", "Hide or show thoughts"), ("{}.", "Fold or unfold long thoughts"), ("{}+   {}−", "Text size"), ("{}F", "Find in page"), ("{}H", "Find and replace"), ("{}L", "Lock vault")]),
     ];
     let mut body = col().w_full().padding(20.0).gap(20.0);
     for (name, rows) in groups {
@@ -1361,9 +1361,9 @@ fn keys(t: &Theme, w: f32, h: f32) -> El {
     }
     let dw = 520.0f32.min(w - 32.0);
     let dh = (h - 64.0).min(620.0);
-    floating(t).key("keys-dialog").role("dialog").label("Keyboard shortcuts").w(dw).max_h(dh).absolute((w - dw) / 2.0, ((h - dh) / 2.0).max(16.0))
+    floating(t).key("keys-dialog").role("dialog").label("Shortcuts").w(dw).max_h(dh).absolute((w - dw) / 2.0, ((h - dh) / 2.0).max(16.0))
         .transition(Transition::scale(0.96).springs(theme::FADE)).modal(true, |s: &mut App| s.keys = false)
-        .child(row().w_full().h(52.0).pl(20.0).pr(10.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line).child(text("Keyboard shortcuts").font(theme::TITLE).color(t.ink).grow(1.0))
+        .child(row().w_full().h(52.0).pl(20.0).pr(10.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line).child(text("Shortcuts").font(theme::TITLE).color(t.ink).grow(1.0))
             .child(tool("keys-close", "Close", "Esc", &icons::CLOSE, false, t, |s, _| s.keys = false)))
         .child(col().key("keys-scroll").w_full().shrink().min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(body))
 }
@@ -1407,14 +1407,14 @@ fn versions(s: &App, t: &Theme, w: f32, h: f32) -> Option<El> {
             }
             None => {
                 preview = preview.child(col().w_full().grow(1.0).px(24.0).py(24.0).justify_center()
-                    .child(text("Nothing kept yet. Whorl keeps a version as you write, at most one every few minutes, and one each time you open the page.").font(theme::LABEL).color(t.muted).wrap()));
+                    .child(text("No versions kept yet").font(theme::LABEL).color(t.muted).wrap()));
             }
         }
 
         let mut foot = row().w_full().h(56.0).px(16.0).gap(12.0).items_center().border_sides([1.0, 0.0, 0.0, 0.0], t.line)
-            .child(text("Arrow keys to choose · Enter to bring it back").font(theme::SMALL).color(t.muted).grow(1.0));
+            .child(text("Choose with arrows · Enter restores").font(theme::SMALL).color(t.muted).grow(1.0));
         if picked.is_some() {
-            foot = foot.child(button("bring-back", "Bring it back", t, |s, tx| s.bring_back(tx)));
+            foot = foot.child(button("bring-back", "Restore", t, |s, tx| s.bring_back(tx)));
         }
         let head = row().w_full().h(52.0).pl(20.0).pr(10.0).gap(10.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line)
             .child(text("History").font(theme::TITLE).color(t.ink))
@@ -1429,17 +1429,17 @@ fn versions(s: &App, t: &Theme, w: f32, h: f32) -> Option<El> {
 
 /// How many lines bringing a version back would add, and take out.
 fn summary(lines: &[Change]) -> String {
-    let count = |n: usize| if n == 1 { "1 line".to_owned() } else { format!("{n} lines") };
+    let count = |n: usize, sign: &str| if n == 1 { format!("{sign}1 line") } else { format!("{sign}{n} lines") };
     let added = lines.iter().filter(|c| matches!(c, Change::Added(_))).count();
     let taken = lines.iter().filter(|c| matches!(c, Change::Removed(_))).count();
     let mut parts = vec![];
     if added > 0 {
-        parts.push(format!("adds {}", count(added)));
+        parts.push(count(added, "+"));
     }
     if taken > 0 {
-        parts.push(format!("takes out {}", count(taken)));
+        parts.push(count(taken, "−"));
     }
-    if parts.is_empty() { "The same as the page now.".into() } else { format!("Bringing it back {}.", parts.join(" and ")) }
+    if parts.is_empty() { "Same as now".into() } else { parts.join(" · ") }
 }
 
 /// One line of a version. What bringing it back adds is marked and lit, and what it takes out is struck through.

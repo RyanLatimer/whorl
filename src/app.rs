@@ -181,13 +181,13 @@ impl Item {
             Item::Reveal => "Show in files".into(),
             Item::Delete => "Delete".into(),
             Item::Vault(folder) => vault_name(folder),
-            Item::OpenVault => "Open or create a vault…".into(),
-            Item::Forget => "Take off this list".into(),
+            Item::OpenVault => "Open vault…".into(),
+            Item::Forget => "Remove from list".into(),
             Item::Pin if s.menu_page().is_some_and(|p| s.is_pinned(&p)) => "Unpin".into(),
             Item::Pin => "Pin".into(),
             Item::Print => "Print…".into(),
-            Item::ExportPdf => "Export as PDF…".into(),
-            Item::ExportHtml => "Export as HTML…".into(),
+            Item::ExportPdf => "Export PDF…".into(),
+            Item::ExportHtml => "Export HTML…".into(),
         }
     }
 
@@ -1344,7 +1344,7 @@ impl App {
         // Brackets can't be in a link's title, so they're left out of both.
         let title: String = self.tree[id].first_line().chars().filter(|c| !"[]".contains(*c)).collect::<String>().trim().to_owned();
         if title.is_empty() || format::wiki_len(&format!("[[{origin}]]")).is_none() {
-            return self.say("That can’t be a note: it has no words to call it by.".into());
+            return self.say("Needs a first line to become a note.".into());
         }
         if !self.save() {
             return;
@@ -1779,7 +1779,7 @@ impl App {
                 return self.say(format!("Couldn’t delete “{name}”: {e}."));
             }
             history::follow(&self.journal.folder, &from, &to);
-            toast = Some(Toast { text: format!("Moved “{name}” to the Deleted folder."), act: Some(Act::Restore { from: to, to: from.clone(), open }), until: None });
+            toast = Some(Toast { text: format!("Moved “{name}” to Deleted folder."), act: Some(Act::Restore { from: to, to: from.clone(), open }), until: None });
         }
         self.journal.notes.remove(&from);
         self.unpin(&from);
@@ -1796,7 +1796,7 @@ impl App {
         let name = to.file_stem().unwrap_or_default().to_string_lossy();
         let to = if from.is_dir() { journal::free_folder(&home, &vault_name(to)) } else { journal::free(&home, &name, None) };
         if let Err(e) = std::fs::create_dir_all(&home).and_then(|()| std::fs::rename(from, &to)) {
-            return self.say(format!("Couldn’t bring it back: {e}. It’s still in {}.", from.display()));
+            return self.say(format!("Couldn’t bring it back: {e}. Still in {}.", from.display()));
         }
         history::follow(&self.journal.folder, from, &to);
         self.journal.refresh();
@@ -1828,7 +1828,7 @@ impl App {
         };
         // Someone else wrote to the file since: ask before writing over them.
         if found.is_some() && found != self.disk && found.as_deref() != Some(&source) {
-            let text = "This page was changed by another program, so your latest changes aren’t saved.".into();
+            let text = "Page changed by another program — changes aren’t saved.".into();
             self.toast = Some(Toast { text, act: Some(Act::Conflict), until: None });
             return false;
         }
@@ -1878,7 +1878,7 @@ impl App {
                 let theirs = self.journal.read_page(&self.path()).ok();
                 let copy = theirs.as_deref().filter(|t| !t.trim().is_empty()).map(|t| self.keep_copy(&page, t, "outside version")).transpose();
                 match copy {
-                    Err(e) => self.say(format!("Couldn’t keep the other version: {e}. Nothing was saved.")),
+                    Err(e) => self.say(format!("Couldn’t keep the other version: {e}.")),
                     Ok(copy) => {
                         self.disk = theirs;
                         if self.save() {
@@ -1892,11 +1892,11 @@ impl App {
                 let mine = self.source();
                 let copy = if mine.trim().is_empty() { Ok(None) } else { self.keep_copy(&page, &mine, "your version").map(Some) };
                 match copy {
-                    Err(e) => self.say(format!("Couldn’t keep your version: {e}. Nothing was changed.")),
+                    Err(e) => self.say(format!("Couldn’t keep your version: {e}.")),
                     Ok(copy) => {
                         self.load(page);
                         self.arrive(tx);
-                        self.say_kept("Took the outside version.", copy);
+                        self.say_kept("Took outside version.", copy);
                     }
                 }
             }
@@ -1996,11 +1996,11 @@ impl App {
         let name = self.name();
         if now.is_some() {
             self.reread(tx);
-            self.say(format!("“{name}” changed outside Whorl, so it’s up to date."));
+            self.say(format!("“{name}” changed outside Whorl."));
         } else {
             // What's written here stays on screen, and writing again makes the file again.
             self.disk = None;
-            self.say(format!("“{name}” was deleted outside Whorl. Anything you write here makes it again."));
+            self.say(format!("“{name}” deleted outside Whorl — writing here recreates it."));
         }
         tx.animated();
         true
@@ -2104,7 +2104,7 @@ impl App {
     /// Opens the dialog to choose a passphrase and encrypt a plain vault.
     pub fn open_encrypt(&mut self, tx: &mut Tx) {
         if self.journal.is_encrypted() {
-            return self.say("This vault is already encrypted.".into());
+            return self.say("Already encrypted".into());
         }
         self.palette = None;
         self.menu = None;
@@ -2155,7 +2155,7 @@ impl App {
             Ok(()) => {
                 self.vault = None;
                 self.touched = tx.clock();
-                self.say("Encrypted. Without the passphrase, nothing in this vault can be read again.".into());
+                self.say("Encrypted. Keep the passphrase safe — there’s no reset.".into());
                 if let Some(me) = self.me {
                     tx.focus_when_shown(field_key(me), false);
                 }
@@ -2167,7 +2167,7 @@ impl App {
     /// Opens the dialog that asks before the encryption is taken off.
     pub fn open_decrypt(&mut self, tx: &mut Tx) {
         if !self.journal.is_encrypted() {
-            return self.say("This vault isn’t encrypted.".into());
+            return self.say("Not encrypted".into());
         }
         self.palette = None;
         self.menu = None;
@@ -2184,7 +2184,7 @@ impl App {
         }
         self.vault = None;
         match self.journal.decrypt() {
-            Ok(()) => self.say("The encryption is off. Every page is plain text again.".into()),
+            Ok(()) => self.say("Encryption off. Pages are plain text again.".into()),
             Err(e) => self.say(e),
         }
         if let Some(me) = self.me {
@@ -2763,7 +2763,7 @@ impl App {
         let (title, kicker) = self.heading();
         let bytes = export::render(Format::Pdf, &title, kicker, &self.tree);
         match rune::PrintJob::pdf(bytes).job_name(title.clone()).print() {
-            Ok(rune::PrintOutcome::Unsupported) => self.say("Printing isn’t set up here. Export a PDF and print that.".into()),
+            Ok(rune::PrintOutcome::Unsupported) => self.say("Printing isn’t set up here. Export a PDF instead.".into()),
             Ok(_) => {}
             Err(e) => self.say(format!("Couldn’t print “{title}”: {e}.")),
         }
@@ -3008,7 +3008,7 @@ impl App {
         }
         // Only the case may be changing, which some systems say is there already.
         if to.exists() && to.canonicalize().ok() != was.canonicalize().ok() {
-            return self.say(format!("There’s already a folder called “{name}”."));
+            return self.say(format!("Folder “{name}” already exists."));
         }
         if let Err(e) = std::fs::rename(&was, &to) {
             return self.say(format!("Couldn’t rename “{}”: {e}.", vault_name(&was)));
@@ -3070,13 +3070,13 @@ impl App {
         if matches!(&self.page, Page::Note(p) if p.starts_with(folder)) {
             self.go(Page::Day(journal::today()), tx);
         }
-        self.toast = Some(Toast { text: format!("Moved “{name}” and its notes to the Deleted folder."), act: Some(Act::Restore { from: to, to: folder.to_owned(), open: false }), until: None });
+        self.toast = Some(Toast { text: format!("Moved “{name}” and its notes to Deleted folder."), act: Some(Act::Restore { from: to, to: folder.to_owned(), open: false }), until: None });
     }
 
     fn reveal(&mut self, path: &Path, tx: &mut Tx) {
         let path = if path.exists() { path } else { &self.journal.folder };
         if tx.reveal_path(path).is_err() {
-            self.say(format!("Your journal is in {}.", self.journal.folder.display()));
+            self.say(format!("Journal: {}", self.journal.folder.display()));
         }
     }
 
@@ -3168,7 +3168,7 @@ impl App {
             Command::MakeNote => self.make_note(tx),
             Command::Lock => {
                 if !self.journal.is_encrypted() {
-                    return self.say("This vault isn’t encrypted.".into());
+                    return self.say("Not encrypted".into());
                 }
                 self.lock(None, tx);
                 return;
@@ -3180,7 +3180,7 @@ impl App {
                 if let Some(program) = self.update.clone().filter(|_| self.save())
                     && let Err(e) = update::relaunch(&program, tx)
                 {
-                    self.say(format!("Couldn’t restart: {e}. The new version opens next time."));
+                    self.say(format!("Couldn’t restart: {e}. Opens next launch."));
                 }
                 return;
             }
@@ -3253,43 +3253,43 @@ impl App {
 impl Command {
     pub fn label(self, s: &App) -> &'static str {
         match self {
-            Command::Today => "Go to today",
-            Command::Fold if s.fold => "Show every thought in full",
-            Command::Fold => "Fold long thoughts",
+            Command::Today => "Today",
+            Command::Fold if s.fold => "Unfold thoughts",
+            Command::Fold => "Fold thoughts",
             Command::New => "New note",
-            Command::Delete => "Delete this note",
-            Command::Sidebar if s.sidebar => "Hide the sidebar",
-            Command::Sidebar => "Show the sidebar",
-            Command::Dark => "Switch between light and dark",
-            Command::Folder => "Open or create a vault…",
-            Command::NewFolder => "New folder for notes…",
+            Command::Delete => "Delete note",
+            Command::Sidebar if s.sidebar => "Hide sidebar",
+            Command::Sidebar => "Show sidebar",
+            Command::Dark => "Dark mode",
+            Command::Folder => "Switch vault…",
+            Command::NewFolder => "New folder…",
             Command::Alone if s.alone => "Show thoughts",
             Command::Alone => "Hide thoughts",
-            Command::Map => "Map of this page",
-            Command::VaultMap => "Map of the vault",
-            Command::Reveal => "Show this page’s file",
-            Command::Find => "Find in this page",
-            Command::Keys => "Keyboard shortcuts",
+            Command::Map => "Page map",
+            Command::VaultMap => "Vault map",
+            Command::Reveal => "Show file",
+            Command::Find => "Find in page",
+            Command::Keys => "Shortcuts",
             Command::Stats => "Statistics",
             Command::Bigger => "Bigger text",
             Command::Smaller => "Smaller text",
             Command::Spelling if s.spelling => "Turn off spell check",
             Command::Spelling => "Turn on spell check",
-            Command::Updates if update::ON.load(Ordering::Relaxed) => "Turn off automatic updates",
-            Command::Updates => "Turn on automatic updates",
+            Command::Updates if update::ON.load(Ordering::Relaxed) => "Turn off updates",
+            Command::Updates => "Turn on updates",
             Command::Restart => "Restart to update",
             Command::Pin if s.is_pinned(&s.page) => "Unpin this page",
             Command::Pin => "Pin this page",
-            Command::ExportPdf => "Export as PDF…",
-            Command::ExportHtml => "Export as HTML…",
+            Command::ExportPdf => "Export PDF…",
+            Command::ExportHtml => "Export HTML…",
             Command::Print => "Print…",
-            Command::History => "Show this page’s history",
-            Command::MakeNote => "Turn this thought into a note",
-            Command::Lock => "Lock the vault",
-            Command::Encrypt => "Encrypt the vault…",
-            Command::Decrypt => "Turn off encryption…",
-            Command::Table => "Insert a table",
-            Command::Footnote => "Insert a footnote",
+            Command::History => "Page history",
+            Command::MakeNote => "Thought to note",
+            Command::Lock => "Lock vault",
+            Command::Encrypt => "Encrypt vault…",
+            Command::Decrypt => "Decrypt vault…",
+            Command::Table => "Add table",
+            Command::Footnote => "Add footnote",
         }
     }
 
@@ -3297,33 +3297,35 @@ impl Command {
     fn also(self) -> &'static [&'static str] {
         match self {
             Command::New => &["create", "add"],
-            Command::Delete => &["remove", "trash"],
-            Command::Fold => &["collapse", "expand"],
-            Command::Dark => &["theme", "appearance", "night mode"],
-            Command::Folder => &["switch", "change location", "directory", "workspace"],
-            Command::NewFolder => &["create", "organize", "group"],
+            Command::Delete => &["remove", "trash", "delete this note"],
+            Command::Fold => &["collapse", "expand", "unfold", "show every thought in full", "fold long thoughts"],
+            Command::Dark => &["theme", "appearance", "night mode", "light and dark", "switch between light and dark"],
+            Command::Folder => &["switch", "change location", "directory", "workspace", "open or create a vault"],
+            Command::NewFolder => &["create", "organize", "group", "new folder for notes"],
             Command::Alone => &["main thread", "children", "focus"],
-            Command::Map => &["picture", "graph", "where thoughts lead", "links"],
-            Command::VaultMap => &["graph", "links", "pages", "wikilinks", "picture"],
-            Command::Reveal => &["reveal", "open in Finder", "Explorer"],
-            Command::Find => &["search this page", "replace"],
-            Command::Keys => &["help", "hotkeys"],
+            Command::Map => &["picture", "graph", "where thoughts lead", "links", "map of this page", "map of this"],
+            Command::VaultMap => &["graph", "links", "pages", "wikilinks", "picture", "map of the vault"],
+            Command::Reveal => &["reveal", "open in Finder", "Explorer", "show this page’s file"],
+            Command::Find => &["search this page", "replace", "find in this page"],
+            Command::Keys => &["help", "hotkeys", "keyboard shortcuts"],
             Command::Stats => &["streaks", "words", "heatmap", "count", "numbers"],
             Command::Bigger | Command::Smaller => &["zoom", "size", "font size", "scale", "make everything"],
-            Command::Updates => &["upgrade", "version"],
+            Command::Updates => &["upgrade", "version", "automatic updates"],
             Command::Spelling => &["spelling", "typos", "misspelt", "dictionary"],
             Command::Pin => &["unpin", "bookmark", "top", "favourite"],
-            Command::ExportPdf => &["save", "pdf file", "share"],
-            Command::ExportHtml => &["web", "save", "html file", "share"],
+            Command::ExportPdf => &["save", "pdf file", "share", "export as pdf"],
+            Command::ExportHtml => &["web", "save", "html file", "share", "export as html"],
             Command::Print => &["printer", "pdf", "paper"],
-            Command::History => &["versions", "restore", "earlier versions", "undo"],
-            Command::MakeNote => &["note", "page", "split out", "extract", "link"],
-            Command::Lock => &["passphrase", "password", "secure", "privacy"],
-            Command::Encrypt => &["passphrase", "password", "secure", "cipher"],
-            Command::Decrypt => &["remove encryption", "plain text", "unencrypt"],
-            Command::Table => &["grid", "columns", "rows"],
-            Command::Footnote => &["note", "reference", "citation", "endnote"],
-            Command::Today | Command::Sidebar | Command::Restart => &[],
+            Command::History => &["versions", "restore", "earlier versions", "undo", "show this page’s history"],
+            Command::MakeNote => &["note", "page", "split out", "extract", "link", "turn this thought into a note"],
+            Command::Lock => &["passphrase", "password", "secure", "privacy", "lock the vault"],
+            Command::Encrypt => &["passphrase", "password", "secure", "cipher", "encrypt the vault"],
+            Command::Decrypt => &["remove encryption", "plain text", "unencrypt", "turn off encryption"],
+            Command::Table => &["grid", "columns", "rows", "insert a table"],
+            Command::Footnote => &["note", "reference", "citation", "endnote", "insert a footnote"],
+            Command::Today => &["go to today"],
+            Command::Sidebar => &["hide the sidebar", "show the sidebar"],
+            Command::Restart => &[],
         }
     }
 }

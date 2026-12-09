@@ -15,8 +15,8 @@ pub fn map(s: &App, t: &Theme, w: f32, h: f32) -> El {
     let Some(m) = &s.map else { return el() };
     let (lit, here) = marks(s, m);
     let hint = match m.scope {
-        Scope::Page => "Click a thought to go to it",
-        Scope::Vault => "Click a page to open it",
+        Scope::Page => "Click to go to thought",
+        Scope::Vault => "Click to open page",
     };
     let head = row().key("map-head").w_full().h(HEAD_H).px(16.0).gap(12.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line)
         .child(switch(m.scope, t))
@@ -25,8 +25,8 @@ pub fn map(s: &App, t: &Theme, w: f32, h: f32) -> El {
         .child(close(t));
     let body = if m.nodes.is_empty() {
         let empty = match m.scope {
-            Scope::Page => "Nothing written yet, so there’s nothing to map.",
-            Scope::Vault => "Nothing written yet. Days and notes show up here once they have something in them.",
+            Scope::Page => "Nothing to map yet",
+            Scope::Vault => "Nothing written yet",
         };
         col().w_full().grow(1.0).min_h(0.0).center().child(text(empty).font(theme::LABEL).color(t.muted))
     } else {
@@ -122,8 +122,8 @@ fn switch(scope: Scope, t: &Theme) -> El {
 
 /// Back to the page, the same as Escape.
 fn close(t: &Theme) -> El {
-    row().key("map-close").role("button").label("Back to the page").h(28.0).w(28.0).items_center().justify_center().radius(4.0).hover(t.hover).press(t.on)
-        .focusable(true).cursor(Cursor::Pointer).help("Back to the page   Esc")
+    row().key("map-close").role("button").label("Back to page").h(28.0).w(28.0).items_center().justify_center().radius(4.0).hover(t.hover).press(t.on)
+        .focusable(true).cursor(Cursor::Pointer).help("Back to page   Esc")
         .on_press_tx(|s: &mut App, tx| s.close_map(tx))
         .child(icon(&icons::CLOSE, 16.0).color(t.muted))
 }
