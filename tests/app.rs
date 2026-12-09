@@ -115,6 +115,11 @@ impl Window {
     }
 }
 
+/// What the sidebar calls a note, with the path written as this system writes it.
+fn note_key(path: &Path) -> String {
+    format!("note-{}", path.components().collect::<PathBuf>().display())
+}
+
 fn read(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
@@ -591,7 +596,7 @@ impl Window {
         self.settle();
         self.write(title);
         self.settle();
-        format!("note-{}", self.folder.join(format!("Notes/{title}.whorl")).display())
+        note_key(&self.folder.join(format!("Notes/{title}.whorl")))
     }
 
     fn right_click(&mut self, key: &str) {
@@ -626,7 +631,7 @@ fn a_note_in_the_sidebar_has_a_menu() {
     assert!(w.folder.join("Notes/Toast.whorl").exists() && !w.folder.join("Notes/Bread.whorl").exists());
     // Right-clicking another moves the menu to it, and Escape puts it away.
     w.right_click(&soup);
-    let toast = format!("note-{}", w.folder.join("Notes/Toast.whorl").display());
+    let toast = note_key(&w.folder.join("Notes/Toast.whorl"));
     w.right_click(&toast);
     assert!(w.rt.state.menu.as_ref().is_some_and(|m| m.on == whorl::app::On::Page(w.rt.state.page.clone())));
     w.press(Key::Escape);
@@ -738,7 +743,7 @@ fn notes_go_in_folders() {
     assert!(notes.join("Kitchen/Cake.whorl").exists());
     assert_eq!(w.rt.state.journal.notes.len(), 3);
     // Closed, its notes are out of the way.
-    let cake = format!("note-{}", notes.join("Kitchen/Cake.whorl").display());
+    let cake = note_key(&notes.join("Kitchen/Cake.whorl"));
     assert!(w.rt.find(&cake).is_some());
     w.click(&folder);
     assert!(w.rt.find(&cake).is_none());
