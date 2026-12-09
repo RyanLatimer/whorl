@@ -28,6 +28,8 @@ pub struct Day {
     pub title: String,
     /// Each block's text, in reading order.
     pub blocks: Vec<String>,
+    /// How many words are written in it.
+    pub words: usize,
     /// The same without case or accents, to search.
     folded: Vec<String>,
 }
@@ -35,8 +37,19 @@ pub struct Day {
 impl Day {
     pub fn of(t: &Tree) -> Day {
         let blocks: Vec<String> = t.order().into_iter().map(|id| t[id].body.text.clone()).collect();
-        Day { title: t.title().to_owned(), folded: blocks.iter().map(|b| search::fold(b)).collect(), blocks }
+        Day { title: t.title().to_owned(), words: blocks.iter().map(|b| words(b)).sum(), folded: blocks.iter().map(|b| search::fold(b)).collect(), blocks }
     }
+}
+
+/// How many words are on a page, however it's written.
+pub fn words_in(t: &Tree) -> usize {
+    t.order().into_iter().map(|id| words(&t[id].body.text)).sum()
+}
+
+/// How many words are in some text. Only what's written counts: a dash or a number on its own
+/// doesn't.
+pub fn words(text: &str) -> usize {
+    text.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).count()
 }
 
 /// What's open: a day of the journal, a note, or a file from somewhere else.

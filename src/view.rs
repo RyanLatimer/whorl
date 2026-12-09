@@ -6,7 +6,7 @@ use rune::{
 };
 
 use crate::app::{Act, App, Command, Go, Item, LISTS, NAMING, Naming, On, Page, TITLE, block_key, field_key, here_key, vault_name};
-use crate::{icons, journal};
+use crate::{icons, journal, stats};
 use crate::layout::{self, ENTRY_PAD, GAP_X, MID, RAIL, SIDE, THOUGHT_PAD, Widths};
 use crate::theme::{self, Theme};
 use crate::tree::{Id, ROOT, Tree};
@@ -81,7 +81,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     if let Some(toast) = toast(s, &t, w) {
         root = root.child(toast);
     }
-    if s.palette.is_some() || s.keys {
+    if s.palette.is_some() || s.keys || s.stats.is_some() {
         root = root.child(shade());
     }
     if s.palette.is_some() {
@@ -89,6 +89,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if s.keys {
         root = root.child(keys(&t, w, h));
+    }
+    if let Some(year) = s.stats {
+        root = root.child(statistics(s, &t, w, h, year));
     }
     if let Some(was) = s.sizing {
         root = root.child(sizes(s, &t, zoom, was / s.zoom));
@@ -248,7 +251,7 @@ fn sidebar(s: &App, t: &Theme, w: f32, h: f32) -> El {
         let search = row().key("search").role("button").label("Search and commands").w_full().h(32.0).px(8.0).gap(8.0).items_center().radius(4.0).border(1.0, t.line).hover(t.hover).press(t.on).focusable(true)
             .preserve_focus_on_press(true).cursor(Cursor::Text).on_press_tx(|s: &mut App, tx| s.open_palette(tx))
             .child(icon(&icons::SEARCH, 16.0).color(t.muted)).child(text("Search").font(theme::LABEL).color(t.muted).grow(1.0)).child(text(format!("{MOD}K")).font(theme::SMALL).color(t.muted));
-        let vault = row().key("vault").role("button").label(format!("Vault: {}", vault_name(&s.journal.folder))).w_full().h(32.0).px(8.0).gap(8.0).items_center().radius(4.0).motion(Spring::NONE).hover(t.hover).press(t.on).focusable(true)
+        let vault = row().key("vault").role("button").label(format!("Vault: {}", vault_name(&s.journal.folder))).grow(1.0).min_w(0.0).h(32.0).px(8.0).gap(8.0).items_center().radius(4.0).motion(Spring::NONE).hover(t.hover).press(t.on).focusable(true)
             .preserve_focus_on_press(true).cursor(Cursor::Pointer).help(s.journal.folder.display().to_string()).on_press_tx(move |s: &mut App, tx| s.open_menu(On::Vaults, 8.0, BAR_H + h - 48.0, tx))
             .child(icon(&icons::VAULT, 16.0).color(t.muted)).child(text(vault_name(&s.journal.folder)).font(theme::LABEL).color(t.soft).truncate().grow(1.0).min_w(0.0)).child(icon(&icons::CHOOSE, 12.0).color(t.muted));
         col().role("navigation").label("Notes and days").w(w).h_full().fill(t.side).border_sides([0.0, 1.0, 0.0, 0.0], t.line)
@@ -267,7 +270,8 @@ fn sidebar(s: &App, t: &Theme, w: f32, h: f32) -> El {
                 .on_double_press(|s: &mut App| s.set_split(None, true)))
             .child(list(1, days(s, t), left))
             .child(el().grow(1.0))
-            .child(el().w_full().padding(8.0).child(vault))
+            .child(row().w_full().padding(8.0).gap(4.0).items_center().child(vault).child(press("stats-open", "Statistics", t, |s, tx| s.run(Command::Stats, tx)).size(32.0, 32.0)
+                .help("Statistics").child(icon(&icons::BARS, 16.0).color(t.muted))))
     })
 }
 
@@ -911,4 +915,115 @@ fn keys(t: &Theme, w: f32, h: f32) -> El {
         .child(row().w_full().h(52.0).pl(20.0).pr(10.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line).child(text("Keyboard shortcuts").font(theme::TITLE).color(t.ink).grow(1.0))
             .child(tool("keys-close", "Close", "Esc", &icons::CLOSE, false, t, |s, _| s.keys = false)))
         .child(col().key("keys-scroll").w_full().shrink().min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(body))
+}
+
+// ---- statistics ----
+
+/// The shade of a day on the grid: faint for nothing, fuller the more was written.
+fn heat(t: &Theme, shade: u8) -> Color {
+    t.ink.alpha(match shade {
+        0 => 0.07,
+        1 => 0.22,
+        2 => 0.42,
+        3 => 0.66,
+        _ => 0.92,
+    })
+}
+
+/// The numbers about the writing, and a year of days on a grid. A day opens when its square is
+/// pressed.
+fn statistics(s: &App, t: &Theme, w: f32, h: f32, year: i16) -> El {
+    let today = journal::today();
+    let totals = stats::Totals::of(&s.journal, today);
+    let (days, words) = stats::year_totals(&s.journal, year);
+    let dw = 760.0f32.min(w - 32.0);
+    const PAD: f32 = 24.0;
+    let weeks = stats::weeks(year);
+    // Each week is a column, and the names of the days sit to the left of the first.
+    let (lead, gap) = (34.0, 3.0);
+    let cell = ((dw - 2.0 * PAD - lead + gap) / weeks.len().max(1) as f32 - gap).floor().clamp(4.0, 12.0);
+
+    let figure = |label: &str, value: String, unit: &str, note: String| {
+        col().grow(1.0).min_w(0.0).gap(6.0)
+            .child(text(label.to_uppercase()).font(theme::HEAD).color(t.muted).truncate())
+            .child(row().items_end().gap(6.0).child(text(value).font(theme::FIGURE).color(t.ink)).child(text(unit.to_owned()).font(theme::LABEL).color(t.muted)))
+            .child(text(note).font(theme::SMALL).color(t.muted).truncate())
+    };
+    let page = journal::words_in(&s.tree);
+    let through = if s.journal.days.contains_key(&today) { "to today" } else if totals.current > 0 { "to yesterday" } else { "" };
+    let unit = |n: usize| if n == 1 { "day" } else { "days" };
+    let average = totals.words.checked_div(totals.days).map_or(String::new(), |a| format!("about {} a day", stats::thousands(a)));
+    let figures = row().w_full().gap(16.0)
+        .child(figure("This page", stats::thousands(page), "words", s.name()))
+        .child(figure("All words", stats::thousands(totals.words), "", average))
+        .child(figure("Days written", totals.days.to_string(), "", totals.first.map_or(String::new(), |d| format!("since {}", d.strftime("%B %Y")))))
+        .child(figure("Current streak", totals.current.to_string(), unit(totals.current), through.to_owned()))
+        .child(figure("Longest streak", totals.longest.to_string(), unit(totals.longest), String::new()));
+
+    // The grid: a month's name over the week its first day is in, the days down the side.
+    let on = |d: Date| d.year() == year && d <= today;
+    let mut months = row().gap(gap).pl(lead);
+    let mut weeks_row = row().gap(gap);
+    for week in &weeks {
+        let first = week.iter().find(|d| d.year() == year && d.day() == 1);
+        months = months.child(el().w(cell).h(16.0).child(text(first.map_or(String::new(), |d| d.strftime("%b").to_string())).font(theme::SMALL).color(t.muted)));
+        let mut column = col().gap(gap);
+        for &d in week {
+            let mut square = el().size(cell, cell);
+            if on(d) {
+                let day = s.journal.days.get(&d);
+                let what = match day {
+                    Some(day) => format!("{}   {} words", journal::long(d), stats::thousands(day.words)),
+                    None => format!("{}   Nothing written", journal::long(d)),
+                };
+                square = el().key(format!("stat-{d}")).role("button").label(what.clone()).size(cell, cell).radius(2.0).fill(heat(t, stats::shade(day))).help(what)
+                    .cursor(Cursor::Pointer).hover(t.ink.alpha(0.5)).on_press_tx(move |s: &mut App, tx| {
+                        s.stats = None;
+                        s.go(Page::Day(d), tx);
+                    });
+                if d == today {
+                    square = square.border(1.0, t.ink);
+                }
+            }
+            column = column.child(square);
+        }
+        weeks_row = weeks_row.child(column);
+    }
+    let mut names = col().w(lead).gap(gap);
+    for label in ["Mon", "", "Wed", "", "Fri", "", ""] {
+        names = names.child(el().h(cell).child(text(label).font(theme::SMALL).color(t.muted)));
+    }
+    let grid = col().gap(6.0).child(months).child(row().child(names).child(weeks_row));
+    let mut legend = row().items_center().gap(4.0).child(text("Less").font(theme::SMALL).color(t.muted).mr(2.0));
+    for shade in 0..5 {
+        legend = legend.child(el().size(cell, cell).radius(2.0).fill(heat(t, shade)));
+    }
+    let legend = legend.child(text("More").font(theme::SMALL).color(t.muted).ml(2.0));
+
+    let this = today.year();
+    let back = totals.first.is_none_or(|d| year > d.year());
+    let head = row().w_full().h(52.0).pl(20.0).pr(10.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line)
+        .child(text("Statistics").font(theme::TITLE).color(t.ink).grow(1.0))
+        .child(off(tool("stats-earlier", "Earlier year", "", &icons::BACK, false, t, move |s, _| {
+            if back {
+                s.stats = s.stats.map(|y| y - 1);
+            }
+        }), back))
+        .child(row().w(56.0).justify_center().child(text(year.to_string()).font(theme::LABEL).color(t.ink)))
+        .child(off(tool("stats-later", "Later year", "", &icons::ON, false, t, move |s, _| {
+            if year < this {
+                s.stats = s.stats.map(|y| y + 1);
+            }
+        }), year < this))
+        .child(tool("stats-close", "Close", "Esc", &icons::CLOSE, false, t, |s, _| s.stats = None));
+    let body = col().w_full().padding(PAD).gap(28.0).child(figures).child(col().w_full().gap(12.0)
+        .child(row().w_full().items_end().child(text(format!("Writing in {year}").to_uppercase()).font(theme::HEAD).color(t.muted).grow(1.0))
+            .child(text(format!("{days} days, {} words", stats::thousands(words))).font(theme::SMALL).color(t.muted)))
+        .child(grid)
+        .child(row().w_full().justify_end().child(legend)));
+    let top = (h * 0.12).max(16.0);
+    floating(t).key("stats-dialog").role("dialog").label("Statistics").w(dw).max_h(h - top - 16.0).absolute((w - dw) / 2.0, top)
+        .transition(Transition::scale(0.96).springs(theme::FADE)).modal(true, |s: &mut App| s.stats = None)
+        .child(head)
+        .child(col().key("stats-scroll").w_full().shrink().min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(body))
 }

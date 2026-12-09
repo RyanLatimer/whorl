@@ -167,6 +167,8 @@ pub enum Command {
     NewFolder,
     Reveal,
     Keys,
+    /// Words, days and streaks, with a year's days on a grid.
+    Stats,
     /// Looking for new versions, on or off.
     Updates,
     Restart,
@@ -213,6 +215,8 @@ pub struct App {
     /// Thoughts are hidden, and only the entry shows.
     pub alone: bool,
     pub keys: bool,
+    /// The statistics panel, open at this year, when it is.
+    pub stats: Option<i16>,
     pub toast: Option<Toast>,
     pub dirty: bool,
     last: Snap,
@@ -290,6 +294,7 @@ impl App {
             closed: prefs.get("closed").unwrap_or_default(),
             alone: false,
             keys: false,
+            stats: None,
             toast: None,
             dirty: false,
             history: History::default(),
@@ -1252,6 +1257,7 @@ impl App {
     pub fn open_palette(&mut self, tx: &mut Tx) {
         self.save();
         self.keys = false;
+        self.stats = None;
         self.palette = Some(Palette { query: TextEdit::default(), at: 0, offers: vec![] });
         self.look();
         tx.focus_when_shown("query", false);
@@ -1266,7 +1272,7 @@ impl App {
 
     /// What the palette offers for what's typed in it.
     fn offers(&self, typed: &str) -> Vec<Offer> {
-        let mut commands = vec![Command::New, Command::Today, Command::NewFolder, Command::Folder, Command::Alone, Command::Fold, Command::Sidebar, Command::Dark, Command::Bigger, Command::Smaller, Command::Keys, Command::Reveal, Command::Updates];
+        let mut commands = vec![Command::New, Command::Today, Command::NewFolder, Command::Folder, Command::Alone, Command::Fold, Command::Sidebar, Command::Dark, Command::Bigger, Command::Smaller, Command::Stats, Command::Keys, Command::Reveal, Command::Updates];
         if self.update.is_some() {
             commands.insert(0, Command::Restart);
         }
@@ -1684,6 +1690,10 @@ impl App {
                 self.keys = !self.keys;
                 return;
             }
+            Command::Stats => {
+                self.stats = Some(journal::today().year());
+                return;
+            }
             Command::Bigger => self.set_zoom(self.zoom + 0.1),
             Command::Smaller => self.set_zoom(self.zoom - 0.1),
             Command::Updates => {
@@ -1766,6 +1776,7 @@ impl Command {
             Command::Alone => "Hide thoughts",
             Command::Reveal => "Show this page’s file",
             Command::Keys => "Keyboard shortcuts",
+            Command::Stats => "Statistics",
             Command::Bigger => "Bigger text",
             Command::Smaller => "Smaller text",
             Command::Updates if update::ON.load(Ordering::Relaxed) => "Turn off automatic updates",
@@ -1786,6 +1797,7 @@ impl Command {
             Command::Alone => &["main thread", "children", "focus"],
             Command::Reveal => &["reveal", "open in Finder", "Explorer"],
             Command::Keys => &["help", "hotkeys"],
+            Command::Stats => &["streaks", "words", "heatmap", "count", "numbers"],
             Command::Bigger | Command::Smaller => &["zoom", "size", "font size", "scale", "make everything"],
             Command::Updates => &["upgrade", "version"],
             Command::Today | Command::Sidebar | Command::Restart => &[],
@@ -1966,6 +1978,10 @@ pub fn shortcut(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.keys = false;
             true
         }
+        Key::Escape if s.stats.is_some() => {
+            s.stats = None;
+            true
+        }
         Key::Escape if s.toast.is_some() => {
             s.toast = None;
             true
@@ -1979,7 +1995,7 @@ pub fn shortcut(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.hop(&ev.key, tx);
             true
         }
-        _ if m.cmd || m.alt || m.ctrl || m.logo || s.keys || tx.focused().is_some() => false,
+        _ if m.cmd || m.alt || m.ctrl || m.logo || s.keys || s.stats.is_some() || tx.focused().is_some() => false,
         // With the caret nowhere, start writing and the words land at the end of the entry.
         Key::Enter => {
             s.carry_on(tx);

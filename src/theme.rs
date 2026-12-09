@@ -65,6 +65,8 @@ pub const DAY: TextStyle = TextStyle::new(52.0, 400.0).family(PIXEL).lh(56.0);
 pub const HEADING_LINE: f32 = 46.0;
 pub const HEADING: TextStyle = TextStyle::new(40.0, 400.0).family(PIXEL).lh(HEADING_LINE);
 pub const NAME: TextStyle = TextStyle::new(16.0, 400.0).family(PIXEL).lh(20.0);
+/// The numbers in the statistics.
+pub const FIGURE: TextStyle = TextStyle::new(28.0, 400.0).family(PIXEL).lh(32.0);
 /// Capitals over a group of things.
 pub const HEAD: TextStyle = TextStyle::new(12.0, 400.0).family(PIXEL).lh(16.0).tracking(0.9);
 /// The sidebar: a group's name, a page's, the one that's open, and the date beside it.
