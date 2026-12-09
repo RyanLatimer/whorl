@@ -20,7 +20,8 @@ impl Shot {
     /// today. Light or dark with `dark`.
     pub fn new(name: &str, files: &[(&str, &str)], dark: bool) -> Shot {
         let size = (1400u32, 860u32);
-        let folder = std::env::temp_dir().join(format!("whorl-shot-{}-{name}", std::process::id()));
+        // The vault inside is called Journal, as it is on a real machine, not after a temp folder.
+        let folder = std::env::temp_dir().join(format!("whorl-shot-{}-{name}", std::process::id())).join("Journal");
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         for (path, text) in files {

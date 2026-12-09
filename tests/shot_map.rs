@@ -53,3 +53,17 @@ fn map_vault() {
     away(&mut s);
     s.save("map-vault");
 }
+
+#[test]
+#[ignore]
+fn map_page_dark() {
+    let mut s = Shot::new("map-page-dark", &[("TODAY.whorl", EXAMPLE)], true);
+    s.rt.update(|app, tx| {
+        let id = app.tree.order().into_iter().find(|&id| app.tree[id].first_line().starts_with("Try it on purpose")).expect("the thought");
+        app.focus(id, Some(0), tx);
+    });
+    s.settle();
+    s.click("map");
+    away(&mut s);
+    s.save("map-page-dark");
+}

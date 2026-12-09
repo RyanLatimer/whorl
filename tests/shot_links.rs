@@ -59,3 +59,19 @@ fn thought_note() {
     let mut s = Shot::new("thought-note", &refs, false);
     s.save("thought-note");
 }
+
+#[test]
+#[ignore]
+fn links_dark() {
+    let (_, _, files) = sourdough();
+    let refs: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    let mut s = Shot::new("links-dark", &refs, true);
+    s.go(Page::Note(s.folder.join("Notes/Sourdough starter.whorl")));
+    // The caret starts in the note's first thought, so the page opens settled.
+    s.rt.update(|app, tx| {
+        let id = app.tree.order().into_iter().find(|&id| app.tree[id].first_line().starts_with("It smells of pears")).expect("the thought");
+        app.focus(id, Some(0), tx);
+    });
+    s.settle();
+    s.save("links-dark");
+}
