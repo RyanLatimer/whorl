@@ -19,8 +19,9 @@ The bakery on the corner has gone.
 - The `- ` list under a paragraph is the thoughts it set off.
 - The `- ` list nested under a thought is what that thought led to, as deep as you like.
 - A thought can have more paragraphs. They're indented under it.
+- `[ ]` or `[x]` at the start of a list item, or of a thought's first line, is a checkbox. Anything else in brackets is text.
 
-Blocks can hold `**bold**`, `*italic*`, `~~strikethrough~~`, `<u>underline</u>`, `` `code` ``, links, `> ` quotes, `1. ` lists and fenced code. The entry can have `#` headings. A backslash at the end of a line breaks the line without ending the paragraph. A backslash on its own is an empty block that something came from. Anything else is kept as plain text.
+Blocks can hold `**bold**`, `*italic*`, `~~strikethrough~~`, `<u>underline</u>`, `==highlight==`, `` `code` ``, links, `> ` quotes, `1. ` lists and fenced code. The entry can have `#` headings. A backslash at the end of a line breaks the line without ending the paragraph. A backslash on its own is an empty block that something came from. Anything else is kept as plain text.
 
 When Whorl saves a page it rewrites the whole file in this style. The language after a code fence isn't kept.
 

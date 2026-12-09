@@ -24,6 +24,8 @@ pub struct Theme {
     pub hover: Color,
     pub on: Color,
     pub selection: Color,
+    /// Behind what's highlighted, with its ink on top.
+    pub highlight: Color,
 }
 
 impl Theme {
@@ -50,6 +52,7 @@ impl Theme {
             hover: ink.alpha(0.06),
             on: ink.alpha(0.1),
             selection: ink.alpha(if dark { 0.28 } else { 0.18 }),
+            highlight: rune::color::hex(if dark { "#facc15" } else { "#fde047" }).expect("a colour").alpha(if dark { 0.8 } else { 0.9 }),
         }
     }
 }

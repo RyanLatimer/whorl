@@ -38,6 +38,7 @@ That folder is a vault. Click its name at the bottom of the sidebar to open anot
 | Ctrl+Enter | Another thought below this one, or the next paragraph |
 | Ctrl+Enter on an empty thought | Step back out |
 | - or 1. and a space | A list. Tab at the start of an item nests it |
+| [ ] and a space | A box to tick, in a list or a thought. Click it to tick it |
 | Arrow keys | Move through the page |
 | Alt+arrow | Go from thought to thought |
 | Shift+Tab | Back to what this came from |
@@ -45,6 +46,7 @@ That folder is a vault. Click its name at the bottom of the sidebar to open anot
 | Ctrl+Shift+Backspace | Delete a block, with everything it led to |
 | Ctrl+Z | Undo anything |
 | Ctrl+B, Ctrl+I, Ctrl+U | Bold, italic, underline |
+| Ctrl+Shift+H | Highlight |
 | Ctrl+N | New note |
 | Ctrl+K | Search, go to a day, or run a command |
 | Map button, or Ctrl+K then Map | A picture of where thoughts lead, for this page or the whole vault. Esc goes back |
@@ -56,6 +58,8 @@ That folder is a vault. Click its name at the bottom of the sidebar to open anot
 | Ctrl+. | Fold or unfold long thoughts |
 | Ctrl++, Ctrl+- or Ctrl and the wheel | Text size, with everything around it |
 | Ctrl+/ | All the shortcuts |
+
+Spell check runs as you write. Turn it off or on from Ctrl+K, or from the right-click menu in a field, and Whorl remembers.
 
 Drag the edge of the sidebar, or the line between notes and days, to resize them. Double-click to put them back.
 

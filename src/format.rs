@@ -6,6 +6,20 @@
 
 use rune::{Block, Mark, MarkRange, TextEdit};
 
+use crate::task;
+
+/// The ink of a highlight's words, which is what a highlight is in the text: a `Mark::Color` with
+/// this colour. Nothing else in Whorl sets a colour, so the mark can't be mistaken for one.
+const HIGHLIGHT: &str = "#1c1917";
+
+pub fn highlight() -> Mark {
+    Mark::Color(HIGHLIGHT.into())
+}
+
+pub fn is_highlight(mark: &Mark) -> bool {
+    matches!(mark, Mark::Color(c) if c == HIGHLIGHT)
+}
+
 /// The trunk's id. No strand in a file can take it, because ids are never empty.
 pub const TRUNK: &str = "";
 
@@ -153,19 +167,28 @@ struct Builder {
 }
 
 impl Builder {
-    fn line(&mut self, block: Block, inline: Option<&str>, raw: &str) {
+    fn line(&mut self, block: Block, inline: Option<&str>, raw: &str, boxed: bool) {
         if !self.blocks.is_empty() {
             self.text.push('\n');
         }
         self.blocks.push(block);
         match inline {
-            Some(md) => parse_inline(md, &mut self.text, &mut self.marks),
+            Some(md) => parse_words(md, boxed, &mut self.text, &mut self.marks),
             None => self.text.push_str(raw),
         }
     }
 }
 
 pub fn parse_body(lines: &[&str]) -> TextEdit {
+    parse_lines(lines, false)
+}
+
+/// A thought's body, whose first line can be a box as a list item's can.
+pub fn parse_thought(lines: &[&str]) -> TextEdit {
+    parse_lines(lines, true)
+}
+
+fn parse_lines(lines: &[&str], thought: bool) -> TextEdit {
     let mut b = Builder::default();
     let mut i = 0;
     // Whether the previous line can be continued by the next one, as Markdown's lazy wrapping.
@@ -180,10 +203,10 @@ pub fn parse_body(lines: &[&str]) -> TextEdit {
         if let Some(ticks) = fence_len(line) {
             let end = lines[i..].iter().position(|l| closes_fence(l, ticks)).map_or(lines.len(), |n| i + n);
             if i == end {
-                b.line(Block::Code, None, "");
+                b.line(Block::Code, None, "", false);
             }
             for code in &lines[i..end] {
-                b.line(Block::Code, None, code);
+                b.line(Block::Code, None, code, false);
             }
             i = end + 1;
             open = false;
@@ -191,23 +214,25 @@ pub fn parse_body(lines: &[&str]) -> TextEdit {
         }
         // A lone backslash is an empty paragraph the writer left on purpose.
         if line == "\\" && lines.get(i).is_none_or(|n| n.trim().is_empty()) {
-            b.line(Block::Paragraph, None, "");
+            b.line(Block::Paragraph, None, "", false);
             open = false;
             continue;
         }
         if matches!(line.trim_end(), "---" | "***" | "___") {
-            b.line(Block::Rule, None, "");
+            b.line(Block::Rule, None, "", false);
             open = false;
             continue;
         }
         let (block, rest) = block_of(line);
         let (rest, mut broken) = break_at_end(rest, lines.get(i));
         let quote = block == Block::Quote && b.blocks.last() == Some(&Block::Quote);
+        // A box starts a list item, and a thought's first line, which is what a thought is.
+        let boxed = matches!(block, Block::Bullet(_)) || (thought && block == Block::Paragraph && b.blocks.is_empty());
         if open && (block == Block::Paragraph || quote) {
             b.text.push(' ');
             parse_inline(rest.trim_start(), &mut b.text, &mut b.marks);
         } else {
-            b.line(block, Some(rest), "");
+            b.line(block, Some(rest), "", boxed);
         }
         open = !block.is_heading();
         let last = *b.blocks.last().expect("a line");
@@ -219,14 +244,28 @@ pub fn parse_body(lines: &[&str]) -> TextEdit {
             i += 1;
             let (body, again) = break_at_end(next, lines.get(i));
             b.soft.push(b.blocks.len() as u32);
-            b.line(last, Some(body), "");
+            b.line(last, Some(body), "", false);
             broken = again;
         }
     }
-    let mut edit = TextEdit::from_parts(b.text, b.marks, b.blocks).with_soft_breaks(b.soft);
+    let mut edit = TextEdit::from_parts(b.text, b.marks, b.blocks).with_soft_breaks(b.soft).allow_color(true);
     edit.set_caret(0);
     edit.clear_history();
     edit
+}
+
+/// A line's words. Where a box can be, `[ ]` at the start becomes one.
+fn parse_words(md: &str, boxed: bool, text: &mut String, marks: &mut Vec<MarkRange>) {
+    match task::split(md).filter(|_| boxed) {
+        Some((done, rest)) => {
+            let at = text.len();
+            text.push_str(task::text(done));
+            let n = task::next(marks.iter().filter_map(|m| m.mark.pill_id()));
+            marks.push(MarkRange::new(at..text.len(), Mark::Pill(task::id(done, n))));
+            parse_inline(rest, text, marks);
+        }
+        None => parse_inline(md, text, marks),
+    }
 }
 
 /// `line` without the backslash that breaks it, and whether `next` goes on in its paragraph.
@@ -359,7 +398,10 @@ fn write_lines(edit: &TextEdit, entry: bool) -> String {
             }
             _ => {}
         }
-        write_inline(edit, line.range.clone(), &mut out);
+        // A box is written only where it's read back as one: at the start of an item, or of a
+        // thought's first line.
+        let boxed = !soft && (line.block.is_list() || (!entry && i == 0 && line.block == Block::Paragraph));
+        write_line(edit, line.range.clone(), boxed, &mut out);
     }
     // An untouched empty strand is nothing at all, not one blank paragraph.
     if edit.text.is_empty() && edit.blocks() == [Block::Paragraph] {
@@ -371,6 +413,30 @@ fn write_lines(edit: &TextEdit, entry: bool) -> String {
 // ---- inline ----
 
 const ESCAPED: &[char] = &['\\', '*', '_', '`', '~', '[', ']', '<'];
+
+/// A line's words, with its boxes. A box is written `[ ]` where `boxed` says one can be, and
+/// anywhere else as the brackets it stands for, so it reads back as text.
+fn write_line(edit: &TextEdit, range: std::ops::Range<usize>, boxed: bool, out: &mut String) {
+    let mut pills: Vec<(std::ops::Range<usize>, &str)> = edit.pills().filter(|(r, _)| range.start <= r.start && r.end <= range.end).collect();
+    pills.sort_by_key(|(r, _)| r.start);
+    let mut at = range.start;
+    for (pill, id) in pills {
+        write_inline(edit, at..pill.start, at == range.start, out);
+        match task::done(id) {
+            Some(done) if boxed && pill.start == range.start => {
+                out.push_str(task::text(done));
+                // A box is only a box with a space after it, so words that follow it get one.
+                if edit.text[pill.end..range.end].starts_with(|c: char| !c.is_whitespace()) {
+                    out.push(' ');
+                }
+            }
+            Some(done) => escape(task::text(done), false, "", 0, &[], out),
+            None => escape(&edit.text[pill.clone()], false, "", 0, &[], out),
+        }
+        at = pill.end;
+    }
+    write_inline(edit, at..range.end, at == range.start, out);
+}
 
 /// Formatting that has opened but not closed: the mark, how it's written, and where it starts.
 struct Open {
@@ -428,13 +494,20 @@ fn parse_inline(md: &str, text: &mut String, marks: &mut Vec<MarkRange>) {
     debug_assert!(text.len() >= base);
 }
 
-const FENCES: [(&str, Mark); 5] =
-    [("<u>", Mark::Underline), ("**", Mark::Bold), ("~~", Mark::Strike), ("*", Mark::Italic), ("_", Mark::Italic)];
+const FENCES: [(&str, Mark); 6] = [
+    ("<u>", Mark::Underline),
+    ("**", Mark::Bold),
+    ("~~", Mark::Strike),
+    ("*", Mark::Italic),
+    ("_", Mark::Italic),
+    ("==", Mark::Color(String::new())),
+];
 
 fn opens(rest: &str, before: Option<char>) -> Option<(&'static str, Mark)> {
     let (fence, mark) = FENCES.into_iter().find(|(f, _)| rest.starts_with(f))?;
     let after = rest[fence.len()..].chars().next()?;
     let blocked = fence != "<u>" && after.is_whitespace() || fence == "_" && before.is_some_and(char::is_alphanumeric);
+    let mark = if fence == "==" { highlight() } else { mark };
     (!blocked).then_some((fence, mark))
 }
 
@@ -523,14 +596,17 @@ fn rank(mark: &Mark) -> u8 {
         Mark::Strike => 3,
         Mark::Italic => 4,
         Mark::Code => 5,
+        m if is_highlight(m) => 2,
         _ => 6,
     }
 }
 
-fn write_inline(edit: &TextEdit, range: std::ops::Range<usize>, out: &mut String) {
+/// The words of `range`, which start a line when `start` is set: its leading space goes, as Markdown
+/// ignores it there.
+fn write_inline(edit: &TextEdit, range: std::ops::Range<usize>, start: bool, out: &mut String) {
     let text = &edit.text;
     let line = &text[range.clone()];
-    let range = range.end - line.trim_start().len()..range.end;
+    let range = if start { range.end - line.trim_start().len()..range.end } else { range };
     // Emphasis can't open or close against a space, so marks are written around the words only.
     let mut marks: Vec<(usize, usize, &Mark)> = edit
         .marks()
@@ -568,6 +644,8 @@ fn write_inline(edit: &TextEdit, range: std::ops::Range<usize>, out: &mut String
     let covering = |p: (usize, usize)| -> Vec<&Mark> { marks.iter().filter(|m| m.0 <= p.0 && p.1 <= m.1).map(|m| m.2).collect() };
 
     let line_start = out.len();
+    // Where highlights start and end, which an `=` beside one has to be escaped for.
+    let edges: Vec<usize> = marks.iter().filter(|m| is_highlight(m.2)).flat_map(|m| [m.0, m.1]).collect();
     let mut open: Vec<&Mark> = Vec::new();
     for (i, &piece) in pieces.iter().enumerate() {
         let mut want = covering(piece);
@@ -588,10 +666,12 @@ fn write_inline(edit: &TextEdit, range: std::ops::Range<usize>, out: &mut String
                 Mark::Bold => "**",
                 Mark::Strike => "~~",
                 Mark::Italic => "*",
+                m if is_highlight(m) => "==",
                 _ => "",
             });
         }
         open = want;
+        let at = piece.0;
         let piece = &text[piece.0..piece.1];
         if open.last() == Some(&&Mark::Code) {
             let longest = piece.split(|c| c != '`').map(str::len).max().unwrap_or(0);
@@ -599,7 +679,7 @@ fn write_inline(edit: &TextEdit, range: std::ops::Range<usize>, out: &mut String
             let pad = if longest > 0 { " " } else { "" };
             out.push_str(&format!("{ticks}{pad}{piece}{pad}{ticks}"));
         } else {
-            escape(piece, out.len() == line_start, out);
+            escape(piece, start && out.len() == line_start, text, at, &edges, out);
         }
     }
     for mark in open.drain(..).rev() {
@@ -614,11 +694,14 @@ fn close_mark(mark: &Mark, out: &mut String) {
         Mark::Bold => out.push_str("**"),
         Mark::Strike => out.push_str("~~"),
         Mark::Italic => out.push('*'),
+        m if is_highlight(m) => out.push_str("=="),
         _ => {}
     }
 }
 
-fn escape(s: &str, line_start: bool, out: &mut String) {
+/// `s`, which is `text` from byte `at`, escaped. An `=` is escaped when it's beside another, or
+/// beside where a highlight starts or ends, so it can't be read as one of its fences.
+fn escape(s: &str, line_start: bool, text: &str, at: usize, edges: &[usize], out: &mut String) {
     // Words that would read as a heading, quote, list or rule at the start of a line.
     let mut skip = 0;
     if line_start {
@@ -639,7 +722,10 @@ fn escape(s: &str, line_start: bool, out: &mut String) {
         let in_word = c == '_'
             && rest[..i].ends_with(char::is_alphanumeric)
             && rest[i + 1..].starts_with(char::is_alphanumeric);
-        if ESCAPED.contains(&c) && !in_word {
+        let p = at + skip + i;
+        let eq = |q: usize| text.as_bytes().get(q) == Some(&b'=');
+        let beside = c == '=' && (p > 0 && eq(p - 1) || eq(p + 1) || edges.contains(&p) || edges.contains(&(p + 1)));
+        if (ESCAPED.contains(&c) && !in_word) || beside {
             out.push('\\');
         }
         out.push(c);

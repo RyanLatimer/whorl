@@ -9,6 +9,7 @@ pub mod layout;
 pub mod map;
 pub mod map_view;
 pub mod search;
+pub mod task;
 pub mod theme;
 pub mod tree;
 pub mod typing;
