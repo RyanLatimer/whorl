@@ -188,13 +188,40 @@ fn typing_double_brackets_offers_a_link_and_picking_one_makes_it() {
     });
     w.settle();
     w.write(" [[");
-    assert!(w.rt.state.palette.as_ref().is_some_and(|p| p.link.is_some()), "the picker opens after [[");
+    assert!(w.rt.state.link.is_some(), "the picker opens after [[");
+    assert!(w.rt.find("link-0").is_some(), "the picker is drawn under the writing");
     w.write("bre");
+    w.settle();
+    assert_eq!(w.rt.state.link.as_ref().map(|l| l.offers[0].label.clone()), Some("Bread".into()));
     w.press(Key::Enter);
     w.settle();
-    assert!(w.rt.state.palette.is_none());
+    assert!(w.rt.state.link.is_none());
     assert_eq!(links_in(&w.rt.state.tree, "Ask about"), ["[[Bread]]"]);
     assert_eq!(w.rt.state.source(), "Ask about [[Bread]]\n");
+}
+
+#[test]
+fn the_picker_steps_with_the_arrows_and_leaves_the_brackets_alone_on_escape() {
+    let mut w = Window::new("picker-keys", "Ask about\n", &[("Notes/Bread.whorl", "# Bread\n\nFlour.\n"), ("Notes/Butter.whorl", "# Butter\n\nSalt.\n")]);
+    w.rt.update(|s, tx| {
+        let p = s.tree.paragraphs()[0];
+        s.focus(p, Some(usize::MAX), tx);
+    });
+    w.settle();
+    w.write(" [[b");
+    w.settle();
+    assert_eq!(w.rt.state.link.as_ref().map(|l| l.offers.len()), Some(3));
+    w.press(Key::Down);
+    w.settle();
+    assert_eq!(w.rt.state.link.as_ref().map(|l| l.picked), Some(1));
+    w.press(Key::Up);
+    w.settle();
+    assert_eq!(w.rt.state.link.as_ref().map(|l| l.picked), Some(0));
+    // Escape leaves what was typed as it was, brackets and all.
+    w.press(Key::Escape);
+    w.settle();
+    assert!(w.rt.state.link.is_none());
+    assert!(w.rt.state.source().starts_with(r"Ask about \[\[b"), "{}", w.rt.state.source());
 }
 
 #[test]

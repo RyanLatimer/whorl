@@ -24,7 +24,13 @@ Three pages on the harbour essay before lunch. The middle one is still wrong.
   - Start with the gulls, and cut the timetable down to a line.
 - Read it aloud on the stairs. It’s better aloud.
 
-Dinner was bread and the last of the soup. Good enough.
+## What the week leaves
+
+A quote from the notice, word for word:
+
+> Twenty years in marker, and the rent was the reason.
+
+Dinner was bread and the last of the soup. Good enough. **Write it down before it goes.**
 ";
 
 /// The vault: today, a few days before, and some notes, some of which get pinned.

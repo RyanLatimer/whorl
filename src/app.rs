@@ -95,8 +95,16 @@ pub struct Palette {
     pub query: TextEdit,
     pub at: usize,
     pub offers: Vec<Offer>,
-    /// Opened by `[[`: the block, and where the caret was after the brackets, so a pick can link.
-    pub link: Option<(Id, usize)>,
+}
+
+/// The picker that `[[` opens: the pages whose names match the words typed after the brackets, in a
+/// small list beside the writing, so a link can be made without leaving the line.
+pub struct LinkPick {
+    pub id: Id,
+    /// Where the `[[` starts in the block.
+    pub at: usize,
+    pub offers: Vec<Offer>,
+    pub picked: usize,
 }
 
 /// One line of the palette.
@@ -313,6 +321,8 @@ pub struct App {
     /// The text size when the control for it was opened.
     pub sizing: Option<f32>,
     pub palette: Option<Palette>,
+    /// The `[[` picker, while it's open.
+    pub link: Option<LinkPick>,
     pub find: Option<Find>,
     /// The earlier versions of the page, while they're open.
     pub versions: Option<Versions>,
@@ -420,6 +430,7 @@ impl App {
             pinch: 0.0,
             sizing: None,
             palette: None,
+            link: None,
             find: None,
             versions: None,
             menu: None,
@@ -549,6 +560,8 @@ impl App {
                 b.set_selection(anchor, focus);
             }
         }
+        // The `[[` picker closes once the caret is out of the brackets.
+        self.link_look();
     }
 
     /// The field for `id` has just taken the caret, by a press or Tab.
@@ -698,8 +711,9 @@ impl App {
             return self.focus(last, None, tx);
         }
         self.letters(id, tx);
-        if let Some(at) = opened {
-            self.open_link(id, at, tx);
+        match opened {
+            Some(at) => self.open_link(id, at),
+            None => self.link_look(),
         }
     }
 
@@ -961,6 +975,9 @@ impl App {
     pub fn key(&mut self, id: Id, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if !self.tree.has(id) || self.tree[id].body.is_composing() {
             return false;
+        }
+        if self.link_key(id, ev, tx) {
+            return true;
         }
         if self.tree.picture(id).is_some() && self.picture_key(id, ev, tx) {
             return true;
@@ -1360,28 +1377,109 @@ impl App {
         self.toast = Some(Toast { text: format!("Made “{title}” a note."), act: None, until: None });
     }
 
-    /// Opens the palette for a link typed after `[[`, which the pick finishes.
-    fn open_link(&mut self, id: Id, at: usize, tx: &mut Tx) {
-        self.open_palette(tx);
-        if let Some(p) = &mut self.palette {
-            p.link = Some((id, at));
+    // ---- the `[[` picker ----
+
+    /// What was typed after the `[[` the picker is for, while the caret is still in it.
+    fn link_query(&self, pick: &LinkPick) -> Option<String> {
+        if !self.tree.has(pick.id) {
+            return None;
         }
-        self.look();
+        if self.me != Some(pick.id) || pick.at < 2 {
+            return None;
+        }
+        let body = &self.tree[pick.id].body;
+        let (start, caret) = (pick.at - 2, body.focus);
+        if body.anchor != caret || caret < pick.at || body.text.get(start..start + 2) != Some("[[") {
+            return None;
+        }
+        let typed = &body.text[pick.at..caret];
+        (!typed.contains(['[', ']', '\n'])).then(|| typed.to_owned())
     }
 
-    /// The `[[` the palette was opened after becomes a link to `name`.
-    fn insert_link(&mut self, link: Option<(Id, usize)>, name: &str, tx: &mut Tx) {
-        let Some((id, at)) = link.filter(|&(id, at)| self.tree.has(id) && at >= 2) else { return };
-        let body = self.field(id);
-        if body.text.get(at - 2..at) != Some("[[") {
+    /// Opens the picker after a `[[`.
+    fn open_link(&mut self, id: Id, at: usize) {
+        let offers = self.link_offers("");
+        self.link = Some(LinkPick { id, at, offers, picked: 0 });
+    }
+
+    /// Keeps the picker in step with the words typed after the brackets, or closes it when the
+    /// caret has left them.
+    pub fn link_look(&mut self) {
+        let Some(pick) = &self.link else { return };
+        let Some(typed) = self.link_query(pick) else {
+            self.link = None;
+            return;
+        };
+        let offers = self.link_offers(&typed);
+        if let Some(pick) = &mut self.link {
+            pick.offers = offers;
+            pick.picked = 0;
+        }
+    }
+
+    /// Steps down or up the picker's list.
+    pub fn link_step(&mut self, down: bool) {
+        let Some(pick) = &mut self.link else { return };
+        let last = pick.offers.len().saturating_sub(1);
+        pick.picked = if down { (pick.picked + 1).min(last) } else { pick.picked.saturating_sub(1) };
+    }
+
+    /// Points the picker at the row the pointer is over.
+    pub fn link_hover(&mut self, n: usize) {
+        if let Some(pick) = &mut self.link {
+            pick.picked = n;
+        }
+    }
+
+    /// Makes the link the picker is on. False when there's nothing to make one from.
+    pub fn link_take(&mut self, tx: &mut Tx) -> bool {
+        let Some(pick) = self.link.take() else { return false };
+        let Some(offer) = pick.offers.get(pick.picked) else { return false };
+        let Go::Link(name) = offer.go.clone() else { return false };
+        let Some(caret) = self.tree.body(pick.id).map(|b| b.focus) else { return false };
+        if pick.at < 2 || self.tree.body(pick.id).is_some_and(|b| b.text.get(pick.at - 2..pick.at) != Some("[[")) {
+            return false;
+        }
+        // The brackets and whatever was typed after them become the link.
+        self.insert_link(pick.id, pick.at - 2, caret, &name, tx);
+        true
+    }
+
+    /// Keys the picker takes while it's open: the arrows to step, Enter or Tab to take, Escape to
+    /// leave the brackets as they were typed.
+    fn link_key(&mut self, id: Id, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let Some(pick) = &self.link else { return false };
+        if pick.id != id {
+            return false;
+        }
+        let plain = !ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo;
+        match &ev.key {
+            Key::Escape => {
+                self.link = None;
+                true
+            }
+            Key::Enter | Key::Tab if plain => self.link_take(tx),
+            Key::Up | Key::Down if plain => {
+                self.link_step(ev.key == Key::Down);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `start..end` of the block, which is a `[[` and what was typed after it, becomes a link to
+    /// `name`.
+    fn insert_link(&mut self, id: Id, start: usize, end: usize, name: &str, tx: &mut Tx) {
+        if !self.tree.has(id) || start + 2 > end || self.tree[id].body.text.get(start..start + 2) != Some("[[") {
             return;
         }
-        body.set_selection(at - 2, at);
+        let body = self.field(id);
+        body.set_selection(start, end);
         body.insert(&format!("[[{name}]]"));
-        let end = body.focus;
+        let caret = body.focus;
         format::link_wikis(body);
         self.step(tx);
-        self.focus(id, Some(end), tx);
+        self.focus(id, Some(caret), tx);
     }
 
     /// Whether the letter just typed in `id` finished a `[[`, and where the caret is after it.
@@ -2086,7 +2184,7 @@ impl App {
         self.keys = false;
         self.find = None;
         self.stats = None;
-        self.palette = Some(Palette { query: TextEdit::default(), at: 0, offers: vec![], link: None });
+        self.palette = Some(Palette { query: TextEdit::default(), at: 0, offers: vec![] });
         self.look();
         tx.focus_when_shown("query", false);
     }
@@ -2157,9 +2255,6 @@ impl App {
 
     /// What the palette offers for what's typed in it.
     fn offers(&self, typed: &str) -> Vec<Offer> {
-        if self.palette.as_ref().is_some_and(|p| p.link.is_some()) {
-            return self.link_offers(typed);
-        }
         let mut commands = vec![Command::New, Command::Today, Command::NewFolder, Command::Folder, Command::Alone, Command::Fold, Command::Map, Command::VaultMap, Command::Sidebar, Command::Dark, Command::Spelling, Command::Bigger, Command::Smaller, Command::Find, Command::Stats, Command::Keys, Command::Reveal, Command::Updates];
         if self.update.is_some() {
             commands.insert(0, Command::Restart);
@@ -2301,10 +2396,9 @@ impl App {
         if let Go::Open(page) | Go::Block(page, ..) = &go {
             self.pick(page);
         }
-        let link = self.palette.as_ref().and_then(|p| p.link);
         self.palette = None;
         match go {
-            Go::Link(name) => self.insert_link(link, &name, tx),
+            Go::Link(name) => self.open_name(&name, tx),
             Go::Open(page) => self.go(page, tx),
             Go::Block(page, i, at) => {
                 self.go(page.clone(), tx);
@@ -3388,6 +3482,11 @@ pub fn shortcut(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         _ => {}
+    }
+    // Escape lets go of the `[[` picker, leaving the brackets as they were typed.
+    if s.link.is_some() && ev.key == Key::Escape {
+        s.link = None;
+        return true;
     }
     if s.palette.is_some() {
         return palette_key(s, ev, tx);

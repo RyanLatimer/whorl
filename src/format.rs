@@ -66,13 +66,26 @@ pub fn wiki_len(s: &str) -> Option<usize> {
     (!title.trim().is_empty() && !title.contains(['[', ']', '\n'])).then_some(end + 4)
 }
 
+/// `text` as it reads, with each `[[wikilink]]` shown as its words.
+pub fn unlinked(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for r in wiki_spans(text) {
+        out.push_str(&text[at..r.start]);
+        out.push_str(&text[r.start + 2..r.end - 2]);
+        at = r.end;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
 /// The titles of the `[[wikilinks]]` in `text`, as written.
 pub fn wiki_titles(text: &str) -> Vec<&str> {
     wiki_spans(text).into_iter().map(|r| &text[r.start + 2..r.end - 2]).collect()
 }
 
 /// Where each `[[wikilink]]` in `text` is, left to right and never overlapping.
-fn wiki_spans(text: &str) -> Vec<std::ops::Range<usize>> {
+pub fn wiki_spans(text: &str) -> Vec<std::ops::Range<usize>> {
     let mut out = vec![];
     let mut at = 0;
     while let Some(i) = text[at..].find("[[") {

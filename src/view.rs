@@ -302,9 +302,10 @@ fn sidebar(s: &App, t: &Theme, w: f32, h: f32) -> El {
         let left = fit(room - 40.0 - 40.0 - many as f32 * ROW_H - 9.0 - 48.0);
         let add = |key: &str, label: &str, keys: String, i: &'static Icon, f: fn(&mut App, &mut Tx)| press(key, label, t, f).size(28.0, 28.0).help(format!("{label}{keys}")).child(icon(i, 16.0).color(t.muted));
         let home = s.journal.notes_folder();
-        let top = row().w_full().h(40.0).pl(16.0).pr(8.0).items_center().child(text("Notes").font(theme::GROUP).color(t.muted).grow(1.0))
+        let buttons = row().items_center().gap(2.0)
             .child(add("new-folder", "New folder", String::new(), &icons::NEW_FOLDER, |s, tx| s.run(Command::NewFolder, tx)))
             .child(add("new-note", "New note", format!("   {MOD}N"), &icons::PLUS, |s, tx| s.new_note(&s.journal.notes_folder(), tx)));
+        let top = section(t, "Notes", Some(s.journal.notes.len()), buttons);
         let search = row().key("search").role("button").label("Search and commands").w_full().h(32.0).px(8.0).gap(8.0).items_center().radius(4.0).border(1.0, t.line).hover(t.hover).press(t.on).focusable(true)
             .preserve_focus_on_press(true).cursor(Cursor::Text).on_press_tx(|s: &mut App, tx| s.open_palette(tx))
             .child(icon(&icons::SEARCH, 16.0).color(t.muted)).child(text("Search").font(theme::LABEL).color(t.muted).grow(1.0)).child(text(format!("{MOD}K")).font(theme::SMALL).color(t.muted));
@@ -335,17 +336,26 @@ fn sidebar(s: &App, t: &Theme, w: f32, h: f32) -> El {
     })
 }
 
+/// A heading in the sidebar: what the list under it is, how many are in it, and its own buttons.
+fn section(t: &Theme, name: &str, count: Option<usize>, right: El) -> El {
+    let head = row().w_full().h(40.0).pl(16.0).pr(8.0).items_center().child(text(name.to_owned()).font(theme::GROUP).color(t.muted));
+    let head = match count {
+        Some(n) if n > 0 => head.child(text(n.to_string()).font(theme::DATE).color(t.muted).pl(6.0)),
+        _ => head,
+    };
+    head.child(el().grow(1.0)).child(right)
+}
+
 /// The pages pinned to the top of the sidebar, under a heading of their own. It scrolls once there
 /// are more than fit in `rows`.
 fn pinned_list(s: &App, t: &Theme, pins: &[Page], rows: usize) -> El {
     let mut list = col().w_full().px(8.0);
     for page in pins {
         let name = s.called(page);
-        let face = if matches!(page, Page::Day(_)) { &icons::DAY } else { &icons::NOTE };
         let open = s.page == *page;
-        list = list.child(entry(format!("pin-{}", s.journal.id(page)), name.clone(), page.clone(), s, t).child(icon(face, 16.0).color(t.muted)).child(entry_name(&name, false, open, t)));
+        list = list.child(entry(format!("pin-{}", s.journal.id(page)), name.clone(), page.clone(), s, t).child(entry_name(&name, false, open, t)));
     }
-    let head = row().w_full().h(40.0).pl(16.0).pr(8.0).items_center().child(text("Pinned").font(theme::GROUP).color(t.muted).grow(1.0));
+    let head = section(t, "Pinned", Some(pins.len()), el());
     let body = col().key("pinned").w_full().h(rows as f32 * ROW_H).scroll(ScrollSpec { stick_bottom: false }).scroll_margin(ROW_H).child(list);
     col().w_full().child(head).child(body).child(el().w_full().h(8.0))
 }
@@ -392,7 +402,7 @@ fn notes(s: &App, t: &Theme, branches: &Branches) -> (El, usize) {
     }
     let nested: HashSet<PathBuf> = branches.values().flatten().cloned().collect();
     let field = |n: &Naming| {
-        row().w_full().h(32.0).px(8.0).gap(8.0).items_center().radius(4.0).fill(t.hover).child(icon(&icons::FOLDER, 16.0).color(t.muted))
+        row().key("naming-row").w_full().h(32.0).px(8.0).gap(8.0).items_center().radius(4.0).fill(t.hover).child(icon(&icons::FOLDER, 16.0).color(t.muted))
             .child(text_input(&n.name, theme::ROW).key(NAMING).label("Folder name").single_line().grow(1.0).min_w(0.0).color(t.ink).caret_color(t.ink).caret_style(caret()).selection_color(t.selection)
                 .placeholder("Folder name", t.muted).no_focus_ring().on_edit(|s: &mut App| s.naming())
                 .on_focus_change(|s: &mut App, on, _| {
@@ -403,7 +413,7 @@ fn notes(s: &App, t: &Theme, branches: &Branches) -> (El, usize) {
     };
     let (mut list, mut rows) = (col().w_full().px(8.0), 0);
     if all.is_empty() && s.journal.folders.is_empty() && s.naming.is_none() {
-        list = list.child(row().w_full().h(ROW_H).px(8.0).items_center().child(text("For anything that isn’t about a day.").font(theme::LABEL).color(t.muted).truncate()));
+        list = list.child(row().key("notes-empty").w_full().h(ROW_H).px(8.0).items_center().child(text("For anything that isn’t about a day.").font(theme::SMALL).color(t.muted).truncate()));
         rows += 1;
     }
     if let Some(n) = s.naming.as_ref().filter(|n| n.folder.is_none()) {
@@ -483,19 +493,25 @@ fn days(s: &App, t: &Theme, branches: &Branches) -> El {
     for month in dates.chunk_by(|a, b| (a.year(), a.month()) == (b.year(), b.month())) {
         let form = if month[0].year() == now.year() { "%B" } else { "%B %Y" };
         // It stays at the top while its days scroll under it.
-        let name = row().w_full().h(ROW_H).px(8.0).pt(6.0).items_center().fill(t.side).sticky_top(0.0).child(text(month[0].strftime(form).to_string()).font(theme::GROUP).color(t.muted));
+        let written = month.iter().filter(|d| s.journal.days.contains_key(d)).count();
+        let name = row().w_full().h(ROW_H).px(8.0).pt(6.0).items_center().fill(t.side).sticky_top(0.0)
+            .child(text(month[0].strftime(form).to_string()).font(theme::GROUP).color(t.muted))
+            .child(el().grow(1.0))
+            .child(text(written.to_string()).font(theme::DATE).color(t.muted).pr(8.0));
         let mut group = col().w_full().child(name);
         for &d in month {
-            let title = s.journal.days.get(&d).map_or("", |day| day.title.as_str());
+            let title = s.journal.days.get(&d).map_or(String::new(), |day| format::unlinked(&day.title));
             let is_open = open == Some(d);
             let date = if is_open { t.ink } else { t.muted };
             // The day in two columns, so the numbers line up.
             let when = row().w(48.0).items_center();
-            let when = if d == now { when.child(text("Today").font(theme::DATE).color(t.ink)) } else {
+            let when = if d == now {
+                when.child(text("Today").font(theme::DATE).color(t.ink).w(28.0)).child(row().w(18.0).justify_end().child(text(d.day().to_string()).font(theme::DATE).color(t.ink)))
+            } else {
                 when.child(text(d.strftime("%a").to_string()).font(theme::DATE).color(date).w(28.0)).child(row().w(18.0).justify_end().child(text(d.day().to_string()).font(theme::DATE).color(date)))
             };
             group = group.child(entry(format!("day-{d}"), format!("{}. {title}", journal::long(d)), Page::Day(d), s, t)
-                .child(when).child(entry_name(if title.is_empty() { "Nothing yet" } else { title }, title.is_empty(), is_open, t)));
+                .child(when).child(entry_name(if title.is_empty() { "Nothing yet" } else { &title }, title.is_empty(), is_open, t)));
             // Notes made from this day sit under it.
             let mut under = vec![];
             for child in branches.get(&Page::Day(d)).into_iter().flatten() {
@@ -683,6 +699,41 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
     if let Some(hint) = hint(s, t, w, &places, left, top) {
         sheet = sheet.child(hint);
     }
+    // The picker `[[` opens sits just under the thought it's in.
+    if let Some(pick) = &s.link
+        && let Some(p) = places.get(&pick.id)
+    {
+        let pw = p.w.clamp(200.0, 340.0);
+        let mut list = col().w_full().padding(4.0);
+        for (n, offer) in pick.offers.iter().enumerate() {
+            let face = match &offer.go {
+                Go::Link(name) if name.parse::<Date>().is_ok() => &icons::DAY,
+                _ => &icons::NOTE,
+            };
+            let label = offer.label.clone();
+            let mut r = row().key(format!("link-{n}")).role("option").label(label.clone()).w_full().h(32.0).px(8.0).gap(8.0).items_center().radius(4.0)
+                .motion(Spring::NONE).cursor(Cursor::Pointer)
+                .on_hover(move |s: &mut App| s.link_hover(n))
+                .on_press_tx(move |s: &mut App, tx| {
+                    s.link_hover(n);
+                    s.link_take(tx);
+                })
+                .child(icon(face, 14.0).color(t.muted))
+                .child(text(label).font(theme::LABEL).color(t.ink).truncate().grow(1.0).min_w(0.0));
+            if n == pick.picked {
+                r = r.fill(t.on);
+            }
+            list = list.child(r);
+        }
+        let picker = floating(t).key("link-pick").role("listbox").label("Link to a page").w(pw)
+            .absolute(left + p.x, top + p.y + p.h + 6.0).paint_order(i16::MAX - 4)
+            .transition(Transition::opacity().springs(theme::FADE))
+            .child(list)
+            .child(el().w_full().h(1.0).fill(t.line))
+            .child(row().w_full().h(26.0).px(10.0).items_center().gap(10.0)
+                .child(text("Enter to link · Esc to leave it").font(theme::SMALL).color(t.muted)));
+        sheet = sheet.child(picker);
+    }
     let foot_at = top + tall + notes_h;
     if !notes.list.is_empty() {
         sheet = sheet.child(foot_notes(t, &notes, widths.entry).absolute(left, top + tall + FOOT_TOP));
@@ -781,7 +832,7 @@ fn backlinks(s: &App, t: &Theme, backs: &[Backlink], w: f32, x: f32, y: f32) -> 
         list = list.child(col().key(format!("backlink-{n}")).role("link").label(b.name.clone()).w_full().px(8.0).py(6.0).radius(4.0).hover(t.hover).press(t.on).focusable(true)
             .cursor(Cursor::Pointer).on_press_tx(move |s: &mut App, tx| s.go(page.clone(), tx))
             .child(text(b.name.clone()).font(theme::LABEL).color(if s.page == b.page { t.ink } else { t.soft }).truncate())
-            .child(text(b.line.clone()).font(theme::SMALL).color(t.muted).truncate()));
+            .child(text(format::unlinked(&b.line)).font(theme::SMALL).color(t.muted).truncate()));
     }
     if backs.len() > BACKS_SHOWN {
         list = list.child(text(format!("and {} more", backs.len() - BACKS_SHOWN)).font(theme::SMALL).color(t.muted).px(8.0).py(6.0));
@@ -919,6 +970,12 @@ fn field(s: &App, t: &Theme, id: Id, w: f32, notes: &Notes) -> El {
     };
     let marks = s.find_marks(id);
     let picture = shown(s, &node.body);
+    // A `[[wikilink]]` reads as its words, underlined: the brackets are hidden and the words kept.
+    let links = format::wiki_spans(&node.body.text);
+    let mut hidden: Vec<std::ops::Range<usize>> = vec![];
+    for r in &links {
+        hidden.extend([r.start..r.start + 2, r.end - 2..r.end]);
+    }
     rune::memo(field_key(id), (&node.body, t.dark, w.to_bits(), hint, s.spelling, &marks, &picture), || {
         let body = &node.body;
         // A ticked box's words are struck through and muted, and a highlight is painted behind its words.
@@ -936,6 +993,8 @@ fn field(s: &App, t: &Theme, id: Id, w: f32, notes: &Notes) -> El {
         // What the find bar is looking for is lit, and the current match a little more.
         let mut spans = muted;
         spans.extend(marks.iter().map(|(r, current)| Span::new(r.start, r.end).bg(t.ink.alpha(if *current { 0.42 } else { 0.14 }), 2.0)));
+        // A link's words are underlined, which is what says they're a link now the brackets are gone.
+        spans.extend(links.iter().map(|r| Span::new(r.start + 2, r.end - 2).underline(t.ink.alpha(0.45))));
         let highlights: Vec<TextHighlight> = body.marks().iter().filter(|m| format::is_highlight(&m.mark)).map(|m| TextHighlight::new(m.range(), t.highlight).radius(3.0)).collect();
         let (ink, quiet) = (t.ink, t.muted);
         let input = text_input(body, if paragraph { theme::TEXT } else { theme::NOTE }).key(field_key(id)).label(if paragraph { "Entry" } else { "Thought" }).w(w).color(t.ink)
@@ -970,6 +1029,8 @@ fn field(s: &App, t: &Theme, id: Id, w: f32, notes: &Notes) -> El {
         // A picture's link is hidden, and the picture drawn in its place, below the line.
         let input = match &picture {
             Some(p) => input.conceal(std::iter::once(0..body.text.len())).line_widget(0, p.height(w), picture_el(s, t, id, p, p.height(w))),
+            // A picture hides its whole line, and a link only its brackets.
+            None if !hidden.is_empty() => input.conceal(hidden.clone()),
             None => input,
         };
         // Space between the paragraphs of one block, which the text itself doesn't hold.
@@ -1136,7 +1197,7 @@ fn palette(s: &App, t: &Theme, w: f32, h: f32) -> El {
     let mut list = col().w_full().padding(6.0);
     for (n, offer) in offers.iter().enumerate() {
         let (face, note) = match &offer.go {
-            Go::Open(Page::Day(d)) => (&icons::DAY, s.journal.days.get(d).map_or("Nothing written".into(), |day| day.title.clone())),
+            Go::Open(Page::Day(d)) => (&icons::DAY, s.journal.days.get(d).map_or("Nothing written".into(), |day| format::unlinked(&day.title))),
             Go::Open(_) => (&icons::NOTE, "Note".into()),
             // A note with no title is called by its first line, which may be the very line found.
             Go::Block(Page::Note(p), ..) if s.journal.notes.get(p).is_some_and(|n| n.title.is_empty()) => (&icons::THOUGHT, "Note".into()),
@@ -1172,8 +1233,8 @@ fn palette(s: &App, t: &Theme, w: f32, h: f32) -> El {
         .transition(Transition::scale(0.96).springs(theme::FADE)).modal_tx(true, |s: &mut App, tx| s.close_palette(tx))
         .child(row().w_full().h(52.0).px(16.0).gap(10.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line)
             .child(icon(&icons::SEARCH, 16.0).color(t.muted))
-            .child(text_input(&p.query, theme::TITLE.lh(20.0)).key("query").label(if p.link.is_some() { "Link" } else { "Search" }).single_line().grow(1.0).min_w(0.0).color(t.ink).caret_color(t.ink).caret_style(caret()).selection_color(t.selection)
-                .placeholder(if p.link.is_some() { "Link to a note or a day" } else { "Search your writing, or go to a day" }, t.muted).no_focus_ring().on_edit(|s: &mut App| s.query())
+            .child(text_input(&p.query, theme::TITLE.lh(20.0)).key("query").label("Search").single_line().grow(1.0).min_w(0.0).color(t.ink).caret_color(t.ink).caret_style(caret()).selection_color(t.selection)
+                .placeholder("Search your writing, or go to a day", t.muted).no_focus_ring().on_edit(|s: &mut App| s.query())
                 .on_input_change(|s: &mut App, tx| {
                     s.look();
                     tx.scroll_to_instant("offers", 0.0, 0.0);

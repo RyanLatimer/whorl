@@ -4372,6 +4372,7 @@ dependencies = [
  "rune",
  "rune-kit",
  "sha2",
+ "ttf-parser",
  "unicode-normalization",
  "winresource",
  "zeroize",

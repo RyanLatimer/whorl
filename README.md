@@ -33,7 +33,7 @@ That folder is a vault. Click its name at the bottom of the sidebar to open anot
 
 Right-click a day or a note and choose Pin, and it goes to a Pinned section at the top of the sidebar, in the order you pinned it. Pins belong to the vault they were made in.
 
-Right-click the writing, or use Ctrl+K, to export the page as a PDF or as an HTML file, or to print it. The HTML is one file, with its font inside, and each thought sits under the one it came from.
+Right-click the writing, or use Ctrl+K, to export the page as a PDF or as an HTML file, or to print it. Geist is embedded in both, so the page reads as it does in the app, and the text in the PDF can be selected and copied. Each thought sits under the one it came from.
 
 ## Keys
 
@@ -60,7 +60,7 @@ Right-click the writing, or use Ctrl+K, to export the page as a PDF or as an HTM
 | Map button, or Ctrl+K then Map | A picture of where thoughts lead, for this page or the whole vault. Esc goes back |
 | Ctrl+F | Find in this page |
 | Ctrl+H | Find and replace |
-| [[ | Link to a note or day. Ctrl+click a link to open it |
+| [[ | Link to a note or day, with a picker as you type. Ctrl+click a link to open it |
 | Ctrl+L | Lock an encrypted vault |
 | Ctrl+[ and Ctrl+] | Earlier or later day |
 | Ctrl+T | Today |
@@ -74,7 +74,7 @@ Right-click the writing, or use Ctrl+K, to export the page as a PDF or as an HTM
 
 Spell check runs as you write. Turn it off or on from Ctrl+K, or from the right-click menu in a field, and Whorl remembers. `==highlights==` and `[ ]` boxes are typed as you write, and a box ticks when it's clicked.
 
-A `[[wikilink]]` goes to a note or a day, and a page lists what links to it at the foot of its entry. Ctrl+K has “Turn this thought into a note”, which moves a thought and what it led to into a note of its own, indented under the page it came from.
+A `[[wikilink]]` goes to a note or a day. Type `[[` and a small list of pages opens beside the line, narrowing as you type: Enter takes the one picked, Escape leaves what you typed as it was. Links read as underlined words, and a page lists what links to it at the foot of its entry. Ctrl+K has “Turn this thought into a note”, which moves a thought and what it led to into a note of its own, indented under the page it came from.
 
 Paste or drop a picture and it's kept in `Attachments`, at the top of the vault, and drawn in the page where it was put.
 

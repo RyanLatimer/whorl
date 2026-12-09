@@ -1,6 +1,11 @@
 //! A page as a PDF, made here. Rune's print support takes pictures and PDFs, not text, and it
-//! can't print HTML on Linux. The four fonts are the standard ones every reader has, so nothing is
-//! embedded, and each line is wrapped to their widths.
+//! can't print HTML on Linux. Geist is embedded, so the page reads the same everywhere, and each
+//! line is wrapped to the font's own widths. There's no bold face to embed, so bold is the regular
+//! one drawn filled and stroked.
+
+use std::cell::OnceCell;
+
+use ttf_parser::{Face, GlyphId};
 
 use crate::export::{self, Kind, Para, Style};
 use crate::tree::{Id, Tree};
@@ -14,15 +19,22 @@ const TOP: f32 = 72.0;
 const BOTTOM: f32 = 72.0;
 /// How far each thought steps in from the paragraph it came from.
 const STEP: f32 = 22.0;
-/// The height of capitals in Helvetica, as a share of the font size.
-const CAP: f32 = 0.718;
-/// Greys, as the PDF writes them: the text, the quiet lines, and the rails between thoughts.
-const INK: &str = "0 g";
-const MUTED: &str = "0.45 g";
+/// How thick a bold stroke is, as a share of the font size: enough to read as bold, not as a blob.
+const BOLD: f32 = 0.019;
+/// Greys, as the PDF writes them: fill and stroke together, so bold is the colour of its fill.
+const INK: &str = "0 g 0 G";
+const MUTED: &str = "0.45 g 0.45 G";
+const QUOTE: &str = "0.3 g 0.3 G";
 const RAIL: &str = "0.7 G";
+
+const REGULAR: &[u8] = include_bytes!("../assets/fonts/Geist.ttf");
+const ITALIC: &[u8] = include_bytes!("../assets/fonts/Geist-Italic.ttf");
+const MONO: &[u8] = include_bytes!("../assets/fonts/GeistMono.ttf");
 
 /// The page as a PDF document. `title` is its name and `kicker` the small line above it.
 pub fn document(title: &str, kicker: &str, tree: &Tree) -> Vec<u8> {
+    // A document of its own, so the glyphs it uses are the glyphs it maps.
+    USED.with(|used| used.borrow_mut().iter_mut().for_each(|m| m.clear()));
     let mut doc = Doc { tree, pages: vec![String::new()], page: 0, y: TOP };
     doc.header(title, kicker);
     for &id in tree.paragraphs() {
@@ -155,7 +167,7 @@ impl Doc<'_> {
                     let w: f32 = label.iter().map(|&(c, s)| advance(c, s, look.size)).sum();
                     show(out, &label, x - 6.0 - w, self.y, look.size, look.lh, INK);
                 }
-                show(out, &row, x, self.y, look.size, look.lh, if look.quote { "0.3 g" } else { INK });
+                show(out, &row, x, self.y, look.size, look.lh, if look.quote { QUOTE } else { INK });
                 self.y += look.lh;
             }
         }
@@ -170,42 +182,31 @@ impl Doc<'_> {
             show(page, &label, (W - w) / 2.0, H - 48.0, 8.0, 10.0, MUTED);
         }
 
-        // The objects, from 1. Pages come after the fonts and the information, as pairs of page and content.
-        let first_page = 9;
-        let kids: Vec<String> = (0..total).map(|i| format!("{} 0 R", first_page + 2 * i)).collect();
-        let mut objects: Vec<String> = vec![
-            "<< /Type /Catalog /Pages 2 0 R >>".into(),
-            format!("<< /Type /Pages /Kids [{}] /Count {total} >>", kids.join(" ")),
-        ];
-        for base in ["Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Courier", "Helvetica-BoldOblique"] {
-            objects.push(format!("<< /Type /Font /Subtype /Type1 /BaseFont /{base} /Encoding /WinAnsiEncoding >>"));
+        let mut doc = Objects::default();
+        let catalog = doc.reserve();
+        let tree = doc.reserve();
+        // One font for each of the three faces: the two the app writes in, and the one for code.
+        let font = [("Geist", REGULAR, false), ("Geist-Italic", ITALIC, true), ("GeistMono", MONO, false)]
+            .map(|(name, data, italic)| doc.font(name, data, italic));
+        let info = doc.reserve();
+        let leaves: Vec<(usize, usize)> = (0..total).map(|_| (doc.reserve(), doc.reserve())).collect();
+        doc.set(catalog, format!("<< /Type /Catalog /Pages {tree} 0 R >>").into_bytes());
+        let kids = leaves.iter().map(|(page, _)| format!("{page} 0 R")).collect::<Vec<_>>().join(" ");
+        doc.set(tree, format!("<< /Type /Pages /Kids [{kids}] /Count {total} >>").into_bytes());
+        for ((page, content), body) in leaves.iter().zip(pages.iter()) {
+            let fonts = format!("/F1 {} 0 R /F2 {} 0 R /F3 {} 0 R", font[0], font[1], font[2]);
+            let page_body = format!(
+                "<< /Type /Page /Parent {tree} 0 R /MediaBox [0 0 {W} {H}] /Resources << /Font << {fonts} >> >> /Contents {content} 0 R >>"
+            );
+            doc.set(*page, page_body.into_bytes());
+            doc.set(*content, stream(body.as_bytes()));
         }
         let mut hex = String::from("FEFF");
         for unit in title.encode_utf16() {
             hex.push_str(&format!("{unit:04X}"));
         }
-        objects.push(format!("<< /Title <{hex}> /Creator (Whorl) /Producer (Whorl) >>"));
-        for (i, content) in pages.iter().enumerate() {
-            let contents = first_page + 2 * i + 1;
-            objects.push(format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {W} {H}] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R /F5 7 0 R >> >> /Contents {contents} 0 R >>"
-            ));
-            objects.push(format!("<< /Length {} >>\nstream\n{content}endstream", content.len()));
-        }
-
-        let mut out = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".to_vec();
-        let mut offsets = vec![];
-        for (i, body) in objects.iter().enumerate() {
-            offsets.push(out.len());
-            out.extend(format!("{} 0 obj\n{body}\nendobj\n", i + 1).bytes());
-        }
-        let xref = out.len();
-        out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
-        for offset in offsets {
-            out.extend(format!("{offset:010} 00000 n \n").bytes());
-        }
-        out.extend(format!("trailer\n<< /Size {} /Root 1 0 R /Info 8 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).bytes());
-        out
+        doc.set(info, format!("<< /Title <{hex}> /Creator (Whorl) /Producer (Whorl) >>").into_bytes());
+        doc.write(info)
     }
 }
 
@@ -288,76 +289,84 @@ fn wrap(chars: &[(char, Style)], size: f32, width: f32) -> Vec<Vec<(char, Style)
     rows
 }
 
+// ---- the fonts ----
+//
+// The three faces, parsed once for the thread that's making the document. Every width and glyph id
+// in the file comes from them, so a page is set as the app sets it.
+
+thread_local! {
+    static FACES: OnceCell<Faces> = const { OnceCell::new() };
+    /// Which glyphs each of the three faces drew, and the character each stands for. It's what the
+    /// file's ToUnicode maps are made from, so the text can be selected and copied.
+    static USED: std::cell::RefCell<[std::collections::BTreeMap<u16, char>; 3]> = Default::default();
+}
+
+/// The number the faces go by, for what they've drawn.
+fn face_no(style: Style) -> usize {
+    if style.code {
+        2
+    } else if style.italic {
+        1
+    } else {
+        0
+    }
+}
+
+struct Faces {
+    regular: Face<'static>,
+    italic: Face<'static>,
+    mono: Face<'static>,
+}
+
+impl Faces {
+    fn face(&self, style: Style) -> &Face<'static> {
+        if style.code {
+            &self.mono
+        } else if style.italic {
+            &self.italic
+        } else {
+            &self.regular
+        }
+    }
+
+    /// The glyph a character is drawn as, or `.notdef` when the face has none.
+    fn gid(&self, c: char, style: Style) -> u16 {
+        let c = if c == '\t' { ' ' } else { c };
+        self.face(style).glyph_index(c).map_or(0, |g| g.0)
+    }
+
+    /// How wide a character is, in the face's own units.
+    fn units(&self, c: char, style: Style) -> f32 {
+        let face = self.face(style);
+        let c = if c == '\t' { ' ' } else { c };
+        face.glyph_index(c).and_then(|g| face.glyph_hor_advance(g)).map_or(f32::from(face.units_per_em()) * 0.5, f32::from)
+    }
+
+    fn upem(&self, style: Style) -> f32 {
+        f32::from(self.face(style).units_per_em())
+    }
+
+    /// The height of capitals, as a share of the font size.
+    fn cap(&self) -> f32 {
+        let face = &self.regular;
+        f32::from(face.capital_height().unwrap_or(700)) / f32::from(face.units_per_em())
+    }
+}
+
+fn faces<R>(f: impl FnOnce(&Faces) -> R) -> R {
+    FACES.with(|cell| {
+        let faces = cell.get_or_init(|| Faces {
+            regular: Face::parse(REGULAR, 0).expect("Geist"),
+            italic: Face::parse(ITALIC, 0).expect("Geist Italic"),
+            mono: Face::parse(MONO, 0).expect("Geist Mono"),
+        });
+        f(faces)
+    })
+}
+
 /// How wide a character is, in points at `size`, in the font it's set in.
 fn advance(c: char, style: Style, size: f32) -> f32 {
-    let units = if style.code { 600.0 } else { helvetica(c) * if style.bold { 1.08 } else { 1.0 } };
-    units * size / 1000.0
-}
-
-/// Helvetica's widths for the printable ASCII characters, from a space to a tilde.
-const WIDTHS: [u16; 95] = [
-    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556,
-    1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556,
-    333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
-];
-
-fn helvetica(c: char) -> f32 {
-    match c {
-        ' '..='~' => f32::from(WIDTHS[c as usize - 32]),
-        '‘' | '’' => 222.0,
-        '“' | '”' | '„' => 333.0,
-        '•' => 350.0,
-        '—' | '…' | '™' => 1000.0,
-        // Anything else, which is a letter with an accent or stands in for one.
-        _ => 556.0,
-    }
-}
-
-/// The byte a character is written as in WinAnsi, the encoding of these fonts. Anything it has no
-/// place for is a question mark.
-fn winansi(c: char) -> u8 {
-    match c {
-        '\t' => b' ',
-        ' '..='~' | '\u{a0}'..='\u{ff}' => c as u8,
-        '€' => 0x80,
-        '‚' => 0x82,
-        'ƒ' => 0x83,
-        '„' => 0x84,
-        '…' => 0x85,
-        '†' => 0x86,
-        '‡' => 0x87,
-        'ˆ' => 0x88,
-        '‰' => 0x89,
-        'Š' => 0x8a,
-        '‹' => 0x8b,
-        'Œ' => 0x8c,
-        'Ž' => 0x8e,
-        '‘' => 0x91,
-        '’' => 0x92,
-        '“' => 0x93,
-        '”' => 0x94,
-        '•' => 0x95,
-        '–' => 0x96,
-        '—' => 0x97,
-        '˜' => 0x98,
-        '™' => 0x99,
-        'š' => 0x9a,
-        '›' => 0x9b,
-        'œ' => 0x9c,
-        'ž' => 0x9e,
-        'Ÿ' => 0x9f,
-        _ => b'?',
-    }
-}
-
-fn font(style: Style) -> &'static str {
-    match (style.code, style.bold, style.italic) {
-        (true, ..) => "F4",
-        (false, true, true) => "F5",
-        (false, true, false) => "F2",
-        (false, false, true) => "F3",
-        (false, false, false) => "F1",
-    }
+    faces(|f| f.units(c, style) / f.upem(style)) * size
 }
 
 fn chars(text: &str) -> Vec<(char, Style)> {
@@ -366,20 +375,28 @@ fn chars(text: &str) -> Vec<(char, Style)> {
 
 /// Writes a row of text with its left edge at `x` and its line's top at `top`, which is `lh` tall.
 fn show(out: &mut String, row: &[(char, Style)], x: f32, top: f32, size: f32, lh: f32, colour: &str) {
-    let baseline = top + (lh + CAP * size) / 2.0;
+    let cap = faces(|f| f.cap());
+    let baseline = top + (lh + cap * size) / 2.0;
     let mut at = x;
     let mut i = 0;
     while i < row.len() {
         let style = row[i].1;
-        let mut text = String::new();
+        let mut hex = String::new();
         let mut w = 0.0;
         while i < row.len() && row[i].1 == style {
             let (c, s) = row[i];
-            text.push_str(&literal(c));
+            let gid = faces(|f| f.gid(c, s));
+            hex.push_str(&format!("{gid:04X}"));
+            if c != '\t' {
+                USED.with(|used| used.borrow_mut()[face_no(s)].insert(gid, c));
+            }
             w += advance(c, s, size);
             i += 1;
         }
-        out.push_str(&format!("BT /{} {size:.2} Tf {colour} {at:.2} {:.2} Td ({text}) Tj ET\n", font(style), H - baseline));
+        let face = if style.code { "F3" } else if style.italic { "F2" } else { "F1" };
+        // Bold is the regular face, drawn filled and stroked. Anything else is simply filled.
+        let mode = if style.bold { format!("2 Tr {:.2} w", size * BOLD) } else { "0 Tr".to_owned() };
+        out.push_str(&format!("BT /{face} {size:.2} Tf {mode} {colour} {at:.2} {:.2} Td <{hex}> Tj ET\n", H - baseline));
         if style.underline {
             stroke_pdf(out, at, H - baseline - size * 0.12, at + w, H - baseline - size * 0.12, size * 0.06);
         }
@@ -390,13 +407,127 @@ fn show(out: &mut String, row: &[(char, Style)], x: f32, top: f32, size: f32, lh
     }
 }
 
-/// A character as it's written inside a PDF string.
-fn literal(c: char) -> String {
-    match winansi(c) {
-        b @ (b'(' | b')' | b'\\') => format!("\\{}", b as char),
-        b @ 0x20..=0x7e => (b as char).to_string(),
-        b => format!("\\{b:03o}"),
+// ---- the file ----
+
+/// The objects a PDF is made of, numbered from one, and written out with their offsets.
+#[derive(Default)]
+struct Objects {
+    list: Vec<Vec<u8>>,
+}
+
+impl Objects {
+    fn reserve(&mut self) -> usize {
+        self.list.push(vec![]);
+        self.list.len()
     }
+
+    fn set(&mut self, n: usize, body: Vec<u8>) {
+        self.list[n - 1] = body;
+    }
+
+    /// One of the three embedded faces: its file, its descriptor, its CID font, and the Type0 font
+    /// that the page's text is set in. Returns the object number of the last.
+    fn font(&mut self, name: &str, data: &'static [u8], italic: bool) -> usize {
+        let face = Face::parse(data, 0).expect("an embedded font");
+        let upem = f32::from(face.units_per_em());
+        let scaled = |v: i16| (f32::from(v) * 1000.0 / upem).round() as i32;
+        let bbox = face.global_bounding_box();
+        let [x0, y0, x1, y1] = [bbox.x_min, bbox.y_min, bbox.x_max, bbox.y_max].map(scaled);
+        let (ascender, descender) = (scaled(face.ascender()), scaled(face.descender()));
+        let cap = scaled(face.capital_height().unwrap_or(700));
+        let angle = face.italic_angle();
+        let flags = if italic { 32 + 64 } else { 32 };
+
+        let descriptor = self.reserve();
+        let file = self.add_stream(data);
+        let widths = widths(&face);
+        let cid = self.reserve();
+        let unicode = self.reserve();
+        let type0 = self.reserve();
+        let no = ["Geist", "Geist-Italic", "GeistMono"].iter().position(|n| *n == name).unwrap_or(0);
+        let map = USED.with(|used| used.borrow()[no].clone());
+        let body = stream(to_unicode(&map).as_bytes());
+        self.set(unicode, body);
+
+        self.set(descriptor, format!(
+            "<< /Type /FontDescriptor /FontName /{name} /Flags {flags} /FontBBox [{x0} {y0} {x1} {y1}] /ItalicAngle {angle:.1} /Ascent {ascender} /Descent {descender} /CapHeight {cap} /StemV 80 /FontFile2 {file} 0 R >>"
+        ).into_bytes());
+        self.set(cid, format!(
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{name} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {descriptor} 0 R /CIDToGIDMap /Identity /DW 500 /W {widths} >>"
+        ).into_bytes());
+        self.set(type0, format!(
+            "<< /Type /Font /Subtype /Type0 /BaseFont /{name} /Encoding /Identity-H /DescendantFonts [{cid} 0 R] /ToUnicode {unicode} 0 R >>"
+        ).into_bytes());
+        type0
+    }
+
+    fn add_stream(&mut self, data: &[u8]) -> usize {
+        self.list.push(stream(data));
+        self.list.len()
+    }
+
+    fn write(self, info: usize) -> Vec<u8> {
+        let mut out = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".to_vec();
+        let mut offsets = Vec::with_capacity(self.list.len());
+        for (i, body) in self.list.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend(format!("{} 0 obj\n", i + 1).bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = out.len();
+        out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", self.list.len() + 1).bytes());
+        for offset in offsets {
+            out.extend(format!("{offset:010} 00000 n \n").bytes());
+        }
+        let trailer = format!("trailer\n<< /Size {} /Root 1 0 R /Info {info} 0 R >>\nstartxref\n{xref}\n%%EOF\n", self.list.len() + 1);
+        out.extend(trailer.bytes());
+        out
+    }
+}
+
+/// A stream object, its length before its bytes.
+fn stream(data: &[u8]) -> Vec<u8> {
+    let mut out = format!("<< /Length {} >>\nstream\n", data.len()).into_bytes();
+    out.extend_from_slice(data);
+    out.extend_from_slice(b"\nendstream");
+    out
+}
+
+/// A ToUnicode map for the glyphs a face drew: two-byte glyphs to the characters they stand for,
+/// so a reader can select, copy and read out the text.
+fn to_unicode(map: &std::collections::BTreeMap<u16, char>) -> String {
+    let mut out = String::from(
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
+         /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
+         /CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n\
+         1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n",
+    );
+    let pairs: Vec<(&u16, &char)> = map.iter().collect();
+    for block in pairs.chunks(100) {
+        out.push_str(&format!("{} beginbfchar\n", block.len()));
+        for (gid, c) in block {
+            let mut utf16 = [0u16; 2];
+            let units = c.encode_utf16(&mut utf16);
+            let hex: String = units.iter().map(|u| format!("{u:04X}")).collect();
+            out.push_str(&format!("<{gid:04X}> <{hex}>\n"));
+        }
+        out.push_str("endbfchar\n");
+    }
+    out.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+    out
+}
+
+/// The widths of every glyph, in thousandths of the font size, for the CID font's `/W` array.
+fn widths(face: &Face<'_>) -> String {
+    let upem = f32::from(face.units_per_em());
+    let mut out = String::from("[0 [");
+    for g in 0..face.number_of_glyphs() {
+        let w = face.glyph_hor_advance(GlyphId(g)).map_or(0, |a| (f32::from(a) * 1000.0 / upem).round() as u16);
+        out.push_str(&format!("{w} "));
+    }
+    out.push_str("]]");
+    out
 }
 
 /// A line between two points, from the top of the page down.
@@ -411,4 +542,43 @@ fn stroke_pdf(out: &mut String, x1: f32, y1: f32, x2: f32, y2: f32, width: f32) 
 /// A box, from the top of the page down.
 fn fill(out: &mut String, x: f32, top: f32, w: f32, h: f32, colour: &str) {
     out.push_str(&format!("q {colour} {x:.2} {:.2} {w:.2} {h:.2} re f Q\n", H - top - h));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tree::Tree;
+
+    #[test]
+    fn the_fonts_are_embedded_and_the_text_is_glyphs() {
+        let bytes = document("Bread and butter", "Journal", &Tree::parse("Bread and butter.\n"));
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("/FontFile2"), "the faces are embedded");
+        assert!(text.contains("/Identity-H"), "the text is set in glyphs");
+        assert!(text.contains("/Widths") || text.contains("/W ["), "their widths are declared");
+        assert!(!text.contains("Helvetica"), "no face is left to the reader");
+        // The same page with bold is a different file: bold is drawn, not substituted.
+        let mut tree = Tree::parse("Bread and **butter**.\n");
+        assert!(tree.paragraphs().len() == 1);
+        let bold = document("Bread and butter", "Journal", &tree);
+        assert_ne!(bytes, bold);
+        let _ = &mut tree;
+    }
+
+    #[test]
+    fn a_page_survives_ghostscript() {
+        let bytes = document("Bread", "Journal", &Tree::parse("Flour, water, salt.\n"));
+        let dir = std::env::temp_dir().join(format!("whorl-pdf-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("page.pdf");
+        std::fs::write(&path, &bytes).unwrap();
+        let out = std::process::Command::new("gs")
+            .args(["-q", "-dNOPAUSE", "-dBATCH", "-dSAFER", "-sDEVICE=nullpage"])
+            .arg(&path)
+            .output();
+        if let Ok(out) = out {
+            assert!(out.status.success(), "ghostscript read it: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

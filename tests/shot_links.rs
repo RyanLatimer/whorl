@@ -34,6 +34,18 @@ fn links() {
 
 #[test]
 #[ignore]
+fn link_picker() {
+    let (_, _, mut files) = sourdough();
+    files.push(("TODAY.whorl".to_owned(), "Toast for breakfast, which was the best of the week.\n\n- Thought about the [[Sourdough starter]] again on the walk.\n".to_owned()));
+    let refs: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    let mut s = Shot::new("link-picker", &refs, false);
+    // Today opens ready to carry on, so this types on a line of its own.
+    s.write("Feed the starter tomorrow with [[sour");
+    s.save("link-picker");
+}
+
+#[test]
+#[ignore]
 fn thought_note() {
     let day = today();
     let today_file = "Walked to work the long way today.\n\n- [[I stopped in winter, which was fair enough]]\n- Twenty minutes is nothing.\n\nThe bakery on the corner has gone.\n";
