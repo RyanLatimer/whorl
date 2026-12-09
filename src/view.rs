@@ -234,12 +234,18 @@ fn sidebar(s: &App, t: &Theme, w: f32, h: f32) -> El {
                 }))
         };
         let fit = |room: f32| (room / ROW_H).floor().max(1.0) as usize;
+        // Pinned pages come first, and take at most a third of the sidebar. The rest shares what's left.
+        let pins = s.pinned();
+        let pin_rows = pins.len().min(fit(h * 0.3));
+        let pinned_h = if pins.is_empty() { 0.0 } else { 40.0 + pin_rows as f32 * ROW_H + 8.0 };
+        let room = h - pinned_h;
+        let pinned = if pins.is_empty() { el() } else { pinned_list(s, t, &pins, pin_rows) };
         let (notes, many) = notes(s, t);
         // Half each, unless the line between them has been dragged. There are always some days.
-        let most = fit(h - 40.0 - 40.0 - 9.0 - 48.0 - 3.0 * ROW_H);
-        let many = many.min(s.split.unwrap_or(fit(h * 0.5)).clamp(1, most));
+        let most = fit(room - 40.0 - 40.0 - 9.0 - 48.0 - 3.0 * ROW_H);
+        let many = many.min(s.split.unwrap_or(fit(room * 0.5)).clamp(1, most));
         // What's left under the notes, less search, the two bars and the line.
-        let left = fit(h - 40.0 - 40.0 - many as f32 * ROW_H - 9.0 - 48.0);
+        let left = fit(room - 40.0 - 40.0 - many as f32 * ROW_H - 9.0 - 48.0);
         let add = |key: &str, label: &str, keys: String, i: &'static Icon, f: fn(&mut App, &mut Tx)| press(key, label, t, f).size(28.0, 28.0).help(format!("{label}{keys}")).child(icon(i, 16.0).color(t.muted));
         let home = s.journal.notes_folder();
         let top = row().w_full().h(40.0).pl(16.0).pr(8.0).items_center().child(text("Notes").font(theme::GROUP).color(t.muted).grow(1.0))
@@ -254,6 +260,7 @@ fn sidebar(s: &App, t: &Theme, w: f32, h: f32) -> El {
         col().role("navigation").label("Notes and days").w(w).h_full().fill(t.side).border_sides([0.0, 1.0, 0.0, 0.0], t.line)
             .transition(Transition::move_edge(Edge::Leading).fade_last(0.01).springs(theme::MOVES))
             .child(el().w_full().px(8.0).pb(8.0).child(search))
+            .child(pinned)
             .child(drop_in(top, home, s, t))
             .child(list(0, notes, many))
             .child(el().key("split").a11y_hidden().w_full().h(9.0).px(16.0).pt(8.0).cursor(Cursor::ResizeNs).child(el().w_full().h(1.0).fill(t.line))
@@ -269,6 +276,21 @@ fn sidebar(s: &App, t: &Theme, w: f32, h: f32) -> El {
             .child(el().grow(1.0))
             .child(el().w_full().padding(8.0).child(vault))
     })
+}
+
+/// The pages pinned to the top of the sidebar, under a heading of their own. It scrolls once there
+/// are more than fit in `rows`.
+fn pinned_list(s: &App, t: &Theme, pins: &[Page], rows: usize) -> El {
+    let mut list = col().w_full().px(8.0);
+    for page in pins {
+        let name = s.called(page);
+        let face = if matches!(page, Page::Day(_)) { &icons::DAY } else { &icons::NOTE };
+        let open = s.page == *page;
+        list = list.child(entry(format!("pin-{}", s.journal.id(page)), name.clone(), page.clone(), s, t).child(icon(face, 16.0).color(t.muted)).child(entry_name(&name, false, open, t)));
+    }
+    let head = row().w_full().h(40.0).pl(16.0).pr(8.0).items_center().child(text("Pinned").font(theme::GROUP).color(t.muted).grow(1.0));
+    let body = col().key("pinned").w_full().h(rows as f32 * ROW_H).scroll(ScrollSpec { stick_bottom: false }).scroll_margin(ROW_H).child(list);
+    col().w_full().child(head).child(body).child(el().w_full().h(8.0))
 }
 
 /// A note dragged on to this goes in `folder`.
@@ -415,6 +437,7 @@ fn menu(s: &App, t: &Theme, w: f32, h: f32) -> Option<El> {
         On::Page(page) => s.called(page),
         On::Folder(folder) => s.journal.folder_name(folder),
         On::Vaults => "Vaults".into(),
+        On::Writing => s.name(),
     };
     let mut list = col().w_full().padding(4.0);
     for (n, item) in m.items.iter().enumerate() {
@@ -426,7 +449,11 @@ fn menu(s: &App, t: &Theme, w: f32, h: f32) -> Option<El> {
             Item::To(folder) if *folder == s.journal.notes_folder() => ("to-none".into(), &icons::NOTE),
             Item::To(folder) => (format!("to-{}", s.journal.folder_name(folder)), &icons::FOLDER),
             Item::NewFolder => ("new-folder".into(), &icons::NEW_FOLDER),
-            Item::Reveal => ("reveal".into(), if matches!(m.on, On::Page(_)) { &icons::NOTE } else { &icons::FOLDER }),
+            Item::Reveal => ("reveal".into(), if matches!(m.on, On::Page(_) | On::Writing) { &icons::NOTE } else { &icons::FOLDER }),
+            Item::Pin => ("pin".into(), &icons::PIN),
+            Item::Print => ("print".into(), &icons::PRINT),
+            Item::ExportPdf => ("export-pdf".into(), &icons::EXPORT),
+            Item::ExportHtml => ("export-html".into(), &icons::EXPORT),
             Item::Delete => ("delete".into(), &icons::TRASH),
             Item::Vault(folder) => (format!("vault-{}", vault_name(folder)), &icons::VAULT),
             Item::OpenVault => ("open-vault".into(), &icons::PLUS),
@@ -585,6 +612,7 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
     let (named, lift) = (s.named.clone(), s.lift.clone());
     let view = el().key(format!("view-{}", s.turned)).absolute(0.0, 0.0).w_full().h(h).clip_fade(0.0, 0.0, 0.0, if full_w > w { 24.0 } else { 0.0 }).transition(turn).transition_motion(theme::MOVE, Spring::new(0.1, 0.0)).child(
         el().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).scroll_margin(48.0)
+            .on_secondary_press(|s: &mut App, at, tx| s.open_menu(On::Writing, at.x, at.y, tx))
             .on_scroll_offset(move |at| {
                 if at.offset[1] != scroll.replace(at.offset[1]) {
                     bars.pulse(1.0, 0.0, LINGER);
@@ -792,6 +820,7 @@ fn toast(s: &App, t: &Theme, w: f32) -> Option<El> {
         Some(Act::Conflict) => line.child(button("toast-theirs", "Use theirs", t, |s, tx| s.act(false, tx))).child(button("toast-mine", "Keep mine", t, |s, tx| s.act(true, tx))),
         Some(Act::Restart) => line.child(button("toast-restart", "Restart", t, |s, tx| s.act(true, tx))),
         Some(Act::Download) => line.child(button("toast-download", "Download", t, |s, tx| s.act(true, tx))),
+        Some(Act::Show(_)) => line.child(button("toast-show", "Show file", t, |s, tx| s.act(true, tx))),
         None => line,
     };
     let line = if matches!(toast.act, Some(Act::Conflict)) { line } else { line.child(tool("toast-close", "Dismiss", "", &icons::CLOSE, false, t, |s, _| s.toast = None)) };

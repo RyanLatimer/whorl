@@ -29,6 +29,12 @@ It opens on today, ready to type. Everything saves itself as plain text in `~/Do
 
 That folder is a vault. Click its name at the bottom of the sidebar to open another or make a new one, say for work, each with its own days and notes. Notes can go in folders, which are ordinary folders inside `Notes`. Drag a note on to one, or right-click it.
 
+### Pins, export and print
+
+Right-click a day or a note and choose Pin, and it goes to a Pinned section at the top of the sidebar, in the order you pinned it. Pins belong to the vault they were made in.
+
+Right-click the writing, or use Ctrl+K, to export the page as a PDF or as an HTML file, or to print it. The HTML is one file, with its font inside, and each thought sits under the one it came from.
+
 ## Keys
 
 | Key | Does |
