@@ -852,3 +852,31 @@ fn the_sidebar_can_be_resized() {
     drag(&mut w, "split", 0.0, 900.0);
     assert_eq!(w.rt.presented("notes").unwrap().0[3], 9.0 * 32.0);
 }
+
+#[test]
+fn the_text_size_can_be_changed() {
+    let mut w = Window::new("sizes", "Now.\n");
+    w.click("sizes");
+    let at = w.rt.presented("bigger").unwrap().0;
+    for _ in 0..4 {
+        w.click("bigger");
+    }
+    assert_eq!(w.rt.state.zoom, 1.4);
+    // The sidebar is still there, and the button is where it was.
+    assert!(w.rt.find("days").is_some());
+    let now = w.rt.presented("bigger").unwrap().0;
+    assert!((0..4).all(|n| (at[n] - now[n] * 1.4).abs() < 0.5), "{at:?} {now:?}");
+    w.click("size-reset");
+    assert_eq!(w.rt.state.zoom, 1.0);
+    w.press(Key::Escape);
+    w.settle();
+    assert!(w.rt.state.sizing.is_none());
+    // Ctrl and the wheel, over the writing.
+    let (x, y) = w.rt.find("page").unwrap();
+    w.rt.pointer_move(x, y);
+    for _ in 0..3 {
+        w.rt.wheel_event(rune::WheelEvent::new(0.0, 100.0).at(x, y).mods(Mods { cmd: true, ctrl: true, ..Mods::default() }));
+        w.rt.frame(1.0 / 60.0);
+    }
+    assert!(w.rt.state.zoom > 1.0, "{}", w.rt.state.zoom);
+}

@@ -25,9 +25,9 @@ pub const ROW_H: f32 = 32.0;
 pub const SIDE_W: f32 = 264.0;
 /// As narrow and as wide as the sidebar can be dragged, and what that has to leave for the page.
 const SIDE_RANGE: [f32; 2] = [200.0, 520.0];
-const SIDE_LEAVES: f32 = 560.0;
+const SIDE_LEAVES: f32 = 500.0;
 /// Below this the sidebar would leave too little room to write beside it.
-const SIDE_MIN: f32 = 900.0;
+const SIDE_MIN: f32 = 760.0;
 /// The name of the page goes here, over a field of dots, and scrolls away with it.
 const TOP: f32 = 152.0;
 const FIELD: f32 = BAR_H + 154.0;
@@ -45,9 +45,11 @@ const LINGER: std::time::Duration = std::time::Duration::from_millis(900);
 const MOD: &str = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl " };
 
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
-    cx.zoom(s.zoom);
+    // On top of the text size set for the whole system.
+    let zoom = s.zoom * cx.system_text_scale();
+    cx.zoom(zoom);
     if cfg!(target_os = "macos") {
-        cx.titlebar_height(BAR_H * s.zoom);
+        cx.titlebar_height(BAR_H * zoom);
     }
     let t = Theme::new(s.dark.unwrap_or(cx.system_dark()));
     s.drawn_dark.set(t.dark);
@@ -88,6 +90,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     if s.keys {
         root = root.child(keys(&t, w, h));
     }
+    if let Some(was) = s.sizing {
+        root = root.child(sizes(s, &t, zoom, was / s.zoom));
+    }
     if let Some(menu) = menu(s, &t, w, h) {
         root = root.child(menu);
     }
@@ -100,6 +105,11 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         if std::mem::replace(&mut s.hands, true) {
             tx.live_only();
         }
+    })
+    .on_magnify(|s: &mut App, e, tx| {
+        s.pinched(e.delta);
+        tx.instant();
+        true
     })
     .on_drop_files(|s: &mut App, files, tx| {
         if let Some(path) = files.first() {
@@ -196,6 +206,7 @@ fn bar(s: &App, cx: &Cx<App>, t: &Theme, w: f32) -> El {
         .child(off(tool("alone", Command::Alone.label(s), &format!("{MOD}E"), if s.alone { &icons::ALONE } else { &icons::BRANCHED }, s.alone, t, |s, tx| s.run(Command::Alone, tx)), s.tree.columns() > 1))
         .child(tool("fold", Command::Fold.label(s), &format!("{MOD}."), if s.fold { &icons::FOLD } else { &icons::FULL }, !s.fold, t,
             |s, tx| s.run(Command::Fold, tx)));
+    let right = right.child(tool("sizes", "Text size", &format!("{MOD}+   {MOD}−"), &icons::SIZE, s.sizing.is_some(), t, |s, _| s.sizing = if s.sizing.is_some() { None } else { Some(s.zoom) }));
     // The sidebar has its own.
     let right = if side { right } else { right.child(tool("search", "Search and commands", &format!("{MOD}K"), &icons::SEARCH, false, t, |s, tx| s.open_palette(tx))) };
     let right = right
@@ -854,6 +865,28 @@ fn shortcut(c: Command) -> String {
         Command::Smaller => format!("{MOD}−"),
         _ => String::new(),
     }
+}
+
+/// The text size, under its button. It stays the same size itself, so that the buttons don't move
+/// from under the pointer as everything else does.
+/// `from` is how much bigger things were when it opened.
+fn sizes(s: &App, t: &Theme, zoom: f32, from: f32) -> El {
+    let k = 1.0 / zoom;
+    let font = rune::TextStyle::new(13.0 * k, 450.0).lh(20.0 * k);
+    let step = |key: &str, label: &str, face: &'static Icon, by: f32, can: bool| {
+        off(press(key, label, t, move |s, tx| {
+            s.set_zoom(s.zoom + by);
+            tx.instant();
+        }).size(32.0 * k, 32.0 * k).radius(4.0 * k).child(icon(face, 16.0 * k).color(t.ink)), can)
+    };
+    floating(t).key("sizes-menu").role("dialog").label("Text size").radius(6.0 * k).padding(4.0 * k).pin(None, Some(BAR_H * from), Some(8.0 * from), None).motion(Spring::NONE)
+        .transition(Transition::opacity().springs(theme::FADE)).modal(true, |s: &mut App| s.sizing = None)
+        .child(row().items_center().gap(2.0 * k).child(step("smaller", "Smaller text", &icons::MINUS, -0.1, s.zoom > 0.7))
+            .child(press("size-reset", "Put the text size back", t, |s, tx| {
+                s.set_zoom(1.0);
+                tx.instant();
+            }).size(56.0 * k, 32.0 * k).radius(4.0 * k).child(text(format!("{:.0}%", s.zoom * 100.0)).font(font).color(t.ink)))
+            .child(step("bigger", "Bigger text", &icons::PLUS, 0.1, s.zoom < 3.0)))
 }
 
 fn keys(t: &Theme, w: f32, h: f32) -> El {

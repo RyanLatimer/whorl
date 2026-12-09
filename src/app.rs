@@ -198,6 +198,9 @@ pub struct App {
     /// `None` follows the system.
     pub dark: Option<bool>,
     pub zoom: f32,
+    pinch: f32,
+    /// The text size when the control for it was opened.
+    pub sizing: Option<f32>,
     pub palette: Option<Palette>,
     pub menu: Option<Menu>,
     /// Where the new version is, once there's one in place.
@@ -277,6 +280,8 @@ impl App {
             split: prefs.get("split"),
             dark: prefs.get("dark"),
             zoom: prefs.get("zoom").unwrap_or(1.0),
+            pinch: 0.0,
+            sizing: None,
             palette: None,
             menu: None,
             update: None,
@@ -1729,8 +1734,17 @@ impl App {
         }
     }
 
+    /// Ctrl and the wheel, or two fingers on a trackpad. It goes in the same steps as the keys.
+    pub fn pinched(&mut self, by: f32) {
+        self.pinch += by;
+        if self.pinch.abs() >= 0.1 {
+            self.set_zoom(self.zoom + 0.1 * self.pinch.signum());
+            self.pinch = 0.0;
+        }
+    }
+
     pub fn set_zoom(&mut self, zoom: f32) {
-        self.zoom = (zoom.clamp(0.7, 2.0) * 10.0).round() / 10.0;
+        self.zoom = (zoom.clamp(0.7, 3.0) * 10.0).round() / 10.0;
         let _ = self.prefs.set("zoom", &self.zoom);
     }
 }
@@ -1752,8 +1766,8 @@ impl Command {
             Command::Alone => "Hide thoughts",
             Command::Reveal => "Show this page’s file",
             Command::Keys => "Keyboard shortcuts",
-            Command::Bigger => "Make everything bigger",
-            Command::Smaller => "Make everything smaller",
+            Command::Bigger => "Bigger text",
+            Command::Smaller => "Smaller text",
             Command::Updates if update::ON.load(Ordering::Relaxed) => "Turn off automatic updates",
             Command::Updates => "Turn on automatic updates",
             Command::Restart => "Restart to update",
@@ -1772,7 +1786,7 @@ impl Command {
             Command::Alone => &["main thread", "children", "focus"],
             Command::Reveal => &["reveal", "open in Finder", "Explorer"],
             Command::Keys => &["help", "hotkeys"],
-            Command::Bigger | Command::Smaller => &["zoom", "text size", "font size", "scale"],
+            Command::Bigger | Command::Smaller => &["zoom", "size", "font size", "scale", "make everything"],
             Command::Updates => &["upgrade", "version"],
             Command::Today | Command::Sidebar | Command::Restart => &[],
         }
@@ -1942,6 +1956,10 @@ pub fn shortcut(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Escape | Key::Enter if s.naming.as_ref().is_some_and(|n| !n.name.is_composing()) => {
             s.named_folder(ev.key == Key::Enter);
             tx.blur();
+            true
+        }
+        Key::Escape if s.sizing.is_some() => {
+            s.sizing = None;
             true
         }
         Key::Escape if s.keys => {
