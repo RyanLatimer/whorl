@@ -6,7 +6,7 @@ use rune::{
 };
 
 use crate::app::{Act, App, Command, Go, Item, LISTS, NAMING, Naming, On, Page, TITLE, block_key, field_key, here_key, vault_name};
-use crate::{icons, journal};
+use crate::{icons, journal, map, map_view};
 use crate::layout::{self, ENTRY_PAD, GAP_X, MID, RAIL, SIDE, THOUGHT_PAD, Widths};
 use crate::theme::{self, Theme};
 use crate::tree::{Id, ROOT, Tree};
@@ -63,8 +63,11 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     if side {
         body = body.child(sidebar(s, &t, side_w(s, w), h - BAR_H));
     }
-    body = body.child(page(s, cx, &t, if side { w - side_w(s, w) } else { w } - GUTTER, h - BAR_H));
-    let mut root = col().key("root").w_full().h_full().fill(t.page).child(dots(s, &t, w)).child(bar(s, cx, &t, w)).child(body);
+    let room = if side { w - side_w(s, w) } else { w };
+    body = body.child(if s.map.is_some() { map_view::map(s, &t, room, h - BAR_H) } else { page(s, cx, &t, room - GUTTER, h - BAR_H) });
+    // The field of dots is the page's, so it goes with the page.
+    let field = if s.map.is_some() { el() } else { dots(s, &t, w) };
+    let mut root = col().key("root").w_full().h_full().fill(t.page).child(field).child(bar(s, cx, &t, w)).child(body);
     if side {
         let (at, most) = (side_w(s, w), side_most(w));
         // The line itself is too thin to get hold of.
@@ -206,6 +209,9 @@ fn bar(s: &App, cx: &Cx<App>, t: &Theme, w: f32) -> El {
         .child(off(tool("alone", Command::Alone.label(s), &format!("{MOD}E"), if s.alone { &icons::ALONE } else { &icons::BRANCHED }, s.alone, t, |s, tx| s.run(Command::Alone, tx)), s.tree.columns() > 1))
         .child(tool("fold", Command::Fold.label(s), &format!("{MOD}."), if s.fold { &icons::FOLD } else { &icons::FULL }, !s.fold, t,
             |s, tx| s.run(Command::Fold, tx)));
+    let right = right.child(tool("map", "Map of this page", "", &icons::MAP, s.map.is_some(), t, |s, tx| {
+        if s.map.is_some() { s.close_map(tx) } else { s.open_map(map::Scope::Page, tx) }
+    }));
     let right = right.child(tool("sizes", "Text size", &format!("{MOD}+   {MOD}−"), &icons::SIZE, s.sizing.is_some(), t, |s, _| s.sizing = if s.sizing.is_some() { None } else { Some(s.zoom) }));
     // The sidebar has its own.
     let right = if side { right } else { right.child(tool("search", "Search and commands", &format!("{MOD}K"), &icons::SEARCH, false, t, |s, tx| s.open_palette(tx))) };

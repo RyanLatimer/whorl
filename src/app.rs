@@ -13,7 +13,7 @@ use crate::journal::{self, Day, Journal, Note};
 use crate::search::{self, Query};
 use crate::tree::{Id, ROOT, Tree, blank};
 use crate::update::{self, News};
-use crate::{layout, theme, typing};
+use crate::{layout, map, theme, typing};
 
 const AUTOSAVE: f64 = 0.6;
 const TOAST: f64 = 6.0;
@@ -159,6 +159,9 @@ pub enum Command {
     Fold,
     /// Only the entry, without the thoughts that came from it.
     Alone,
+    /// A map of this page, or of the whole vault.
+    Map,
+    VaultMap,
     Sidebar,
     Dark,
     Bigger,
@@ -213,6 +216,8 @@ pub struct App {
     /// Thoughts are hidden, and only the entry shows.
     pub alone: bool,
     pub keys: bool,
+    /// A picture of the page or the vault, in place of the page, when it's open.
+    pub map: Option<map::Map>,
     pub toast: Option<Toast>,
     pub dirty: bool,
     last: Snap,
@@ -290,6 +295,7 @@ impl App {
             closed: prefs.get("closed").unwrap_or_default(),
             alone: false,
             keys: false,
+            map: None,
             toast: None,
             dirty: false,
             history: History::default(),
@@ -959,6 +965,8 @@ impl App {
     }
 
     fn load(&mut self, page: Page) -> bool {
+        // The map was of the old writing.
+        self.map = None;
         let before = std::mem::replace(&mut self.page, page);
         let source = match std::fs::read_to_string(self.path()) {
             Ok(s) => Some(s),
@@ -1003,6 +1011,8 @@ impl App {
 
     /// Opens a page. Today opens ready to carry on; any other day opens to be read.
     pub fn go(&mut self, page: Page, tx: &mut Tx) {
+        // Going anywhere, even to the page that's open, leaves the map.
+        self.map = None;
         if page == self.page && !self.dirty {
             return self.arrive(tx);
         }
@@ -1266,7 +1276,7 @@ impl App {
 
     /// What the palette offers for what's typed in it.
     fn offers(&self, typed: &str) -> Vec<Offer> {
-        let mut commands = vec![Command::New, Command::Today, Command::NewFolder, Command::Folder, Command::Alone, Command::Fold, Command::Sidebar, Command::Dark, Command::Bigger, Command::Smaller, Command::Keys, Command::Reveal, Command::Updates];
+        let mut commands = vec![Command::New, Command::Today, Command::NewFolder, Command::Folder, Command::Alone, Command::Fold, Command::Map, Command::VaultMap, Command::Sidebar, Command::Dark, Command::Bigger, Command::Smaller, Command::Keys, Command::Reveal, Command::Updates];
         if self.update.is_some() {
             commands.insert(0, Command::Restart);
         }
@@ -1374,6 +1384,40 @@ impl App {
                 }
             }
             Go::Run(c) => self.run(c, tx),
+        }
+    }
+
+    // ---- the map ----
+
+    /// Shows a map of this page, or of the whole vault, in place of the page. The writing is saved
+    /// first, so the map is of what's there.
+    pub fn open_map(&mut self, scope: map::Scope, tx: &mut Tx) {
+        if !self.save() {
+            return;
+        }
+        self.keys = false;
+        self.palette = None;
+        self.map = Some(self.build_map(scope));
+        // Typing waits until the map's closed. The caret comes back to the thought it was in.
+        tx.blur();
+    }
+
+    /// Switches between the page and the vault, without closing the map.
+    pub fn map_scope(&mut self, scope: map::Scope) {
+        self.map = Some(self.build_map(scope));
+    }
+
+    fn build_map(&self, scope: map::Scope) -> map::Map {
+        match scope {
+            map::Scope::Page => map::page(&self.tree, &self.page),
+            map::Scope::Vault => map::vault(&self.journal),
+        }
+    }
+
+    pub fn close_map(&mut self, tx: &mut Tx) {
+        self.map = None;
+        if let Some(me) = self.me.filter(|&me| self.tree.has(me)) {
+            tx.focus_when_shown(field_key(me), false);
         }
     }
 
@@ -1684,6 +1728,8 @@ impl App {
                 self.keys = !self.keys;
                 return;
             }
+            Command::Map => return self.open_map(map::Scope::Page, tx),
+            Command::VaultMap => return self.open_map(map::Scope::Vault, tx),
             Command::Bigger => self.set_zoom(self.zoom + 0.1),
             Command::Smaller => self.set_zoom(self.zoom - 0.1),
             Command::Updates => {
@@ -1764,6 +1810,8 @@ impl Command {
             Command::NewFolder => "New folder for notes…",
             Command::Alone if s.alone => "Show thoughts",
             Command::Alone => "Hide thoughts",
+            Command::Map => "Map of this page",
+            Command::VaultMap => "Map of the vault",
             Command::Reveal => "Show this page’s file",
             Command::Keys => "Keyboard shortcuts",
             Command::Bigger => "Bigger text",
@@ -1784,6 +1832,8 @@ impl Command {
             Command::Folder => &["switch", "change location", "directory", "workspace"],
             Command::NewFolder => &["create", "organize", "group"],
             Command::Alone => &["main thread", "children", "focus"],
+            Command::Map => &["picture", "graph", "where thoughts lead", "links"],
+            Command::VaultMap => &["graph", "links", "pages", "wikilinks", "picture"],
             Command::Reveal => &["reveal", "open in Finder", "Explorer"],
             Command::Keys => &["help", "hotkeys"],
             Command::Bigger | Command::Smaller => &["zoom", "size", "font size", "scale", "make everything"],
@@ -1925,6 +1975,10 @@ pub fn shortcut(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.palette.is_some() {
         return palette_key(s, ev, tx);
     }
+    // The map is a picture of the writing as it was, so the keys that change it wait.
+    if s.map.is_some() && matches!(ev.key, Key::Command('z' | 'y' | 'b' | 'i' | 'u' | 'x')) {
+        return true;
+    }
     match &ev.key {
         Key::Command(c) if !m.alt => {
             match (c, m.shift) {
@@ -1970,16 +2024,20 @@ pub fn shortcut(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.toast = None;
             true
         }
+        Key::Escape if s.map.is_some() => {
+            s.close_map(tx);
+            true
+        }
         Key::Escape => {
             s.let_go(tx);
             true
         }
         // With the caret nowhere, or in a note's title, the writing is the place to start.
-        Key::Up | Key::Down | Key::Left | Key::Right if m.alt && !m.cmd && !m.shift && !s.keys && s.me.is_none() => {
+        Key::Up | Key::Down | Key::Left | Key::Right if m.alt && !m.cmd && !m.shift && !s.keys && s.me.is_none() && s.map.is_none() => {
             s.hop(&ev.key, tx);
             true
         }
-        _ if m.cmd || m.alt || m.ctrl || m.logo || s.keys || tx.focused().is_some() => false,
+        _ if m.cmd || m.alt || m.ctrl || m.logo || s.keys || s.map.is_some() || tx.focused().is_some() => false,
         // With the caret nowhere, start writing and the words land at the end of the entry.
         Key::Enter => {
             s.carry_on(tx);
