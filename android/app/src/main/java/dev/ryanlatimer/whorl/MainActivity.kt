@@ -80,6 +80,8 @@ fun WhorlApp(activity: ComponentActivity) {
     }
     val state = remember { EditorState(vault).also { it.open(PageRef.Day(journalToday())) } }
     var route by remember { mutableStateOf(Route.Page) }
+    /** Nothing open: home stands in place of the page, which is still loaded underneath. */
+    var atHome by remember { mutableStateOf(true) }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     // Kept here, so a trip to Settings and back leaves the page where it was.
@@ -105,11 +107,24 @@ fun WhorlApp(activity: ComponentActivity) {
     }
     fun openPage(ref: PageRef) {
         state.open(ref)
+        atHome = false
         go(Route.Page)
     }
     fun newNote() {
         val file = vault.newNoteFile()
         state.open(PageRef.Note(file.name), focusTitleField = true)
+        atHome = false
+        go(Route.Page)
+    }
+    /** A note from the drawer, to rename: opened with its title focused and selected. */
+    fun renameNote(ref: PageRef) {
+        state.open(ref, focusTitleField = true)
+        atHome = false
+        go(Route.Page)
+    }
+    fun goHome() {
+        state.flush()
+        atHome = true
         go(Route.Page)
     }
 
@@ -124,8 +139,11 @@ fun WhorlApp(activity: ComponentActivity) {
                 DrawerSheet(
                     colors = colors,
                     state = state,
+                    atHome = atHome,
+                    onHome = ::goHome,
                     onSearch = { go(Route.Search) },
                     onOpenPage = ::openPage,
+                    onRenameNote = ::renameNote,
                     onNewNote = ::newNote,
                     onStats = { go(Route.Stats) },
                     onSettings = { go(Route.Settings) },
@@ -140,15 +158,29 @@ fun WhorlApp(activity: ComponentActivity) {
             ) { shown ->
                 Box(Modifier.fillMaxSize().background(colors.page)) {
                     when (shown) {
-                        Route.Page -> PageScreen(
-                            colors = colors,
-                            zoom = zoom,
-                            state = state,
-                            scroll = pageScroll,
-                            onMenu = { scope.launch { drawerState.open() } },
-                            onSearch = { route = Route.Search },
-                            onOpenPage = { ref -> state.open(ref) },
-                        )
+                        Route.Page -> if (atHome) {
+                            HomeScreen(
+                                colors = colors,
+                                state = state,
+                                onMenu = { scope.launch { drawerState.open() } },
+                                onSearch = { route = Route.Search },
+                                onToday = { openPage(PageRef.Day(journalToday())) },
+                                onNewNote = ::newNote,
+                                onOpenNote = ::openPage,
+                            )
+                        } else {
+                            PageScreen(
+                                colors = colors,
+                                zoom = zoom,
+                                state = state,
+                                scroll = pageScroll,
+                                onMenu = { scope.launch { drawerState.open() } },
+                                onSearch = { route = Route.Search },
+                                onOpenPage = { ref ->
+                                    state.open(ref)
+                                },
+                            )
+                        }
                         Route.Search -> SearchScreen(
                             colors = colors,
                             vault = vault,

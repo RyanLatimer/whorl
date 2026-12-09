@@ -20,6 +20,7 @@ What Whorl was missing next to other note and writing apps, and what's been deci
 - **Pinned notes** at the top of the sidebar, per vault.
 - **Export and print.** PDF, HTML and printing, with the thoughts nested under what they came from.
 - **A mobile app.** Kotlin and Jetpack Compose in `android/`, built for a Pixel 9 Pro first: the same vault format and look, with thoughts nested under a rail instead of in columns beside the writing. Encryption, the map, pins, export and history are still desktop-only (see `android/README.md`).
+- **A home page.** Whorl opens with nothing open: the day, actions to press and recent notes, centred where the page would be. The house button in the sidebar, Ctrl+K, or deleting the note you have open brings it back. Double-clicking a note in the sidebar renames it.
 
 ## Maybe
 - **Sync.** Plain files in a synced folder may be enough now that outside changes are watched.

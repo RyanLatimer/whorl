@@ -27,11 +27,11 @@ On Android there's a native app in [android/](android/), built for a Pixel 9
 Pro first: the same vault and look, with thoughts nested under a rail instead
 of beside the writing. `./gradlew :app:assembleDebug` there makes the APK.
 
-It opens on today, ready to type. Everything saves itself as plain text in `~/Documents/Journal`, or `~/Journal` if you don't have a Documents folder. Notes go in `Notes` inside it, and deleted ones in `Deleted`. A day runs until 4am, so a late night still counts.
+It opens on home, with nothing open: the day, things to do and the notes last written in, centred where the page would be. The house button at the top of the sidebar — or Ctrl+K, then Home — comes back here any time, and so does deleting the note you have open. Click Today or a note to start writing. Everything saves itself as plain text in `~/Documents/Journal`, or `~/Journal` if you don't have a Documents folder. Notes go in `Notes` inside it, and deleted ones in `Deleted`. A day runs until 4am, so a late night still counts.
 
 ### Vaults and folders
 
-That folder is a vault. Click its name at the bottom of the sidebar to open another or make a new one, say for work, each with its own days and notes. Notes can go in folders, which are ordinary folders inside `Notes`. Drag a note on to one, or right-click it. The button beside Notes sorts them by name, or with the last one edited first.
+That folder is a vault. Click its name at the bottom of the sidebar to open another or make a new one, say for work, each with its own days and notes. Notes can go in folders, which are ordinary folders inside `Notes`. Drag a note on to one, or right-click it. Rename lives in that menu too, and double-clicking a note in the sidebar renames it. The button beside Notes sorts them by name, or with the last one edited first.
 
 ### Pins, export and print
 
@@ -61,6 +61,7 @@ Right-click the writing, or use Ctrl+K, to export the page as a PDF or as an HTM
 | Ctrl+Shift+H | Highlight |
 | Ctrl+N | New note |
 | Ctrl+K | Search, go to a day, or run a command |
+| Home button, or Ctrl+K then Home | Nothing open: actions, recent notes and shortcuts |
 | Ctrl+, | Settings: theme, text size, spell check, the vault and updates |
 | Map button, or Ctrl+K then Map | A picture of where thoughts lead, for this page or the whole vault. Esc goes back |
 | Ctrl+F | Find in this page |

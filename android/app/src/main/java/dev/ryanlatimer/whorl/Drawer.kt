@@ -1,8 +1,10 @@
 package dev.ryanlatimer.whorl
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -21,6 +23,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BarChart
+import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.Add
@@ -60,8 +63,11 @@ private class DrawerData(val notes: List<NoteInfo>, val days: List<Pair<LocalDat
 fun DrawerSheet(
     colors: WhorlColors,
     state: EditorState,
+    atHome: Boolean,
+    onHome: () -> Unit,
     onSearch: () -> Unit,
     onOpenPage: (PageRef) -> Unit,
+    onRenameNote: (PageRef) -> Unit,
     onNewNote: () -> Unit,
     onStats: () -> Unit,
     onSettings: () -> Unit,
@@ -103,6 +109,8 @@ fun DrawerSheet(
                         Spacer(Modifier.width(10.dp))
                         Text("Search", fontFamily = Geist, fontSize = 15.sp, color = colors.muted)
                     }
+                    Spacer(Modifier.height(6.dp))
+                    IconRow(colors, "Home", Icons.Outlined.Home, onHome)
                 }
 
                 LazyColumn(
@@ -131,8 +139,13 @@ fun DrawerSheet(
                         }
                     }
                     items(notes, key = { "note:" + it.file.name }) { note ->
-                        val open = page is PageRef.Note && page.fileName == note.file.name
-                        DrawerItem(colors, open, onClick = { onOpenPage(PageRef.Note(note.file.name)) }) {
+                        val open = !atHome && page is PageRef.Note && page.fileName == note.file.name
+                        DrawerItem(
+                            colors, open,
+                            onClick = { onOpenPage(PageRef.Note(note.file.name)) },
+                            // Long-press a note to rename it: the mobile double-click.
+                            onLongClick = { onRenameNote(PageRef.Note(note.file.name)) },
+                        ) {
                             Text(
                                 note.title,
                                 fontFamily = Geist, fontSize = 15.sp,
@@ -157,7 +170,7 @@ fun DrawerSheet(
                             )
                         }
                         items(monthDays, key = { "day:" + it.first }) { (date, snippet) ->
-                            val open = page is PageRef.Day && page.date == date
+                            val open = !atHome && page is PageRef.Day && page.date == date
                             val isToday = date == today
                             DrawerItem(colors, open, onClick = { onOpenPage(PageRef.Day(date)) }) {
                                 Text(
@@ -209,18 +222,25 @@ private fun DrawerHeading(colors: WhorlColors, text: String, modifier: Modifier 
     )
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DrawerItem(
     colors: WhorlColors,
     open: Boolean,
     onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
+    val tap = if (onLongClick != null) {
+        Modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick)
+    } else {
+        Modifier.clickable(onClick = onClick)
+    }
     Row(
         Modifier.fillMaxWidth().height(Metrics.rowHeight)
             .clip(RoundedCornerShape(Metrics.smallCorner))
             .background(if (open) colors.on else Color.Transparent)
-            .clickable(onClick = onClick)
+            .then(tap)
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) { content() }

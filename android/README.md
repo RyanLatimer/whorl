@@ -28,7 +28,12 @@ the statistics and drawer have something to show.
 - Notes, with tickable `[ ]` boxes, `==highlight==`, **bold**, *italic*,
   strikethrough, code and `[[wikilinks]]` as they read; tap a link to follow it.
 - The drawer: search, notes, then days grouped by month, as in the sidebar,
-  with Statistics and Settings always at its foot.
+  with Statistics and Settings always at its foot. Long-press a note in it
+  to rename it: it opens with its title selected, and saving the new title
+  moves its file and rewrites links to it, as on desktop.
+- Home first: the app opens with nothing open — the day, Today, New note and
+  Search, and the notes last written in, centred where the page would be.
+  The Home row in the drawer brings it back any time.
 - Search over the whole vault (case- and accent-folded), with the words picked
   out in each result, plus Today, New note, Statistics and Settings.
 - Statistics: words, days written, current and longest streaks, and a year

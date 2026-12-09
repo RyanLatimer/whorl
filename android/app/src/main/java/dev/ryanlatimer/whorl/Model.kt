@@ -334,6 +334,49 @@ class Vault(val root: File) {
         return candidate
     }
 
+    /** A title as the name of a file: only what every system allows in one, as on desktop. */
+    fun safeStem(title: String): String {
+        val plain = title.map { if (it.isISOControl() || "/\\:*?\"<>|".contains(it)) ' ' else it }.joinToString("")
+        val short = plain.split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ").take(60)
+        val stem = short.trim().trim('.', ' ')
+        val head = stem.substringBefore('.').lowercase()
+        val device = head in setOf("con", "prn", "aux", "nul") || Regex("^(com|lpt)[1-9]$").matches(head)
+        return if (stem.isEmpty() || device) "Untitled" else stem
+    }
+
+    /** The file name a note with `title` would take in Notes, as near as there is room for. */
+    fun freeNoteName(title: String, except: String? = null): String {
+        val stem = safeStem(title)
+        var candidate = "$stem.whorl"
+        var n = 2
+        while (candidate != except && noteFile(candidate).exists()) {
+            candidate = "$stem $n.whorl"
+            n++
+        }
+        return candidate
+    }
+
+    /**
+     * A note renamed: its file takes the new title's name and links to it by its old title are
+     * rewritten, as on desktop. Returns the file name it now has.
+     */
+    fun renameNote(fileName: String, oldTitle: String, newTitle: String): String {
+        val newName = freeNoteName(newTitle, except = fileName)
+        if (newName == fileName) return fileName
+        val from = noteFile(fileName)
+        if (from.exists() && !from.renameTo(noteFile(newName))) return fileName
+        val old = oldTitle.trim()
+        if (old.isNotEmpty() && !old.equals(newTitle.trim(), ignoreCase = true)) {
+            val link = Regex("""\[\[\s*${Regex.escape(old)}\s*]]""", RegexOption.IGNORE_CASE)
+            for (file in dayFiles() + noteFiles()) {
+                val text = runCatching { file.readText() }.getOrNull() ?: continue
+                val rewritten = link.replace(text) { "[[${newTitle.trim()}]]" }
+                if (rewritten != text) runCatching { file.writeText(rewritten) }
+            }
+        }
+        return newName
+    }
+
     /** Every page's folded text, for search and backlinks. */
     fun allTexts(): List<Pair<PageRef, String>> {
         val out = mutableListOf<Pair<PageRef, String>>()

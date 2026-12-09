@@ -30,6 +30,8 @@ class EditorState(val vault: Vault) {
     var deleted by mutableStateOf<Deleted?>(null)
     var undoTick by mutableIntStateOf(0)
     private var dirty = false
+    /** The note's title as it was opened with, so a retitle can be told from writing in the body. */
+    private var titleAtOpen = ""
     private val focusers = mutableMapOf<Long, FocusRequester>()
     val titleFocus = FocusRequester()
     var focusTitle by mutableStateOf(false)
@@ -49,13 +51,20 @@ class EditorState(val vault: Vault) {
                 paragraphs.clear()
                 paragraphs.addAll(vault.readDay(ref.date))
                 title = ""
+                titleAtOpen = ""
                 titleField = TextFieldValue("")
             }
             is PageRef.Note -> {
                 val (noteTitle, blocks) = vault.readNote(ref.fileName)
                 val shown = if (noteTitle == "Untitled") "" else noteTitle
                 title = shown
-                titleField = TextFieldValue(shown)
+                titleAtOpen = shown
+                // Asked to rename: the title comes selected, ready to type over.
+                titleField = if (focusTitleField && shown.isNotEmpty()) {
+                    TextFieldValue(shown, TextRange(0, shown.length))
+                } else {
+                    TextFieldValue(shown)
+                }
                 paragraphs.clear()
                 paragraphs.addAll(blocks)
             }
@@ -72,7 +81,15 @@ class EditorState(val vault: Vault) {
         dirty = false
         when (val ref = page) {
             is PageRef.Day -> vault.save(ref.date, paragraphs)
-            is PageRef.Note -> vault.saveNote(ref.fileName, title, paragraphs)
+            is PageRef.Note -> {
+                vault.saveNote(ref.fileName, title, paragraphs)
+                // A new title renames the note, as on desktop.
+                if (title != titleAtOpen && title.isNotBlank()) {
+                    val renamed = vault.renameNote(ref.fileName, titleAtOpen, title)
+                    if (renamed != ref.fileName) page = PageRef.Note(renamed)
+                    titleAtOpen = title
+                }
+            }
         }
         sidebarTick++
     }

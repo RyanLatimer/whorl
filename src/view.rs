@@ -93,9 +93,15 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         body = body.child(sidebar(s, &t, side_w(s, w), h - BAR_H));
     }
     let room = if side { w - side_w(s, w) } else { w };
-    body = body.child(if s.map.is_some() { map_view::map(s, &t, room, h - BAR_H) } else { page(s, cx, &t, room - GUTTER, h - BAR_H) });
+    body = body.child(if s.map.is_some() {
+        map_view::map(s, &t, room, h - BAR_H)
+    } else if s.home {
+        home(s, &t, room - GUTTER, h - BAR_H)
+    } else {
+        page(s, cx, &t, room - GUTTER, h - BAR_H)
+    });
     // The field of dots is the page's, so it goes with the page.
-    let field = if s.map.is_some() { el() } else { dots(s, &t, w) };
+    let field = if s.map.is_some() || s.home { el() } else { dots(s, &t, w) };
     // Whether the writing is checked is the field's own choice, so the menu of a field can say so.
     let mut root = col().key("root").w_full().h_full().fill(t.page).on_spellcheck(s.spelling, |s: &mut App, on, _: &mut Tx| s.set_spelling(on))
         .child(field).child(bar(s, cx, &t, w)).child(body);
@@ -191,6 +197,14 @@ fn button(key: &str, label: &str, t: &Theme, f: impl Fn(&mut App, &mut Tx) + 'st
     press(key, label, t, f).px(12.0).border(1.0, t.line).child(text(label).font(theme::LABEL).color(t.ink))
 }
 
+/// One of home's actions, flush with its heading like the recent notes: what it does, and the
+/// keys for it when there are keys.
+fn action(key: &str, label: &str, keys: &str, t: &Theme, f: impl Fn(&mut App, &mut Tx) + 'static) -> El {
+    press(key, label, t, f).w_full().h(32.0).items_center()
+        .child(text(label.to_owned()).font(theme::LABEL).color(t.ink).grow(1.0))
+        .child(if keys.is_empty() { el() } else { cap(keys, t) })
+}
+
 fn floating(t: &Theme) -> El {
     col().radius(6.0).fill(t.raised).border(1.0, t.line).shadow(16.0, 48.0, Color::BLACK.alpha(if t.dark { 0.5 } else { 0.16 }))
 }
@@ -218,14 +232,17 @@ fn bar(s: &App, cx: &Cx<App>, t: &Theme, w: f32) -> El {
     let can = |later| date.is_none_or(|d| s.journal.beside(d, later).is_some());
     // The dots stop short of the buttons, so they're easy to make out.
     let clear = |key: &str| row().key(key.to_owned()).items_center().gap(2.0).radius(4.0).fill(t.page);
-    let mut days = clear("bar-left-days")
-        .child(off(tool("older", "Earlier day", &format!("{MOD}["), &icons::BACK, false, t, |s, tx| s.turn(false, tx)), can(false)))
-        .child(off(tool("newer", "Later day", &format!("{MOD}]"), &icons::ON, false, t, |s, tx| s.turn(true, tx)), can(true)));
-    if date != Some(journal::today()) {
+    let mut days = clear("bar-left-days");
+    if !s.home {
+        days = days
+            .child(off(tool("older", "Earlier day", &format!("{MOD}["), &icons::BACK, false, t, |s, tx| s.turn(false, tx)), can(false)))
+            .child(off(tool("newer", "Later day", &format!("{MOD}]"), &icons::ON, false, t, |s, tx| s.turn(true, tx)), can(true)));
+    }
+    if !s.home && date != Some(journal::today()) {
         days = days.child(press("today", "Today", t, |s, tx| s.run(Command::Today, tx)).h(28.0).px(10.0).mx(6.0).border(1.0, t.line).help(format!("Today   {MOD}T"))
             .child(text("Today").font(theme::LABEL).color(t.ink)));
     }
-    left = left.child(days).child(text(s.name()).key("name").font(theme::NAME).color(t.ink).ml(8.0).truncate().live_opacity(s.named.smooth(theme::MOVE)));
+    left = left.child(days).child(text(if s.home { "Home".into() } else { s.name() }).key("name").font(theme::NAME).color(t.ink).ml(8.0).truncate().live_opacity(s.named.smooth(theme::MOVE)));
     // How you got here, once the start of the chain is off the side of the page.
     let view = if s.sidebar && w >= SIDE_MIN { w - side_w(s, w) } else { w } - GUTTER;
     if let Some(me) = s.me.filter(|&me| s.tree.has(me) && w >= 900.0 && layout::far(view, s.shown().columns(), s.tree.depth(me))) {
@@ -249,16 +266,19 @@ fn bar(s: &App, cx: &Cx<App>, t: &Theme, w: f32) -> El {
         left = left.child(line);
     }
     let mut right = clear("bar-right");
-    if matches!(s.page, Page::Note(_)) {
+    if matches!(s.page, Page::Note(_)) && !s.home {
         right = right.child(tool("delete-note", "Delete note", "", &icons::TRASH, false, t, |s, tx| s.run(Command::Delete, tx)));
     }
-    let right = right
-        .child(off(tool("alone", Command::Alone.label(s), &format!("{MOD}E"), if s.alone { &icons::ALONE } else { &icons::BRANCHED }, s.alone, t, |s, tx| s.run(Command::Alone, tx)), s.tree.columns() > 1))
-        .child(tool("fold", Command::Fold.label(s), &format!("{MOD}."), if s.fold { &icons::FOLD } else { &icons::FULL }, !s.fold, t,
-            |s, tx| s.run(Command::Fold, tx)));
-    let right = right.child(tool("map", "Page map", "", &icons::MAP, s.map.is_some(), t, |s, tx| {
-        if s.map.is_some() { s.close_map(tx) } else { s.open_map(map::Scope::Page, tx) }
-    }));
+    if !s.home {
+        right = right
+            .child(off(tool("alone", Command::Alone.label(s), &format!("{MOD}E"), if s.alone { &icons::ALONE } else { &icons::BRANCHED }, s.alone, t, |s, tx| s.run(Command::Alone, tx)), s.tree.columns() > 1))
+            .child(tool("fold", Command::Fold.label(s), &format!("{MOD}."), if s.fold { &icons::FOLD } else { &icons::FULL }, !s.fold, t,
+                |s, tx| s.run(Command::Fold, tx)))
+            .child(tool("map", "Page map", "", &icons::MAP, s.map.is_some(), t, |s, tx| {
+                if s.map.is_some() { s.close_map(tx) } else { s.open_map(map::Scope::Page, tx) }
+            }));
+    }
+    let right = right;
     // The sidebar has its own.
     let right = if side { right } else { right.child(tool("search", "Search", &format!("{MOD}K"), &icons::SEARCH, false, t, |s, tx| s.open_palette(tx))) };
     let right = right
@@ -304,6 +324,8 @@ fn sidebar(s: &App, t: &Theme, w: f32, h: f32) -> El {
         let home = s.journal.notes_folder();
         let sort_y = BAR_H + 40.0 + pinned_h + 36.0;
         let buttons = row().items_center().gap(2.0)
+            .child(press("home", "Home", t, |s, tx| s.run(Command::Home, tx)).size(28.0, 28.0).help("Home")
+                .child(icon(&icons::HOUSE, 16.0).color(if s.home { t.ink } else { t.muted })))
             .child(press("sort", "Sort notes", t, move |s, tx| s.open_menu(On::Sort, w - 256.0, sort_y, tx)).size(28.0, 28.0)
                 .help(if s.by_name { "Sorted by name" } else { "Sorted by last edited" }).child(icon(&icons::SORT, 16.0).color(t.muted)))
             .child(add("new-folder", "New folder", String::new(), &icons::NEW_FOLDER, |s, tx| s.run(Command::NewFolder, tx)))
@@ -351,7 +373,7 @@ fn pinned_list(s: &App, t: &Theme, pins: &[Page], rows: usize) -> El {
     let mut list = col().w_full().px(8.0);
     for page in pins {
         let name = s.called(page);
-        let open = s.page == *page;
+        let open = !s.home && s.page == *page;
         list = list.child(entry(format!("pin-{}", s.journal.id(page)), name.clone(), page.clone(), s, t).child(entry_name(&name, false, open, t)));
     }
     let head = section(t, "Pinned", el());
@@ -373,14 +395,21 @@ fn drop_in(e: El, folder: std::path::PathBuf, s: &App, t: &Theme) -> El {
 fn entry(key: String, label: String, page: Page, s: &App, t: &Theme) -> El {
     let r = row().key(key).role("link").label(label).w_full().h(32.0).px(8.0).gap(8.0).items_center().radius(4.0).motion(Spring::NONE).hover(t.hover).press(t.on).focusable(true).cursor(Cursor::Pointer);
     let on = On::Page(page.clone());
-    let r = if s.page == page {
+    let r = if !s.home && s.page == page {
         r.fill(t.on)
     } else if s.menu.as_ref().is_some_and(|m| m.on == on) {
         r.fill(t.hover)
     } else {
         r
     };
-    r.on_press_tx(move |s: &mut App, tx| s.go(page.clone(), tx)).on_secondary_press(move |s: &mut App, at, tx| s.open_menu(on.clone(), at.x, at.y, tx))
+    let opening = page.clone();
+    let r = r.on_press_tx(move |s: &mut App, tx| s.go(page.clone(), tx)).on_secondary_press(move |s: &mut App, at, tx| s.open_menu(on.clone(), at.x, at.y, tx));
+    // A second click on a note renames it; the first already opened it.
+    if matches!(opening, Page::Note(_)) {
+        r.on_double_press_tx(move |s: &mut App, tx| s.rename_note(opening.clone(), tx))
+    } else {
+        r
+    }
 }
 
 /// What a page in the list is called.
@@ -486,7 +515,7 @@ fn ordered<'a>(s: &App, notes: Option<&'a Vec<PathBuf>>) -> Vec<&'a PathBuf> {
 
 fn note_entry(path: &Path, name: &str, inset: f32, s: &App, t: &Theme) -> El {
     let page = Page::Note(path.to_owned());
-    let shown = entry_name(name, name == journal::UNTITLED, s.page == page, t);
+    let shown = entry_name(name, name == journal::UNTITLED, !s.home && s.page == page, t);
     entry(format!("note-{}", path.display()), name.to_owned(), page.clone(), s, t).pl(8.0 + inset).drag_payload(page).drag_preview_label(name.to_owned()).child(shown)
 }
 
@@ -512,7 +541,7 @@ fn days(s: &App, t: &Theme, branches: &Branches) -> El {
         let mut group = col().w_full().child(name);
         for &d in month {
             let title = s.journal.days.get(&d).map_or(String::new(), |day| format::unlinked(&day.title));
-            let is_open = open == Some(d);
+            let is_open = !s.home && open == Some(d);
             let date = if is_open { t.ink } else { t.muted };
             // The day in two columns, so the numbers line up.
             let when = row().w(48.0).items_center();
@@ -602,6 +631,40 @@ fn menu(s: &App, t: &Theme, w: f32, h: f32) -> Option<El> {
 // ---- page ----
 
 /// `w` is the room for writing. The gutter comes after it.
+/// Nothing open: the day in small letters and Whorl in large, with the things to do about it --
+/// actions to press and the notes last written in -- centred in the room the page would take.
+fn home(s: &App, t: &Theme, w: f32, h: f32) -> El {
+    let actions = col().key("home-actions").w_full().gap(2.0)
+        .child(action("home-today", "Today", &format!("{MOD}T"), t, |s, tx| s.run(Command::Today, tx)))
+        .child(action("home-new", "New note", &format!("{MOD}N"), t, |s, tx| s.run(Command::New, tx)))
+        .child(action("home-search", "Search", &format!("{MOD}K"), t, |s, tx| s.open_palette(tx)));
+    let mut recent: Vec<El> = vec![];
+    for (path, note) in s.journal.recent_notes().into_iter().take(3) {
+        let page = Page::Note(path.clone());
+        let label = note.name().to_owned();
+        recent.push(
+            press(format!("home-recent-{}", path.display()), &label, t, move |s, tx| s.go(page.clone(), tx)).w_full().h(32.0).items_center()
+                .child(text(label).font(theme::LABEL).color(t.ink).truncate().grow(1.0).min_w(0.0)),
+        );
+    }
+    let mut content = col().key("home-column").w((w - 48.0).min(440.0)).gap(6.0).items_center()
+        .child(text(journal::long(journal::today()).to_uppercase()).font(theme::HEAD).color(t.muted))
+        .child(text("Whorl").font(theme::HEADING).color(t.ink))
+        .child(el().h(6.0))
+        .child(text("START").font(theme::HEAD).color(t.muted).w_full())
+        .child(actions);
+    if !recent.is_empty() {
+        let mut list = col().key("home-recent").w_full().gap(4.0);
+        for row in recent {
+            list = list.child(row);
+        }
+        content = content.child(el().h(6.0)).child(text("RECENT").font(theme::HEAD).color(t.muted).w_full()).child(list);
+    }
+    col().key("home-view").w(w).h(h).fill(t.page).transition(Transition::opacity().springs(theme::FADE))
+        .child(col().key("home-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false })
+            .child(col().w_full().min_h(h).px(24.0).py(24.0).center().child(content)))
+}
+
 fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
     let tree = s.shown();
     let columns = tree.columns();

@@ -16,10 +16,17 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Menu
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -365,6 +372,103 @@ private fun SettingsSection(colors: WhorlColors, title: String, content: @Compos
     Column(Modifier.padding(top = 20.dp, bottom = 8.dp)) {
         SectionLabel(colors, title, Modifier.padding(bottom = 10.dp))
         content()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Home: nothing open, as on desktop — the day, a few actions and recent
+// notes, centred where the page would be.
+
+private val homeDateFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("EEEE, MMMM d", Locale.getDefault())
+
+@Composable
+fun HomeScreen(
+    colors: WhorlColors,
+    state: EditorState,
+    onMenu: () -> Unit,
+    onSearch: () -> Unit,
+    onToday: () -> Unit,
+    onNewNote: () -> Unit,
+    onOpenNote: (PageRef) -> Unit,
+) {
+    val recent by produceState<List<NoteInfo>>(emptyList(), state.sidebarTick) {
+        value = withContext(Dispatchers.IO) { state.vault.notes().take(3) }
+    }
+
+    Column(Modifier.fillMaxSize().background(colors.page)) {
+        Column(Modifier.fillMaxWidth().background(colors.page).statusBarsPadding()) {
+            Row(
+                Modifier.fillMaxWidth().height(Metrics.barHeight).padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = onMenu) {
+                    Icon(Icons.Outlined.Menu, contentDescription = "Notes and days", tint = colors.ink)
+                }
+                Text(
+                    "Home",
+                    fontFamily = GeistPixel, fontSize = 20.sp, color = colors.ink,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(onClick = onSearch) {
+                    Icon(Icons.Outlined.Search, contentDescription = "Search", tint = colors.ink)
+                }
+            }
+        }
+
+        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+            Column(
+                Modifier.widthIn(max = 440.dp).fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = Metrics.gutter, vertical = 20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                SectionLabel(colors, journalToday().format(homeDateFmt))
+                Spacer(Modifier.height(6.dp))
+                Text("Whorl", fontFamily = GeistPixel, fontSize = 40.sp, color = colors.ink)
+
+                Spacer(Modifier.height(22.dp))
+                Column(Modifier.fillMaxWidth()) {
+                    SectionLabel(colors, "Start", Modifier.padding(bottom = 4.dp))
+                    val starts = listOf("Today" to onToday, "New note" to onNewNote, "Search" to onSearch)
+                    for ((label, act) in starts) {
+                        Row(
+                            Modifier.fillMaxWidth().height(Metrics.rowHeight)
+                                .clip(RoundedCornerShape(Metrics.smallCorner))
+                                .clickable { act() },
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                label, fontFamily = Geist, fontSize = 15.sp, color = colors.ink,
+                                maxLines = 1,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+
+                if (recent.isNotEmpty()) {
+                    Spacer(Modifier.height(22.dp))
+                    Column(Modifier.fillMaxWidth()) {
+                        SectionLabel(colors, "Recent", Modifier.padding(bottom = 4.dp))
+                        for (note in recent) {
+                            Row(
+                                Modifier.fillMaxWidth().height(Metrics.rowHeight)
+                                    .clip(RoundedCornerShape(Metrics.smallCorner))
+                                    .clickable { onOpenNote(PageRef.Note(note.file.name)) },
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    note.title, fontFamily = Geist, fontSize = 15.sp,
+                                    color = colors.ink, maxLines = 1,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

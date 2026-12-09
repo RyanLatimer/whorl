@@ -258,6 +258,8 @@ pub struct Naming {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Command {
     Today,
+    /// Nothing open: the centred actions and recent notes, in place of the page.
+    Home,
     New,
     Delete,
     Fold,
@@ -322,6 +324,9 @@ pub struct App {
     pub math: rune_kit::math::Client,
     pub journal: Journal,
     pub page: Page,
+    /// Nothing is open: the centred actions and recent notes stand in place of the page, which is
+    /// still loaded underneath.
+    pub home: bool,
     /// A note's title, which is also the name of its file.
     pub head: TextEdit,
     retitled: bool,
@@ -449,6 +454,7 @@ impl App {
             math: rune_kit::math::Client::default(),
             journal: Journal::open(folder),
             page: Page::Day(journal::today()),
+            home: false,
             last: Snap { head: String::new(), tree: tree.clone(), me: None },
             head: TextEdit::default(),
             retitled: false,
@@ -522,16 +528,18 @@ impl App {
         }
     }
 
-    /// Opens on today, ready to type, or on the file named on the command line.
+    /// Opens on home, with nothing open, or on the file named on the command line.
     pub fn launch(prefs: Prefs, file: Option<PathBuf>) -> App {
         let folder = std::env::var_os("WHORL_DIR").map(PathBuf::from).or_else(|| prefs.get("folder")).unwrap_or_else(journal::default_folder);
         update::ON.store(prefs.get("updates").unwrap_or(true), Ordering::Relaxed);
         let mut app = App::new(prefs, folder);
+        let opens_file = file.is_some();
         let page = match file {
             Some(f) => app.page_of(&f),
             None => Page::Day(journal::today()),
         };
         app.load(page);
+        app.home = !opens_file;
         app
     }
 
@@ -1687,12 +1695,20 @@ impl App {
         // Going anywhere, even to the page that's open, leaves the map.
         self.map = None;
         if page == self.page && !self.dirty {
+            if self.home {
+                self.home = false;
+                self.listed += 1;
+            }
             return self.arrive(tx);
         }
         self.settle_on(None);
         let same = page == self.page;
         if !self.save() {
             return;
+        }
+        if self.home {
+            self.home = false;
+            self.listed += 1;
         }
         let from = self.page.clone();
         // Saving may have given this note's file another name.
@@ -1721,12 +1737,34 @@ impl App {
         }
     }
 
+    /// Closes the page without going anywhere: home, with the actions and recent notes centred.
+    pub fn go_home(&mut self, tx: &mut Tx) {
+        if self.journal.is_locked() {
+            return;
+        }
+        self.settle_on(None);
+        if !self.save() {
+            return;
+        }
+        self.map = None;
+        self.find = None;
+        self.home = true;
+        self.listed += 1;
+        tx.set_title("Whorl");
+        tx.blur();
+    }
+
     pub fn arrive(&mut self, tx: &mut Tx) {
         if self.journal.is_locked() {
             tx.set_title("Whorl");
             return tx.focus_when_shown(UNLOCK, false);
         }
         self.watch(tx);
+        if self.home {
+            self.whole = true;
+            tx.set_title("Whorl");
+            return tx.blur();
+        }
         if matches!(self.page, Page::Note(_)) && self.source().is_empty() {
             self.focus_title(tx);
         } else if self.page == Page::Day(journal::today()) || self.tree.is_blank() {
@@ -1744,6 +1782,20 @@ impl App {
             Page::Note(_) if self.head.text.trim().is_empty() => journal::UNTITLED.into(),
             Page::Note(_) => self.head.text.trim().to_owned(),
             Page::File(p) => p.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+        }
+    }
+
+    /// Opens a note with its title selected, ready to rename: what the sidebar's Rename and a
+    /// double-click on the note both do. Saving moves the file and rewrites links to it.
+    pub fn rename_note(&mut self, page: Page, tx: &mut Tx) {
+        if !matches!(page, Page::Note(_)) {
+            return;
+        }
+        self.go(page.clone(), tx);
+        if self.page == page {
+            self.focus_title(tx);
+            let len = self.head.text.len();
+            self.head.set_selection(0, len);
         }
     }
 
@@ -1839,9 +1891,9 @@ impl App {
         self.journal.notes.remove(&from);
         self.unpin(&from);
         self.listed += 1;
-        // Deleting some other note leaves you where you were.
+        // Deleting some other note leaves you where you were; the open one leaves you at home.
         if open {
-            self.go(Page::Day(journal::today()), tx);
+            self.go_home(tx);
         }
         self.toast = toast;
     }
@@ -2075,6 +2127,12 @@ impl App {
         let listed = self.journal.refresh();
         if listed {
             self.listed += 1;
+        }
+        // At home nothing is open, so the page underneath has nothing to say: it being deleted
+        // (as the open note was, just now) is not a change made outside Whorl, and going to it
+        // later reads it as it stands.
+        if self.home {
+            return listed;
         }
         if self.dirty || self.disk.as_deref().is_some_and(crate::tree::is_strands) {
             return listed;
@@ -2376,7 +2434,7 @@ impl App {
 
     /// What the palette offers for what's typed in it.
     fn offers(&self, typed: &str) -> Vec<Offer> {
-        let mut commands = vec![Command::New, Command::Today, Command::NewFolder, Command::Folder, Command::Alone, Command::Fold, Command::Map, Command::VaultMap, Command::Sidebar, Command::Dark, Command::Spelling, Command::Bigger, Command::Smaller, Command::Find, Command::Stats, Command::Keys, Command::Settings, Command::Reveal, Command::Updates];
+        let mut commands = vec![Command::New, Command::Today, Command::Home, Command::NewFolder, Command::Folder, Command::Alone, Command::Fold, Command::Map, Command::VaultMap, Command::Sidebar, Command::Dark, Command::Spelling, Command::Bigger, Command::Smaller, Command::Find, Command::Stats, Command::Keys, Command::Settings, Command::Reveal, Command::Updates];
         if update::can() && self.update.is_none() {
             commands.push(Command::Check);
         }
@@ -2549,6 +2607,7 @@ impl App {
         self.palette = None;
         self.find = None;
         self.map = Some(self.build_map(scope));
+        self.home = false;
         // Typing waits until the map's closed. The caret comes back to the thought it was in.
         tx.blur();
     }
@@ -2959,14 +3018,7 @@ impl App {
             (Item::ExportHtml, _) => self.export_page(Format::Html, tx),
             (Item::Copy, On::Writing) => tx.copy(self.source()),
             (Item::Reveal, On::Writing) => self.reveal(&self.path(), tx),
-            (Item::Rename, On::Page(page)) => {
-                self.go(page.clone(), tx);
-                if self.page == page {
-                    self.focus_title(tx);
-                    let len = self.head.text.len();
-                    self.head.set_selection(0, len);
-                }
-            }
+            (Item::Rename, On::Page(page)) => self.rename_note(page, tx),
             (Item::Rename, On::Folder(folder)) => self.name_folder(Some(folder), None, tx),
             (Item::NewFolder, On::Page(page)) => self.name_folder(None, Some(page), tx),
             (Item::To(folder), On::Page(page)) => self.move_note(page, &folder),
@@ -3187,6 +3239,7 @@ impl App {
     pub fn run(&mut self, c: Command, tx: &mut Tx) {
         match c {
             Command::Today => return self.go(Page::Day(journal::today()), tx),
+            Command::Home => return self.go_home(tx),
             Command::New => {
                 // Beside the one that's open.
                 let folder = match &self.page {
@@ -3369,6 +3422,7 @@ impl Command {
     pub fn label(self, s: &App) -> &'static str {
         match self {
             Command::Today => "Today",
+            Command::Home => "Home",
             Command::Fold if s.fold => "Unfold thoughts",
             Command::Fold => "Fold thoughts",
             Command::New => "New note",
@@ -3444,6 +3498,7 @@ impl Command {
             Command::Table => &["grid", "columns", "rows", "insert a table"],
             Command::Footnote => &["note", "reference", "citation", "endnote", "insert a footnote"],
             Command::Today => &["go to today"],
+            Command::Home => &["start", "welcome", "nothing open", "dashboard", "home screen"],
             Command::Sidebar => &["hide the sidebar", "show the sidebar"],
             Command::Restart => &[],
         }
@@ -3626,11 +3681,11 @@ pub fn shortcut(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     // Ctrl+F and Ctrl+H find and replace from anywhere, the palette included.
     match ev.key {
-        Key::Command('f') if !m.alt && !m.shift => {
+        Key::Command('f') if !m.alt && !m.shift && !s.home => {
             s.open_find(false, tx);
             return true;
         }
-        Key::Command('h') if !m.alt && !m.shift => {
+        Key::Command('h') if !m.alt && !m.shift && !s.home => {
             s.open_find(true, tx);
             return true;
         }
@@ -3653,6 +3708,56 @@ pub fn shortcut(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if s.find.is_some() && find_key(s, ev, tx) {
         return true;
+    }
+    // On home there's no writing to type into, undo or mark up: only getting somewhere. Naming a
+    // folder in the sidebar still works as it does on a page.
+    if s.home && s.naming.is_none() {
+        return match &ev.key {
+            Key::Command(c) if !m.alt => match (c, m.shift) {
+                ('k' | 'p', false) => {
+                    s.open_palette(tx);
+                    true
+                }
+                ('t', false) => {
+                    s.run(Command::Today, tx);
+                    true
+                }
+                ('n', false) => {
+                    s.run(Command::New, tx);
+                    true
+                }
+                ('\\', false) => {
+                    s.run(Command::Sidebar, tx);
+                    true
+                }
+                ('/' | '?', _) => {
+                    s.run(Command::Keys, tx);
+                    true
+                }
+                (',', false) => {
+                    s.run(Command::Settings, tx);
+                    true
+                }
+                ('l', false) => {
+                    s.run(Command::Lock, tx);
+                    true
+                }
+                ('=' | '+', _) => {
+                    s.set_zoom(s.zoom + 0.1);
+                    true
+                }
+                ('-' | '_', _) => {
+                    s.set_zoom(s.zoom - 0.1);
+                    true
+                }
+                ('0', false) => {
+                    s.set_zoom(1.0);
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        };
     }
     match &ev.key {
         Key::Command(c) if !m.alt => {

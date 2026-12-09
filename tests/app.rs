@@ -423,7 +423,8 @@ fn a_deleted_note_can_be_brought_back() {
     w.click("delete-note");
     let (there, gone) = (w.folder.join("Notes/Bread.whorl"), w.folder.join("Deleted/Bread.whorl"));
     assert_eq!((read(&gone).as_str(), there.exists()), ("# Bread\n\nFlour\n", false));
-    assert_eq!(w.rt.state.page, Page::Day(today()));
+    // Deleting the note that's open leaves you at home, with nothing open.
+    assert!(w.rt.state.home);
     w.click("toast-undo");
     assert_eq!((read(&there).as_str(), gone.exists()), ("# Bread\n\nFlour\n", false));
     w.reads("Flour\n");
@@ -833,4 +834,32 @@ fn the_notes_grow_before_they_scroll() {
     }
     // More than half the sidebar, all of them in view.
     assert_eq!(w.rt.presented("notes").unwrap().0[3], 14.0 * 32.0);
+}
+
+#[test]
+fn home_shows_actions_and_recent_notes_and_typing_does_nothing() {
+    let mut w = Window::day_files("home", "Today's words\n", &[("Notes/Soup.whorl", "# Soup\n\nHot.\n")]);
+    w.click("home");
+    assert!(w.rt.state.home);
+    assert!(w.rt.find("home-today").is_some() && w.rt.find("home-recent").is_some() && w.rt.find("home-shortcuts").is_none());
+    w.write("nope");
+    w.settle();
+    assert_eq!(read(&w.file()), "Today's words\n");
+    w.click("home-today");
+    assert!(!w.rt.state.home);
+}
+
+#[test]
+fn double_clicking_a_note_in_the_sidebar_renames_it() {
+    let mut w = Window::day_files("dblrename", "", &[("Notes/Soup.whorl", "# Soup\n\nHot.\n")]);
+    let notes = w.folder.join("Notes");
+    let soup = note_key(&notes.join("Soup.whorl"));
+    w.click_wait(&soup, 0.05);
+    w.click_wait(&soup, 0.05);
+    w.settle();
+    assert_eq!(w.rt.state.page, Page::Note(notes.join("Soup.whorl")));
+    w.write("Stew\n");
+    w.settle();
+    assert!(notes.join("Stew.whorl").exists() && !notes.join("Soup.whorl").exists());
+    assert_eq!(read(&notes.join("Stew.whorl")), "# Stew\n\nHot.\n");
 }
