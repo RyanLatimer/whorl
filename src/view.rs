@@ -5,7 +5,7 @@ use rune::{
     Block, CaretStyle, Color, Cursor, Cx, Edge, El, HelpLook, Icon, RichStyle, ScrollSpec, Span, Spring, Transition, Tx, col, edit_access, el, icon, row, text, text_input,
 };
 
-use crate::app::{Act, App, Command, Go, Item, LISTS, NAMING, Naming, On, Page, TITLE, block_key, field_key, here_key, vault_name};
+use crate::app::{Act, App, Command, FIND, Go, Item, LISTS, NAMING, Naming, On, Page, REPLACE, TITLE, block_key, field_key, here_key, vault_name};
 use crate::{icons, journal};
 use crate::layout::{self, ENTRY_PAD, GAP_X, MID, RAIL, SIDE, THOUGHT_PAD, Widths};
 use crate::theme::{self, Theme};
@@ -77,6 +77,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
                 tx.instant();
             })
             .on_double_press(|s: &mut App| s.set_side(SIDE_W, true)));
+    }
+    if s.find.is_some() {
+        root = root.child(find_bar(s, &t, w));
     }
     if let Some(toast) = toast(s, &t, w) {
         root = root.child(toast);
@@ -706,11 +709,14 @@ fn field(s: &App, t: &Theme, id: Id, w: f32) -> El {
         (true, false, Page::Day(_)) => "And then…",
         _ => "",
     };
-    rune::memo(field_key(id), (&node.body, t.dark, w.to_bits(), hint), || {
+    let marks = s.find_marks(id);
+    rune::memo(field_key(id), (&node.body, t.dark, w.to_bits(), hint, &marks), || {
         let body = &node.body;
+        // What the find bar is looking for is lit, and the current match a little more.
+        let spans: Vec<Span> = marks.iter().map(|(r, current)| Span::new(r.start, r.end).bg(t.ink.alpha(if *current { 0.42 } else { 0.14 }), 2.0)).collect();
         let input = text_input(body, if paragraph { theme::TEXT } else { theme::NOTE }).key(field_key(id)).label(if paragraph { "Entry" } else { "Thought" }).w(w).color(t.ink)
             .rich_style(RichStyle { code_fg: None, code_bg: t.ink.alpha(0.08), code_block_bg: t.ink.alpha(0.06), link: t.ink, quote_bar: t.wire, marker: Some(t.muted) })
-            .caret_color(t.ink).caret_style(caret()).selection_color(t.selection).placeholder(hint, t.muted).return_inserts_newline(true).spellcheck(true).no_focus_ring()
+            .caret_color(t.ink).caret_style(caret()).selection_color(t.selection).placeholder(hint, t.muted).return_inserts_newline(true).spellcheck(true).no_focus_ring().spans(spans)
             .on_edit(edit_access(move |s: &mut App| s.field(id)))
             .on_input_key(move |s: &mut App, ev, tx| s.key(id, ev, tx))
             .on_input_change(move |s: &mut App, tx| s.typed(id, tx))
@@ -781,6 +787,42 @@ fn cap(key: &str, t: &Theme) -> El {
 }
 
 // ---- over the page ----
+
+/// The find bar, at the top right of the page. Its second row is for replacing.
+fn find_bar(s: &App, t: &Theme, w: f32) -> El {
+    let Some(f) = &s.find else { return el() };
+    let bw = 420.0f32.min(w - 32.0);
+    let n = f.hits.len();
+    let count = match f.at {
+        Some(at) => format!("{} of {n}", at + 1),
+        None if !f.query.text.is_empty() => "No matches".into(),
+        None => String::new(),
+    };
+    let can = n > 0;
+    let query = text_input(&f.query, theme::ROW).key(FIND).label("Find").single_line().grow(1.0).min_w(0.0).color(t.ink).caret_color(t.ink).caret_style(caret())
+        .selection_color(t.selection).placeholder("Find in this page", t.muted).no_focus_ring().on_edit(|s: &mut App| s.find_query())
+        .on_input_change(|s: &mut App, tx| s.find_typed(tx));
+    let top = row().w_full().h(44.0).pl(12.0).pr(6.0).gap(4.0).items_center()
+        .child(icon(&icons::SEARCH, 16.0).color(t.muted))
+        .child(query)
+        .child(text(count).font(theme::SMALL).color(t.muted).pl(4.0).pr(4.0))
+        .child(off(tool("find-prev", "Previous match", "Shift Enter", &icons::UP, false, t, |s, tx| s.step_find(false, tx)), can))
+        .child(off(tool("find-next", "Next match", "Enter", &icons::OPEN, false, t, |s, tx| s.step_find(true, tx)), can))
+        .child(tool("find-replace", if f.replacing { "Hide replace" } else { "Show replace" }, &format!("{MOD}H"), if f.replacing { &icons::OPEN } else { &icons::ON }, false, t, |s, tx| s.toggle_replace(tx)))
+        .child(tool("find-close", "Close", "Esc", &icons::CLOSE, false, t, |s, tx| s.close_find(tx)));
+    let mut bar = floating(t).key("find-bar").role("dialog").label("Find and replace").w(bw).absolute((w - bw - 16.0).max(8.0), BAR_H + 12.0)
+        .transition(Transition::scale(0.96).springs(theme::FADE)).child(top);
+    if f.replacing {
+        let with = text_input(&f.with, theme::ROW).key(REPLACE).label("Replace with").single_line().grow(1.0).min_w(0.0).color(t.ink).caret_color(t.ink).caret_style(caret())
+            .selection_color(t.selection).placeholder("Replace with", t.muted).no_focus_ring().on_edit(|s: &mut App| s.find_with());
+        let second = row().w_full().h(44.0).pl(12.0).pr(6.0).gap(6.0).items_center().border_sides([1.0, 0.0, 0.0, 0.0], t.line)
+            .child(with)
+            .child(off(button("find-replace-one", "Replace", t, |s, tx| s.replace_here(tx)), can))
+            .child(off(button("find-replace-all", "Replace all", t, |s, tx| s.replace_all(tx)), can));
+        bar = bar.child(second);
+    }
+    bar
+}
 
 fn toast(s: &App, t: &Theme, w: f32) -> Option<El> {
     let toast = s.toast.as_ref()?;
@@ -863,6 +905,7 @@ fn shortcut(c: Command) -> String {
         Command::Keys => format!("{MOD}/"),
         Command::Bigger => format!("{MOD}+"),
         Command::Smaller => format!("{MOD}−"),
+        Command::Find => format!("{MOD}F"),
         _ => String::new(),
     }
 }
@@ -894,7 +937,7 @@ fn keys(t: &Theme, w: f32, h: f32) -> El {
         ("Writing", &[("Enter", "New line"), ("Tab", "A thought this led to"), ("{}Enter", "Another thought below this one, or the next paragraph"), ("{}Enter on an empty thought", "Step back out"), ("- and a space", "A list. Tab at the start of an item nests it")]),
         ("Getting around", &[("Arrow keys", "Through the page, as it looks"), (if cfg!(target_os = "macos") { "Option and an arrow" } else { "Alt and an arrow" }, "From thought to thought"), ("Shift Tab", "Back to what this came from"), ("Esc", "Let go, and see everything")]),
         ("Rearranging", &[(if cfg!(target_os = "macos") { "Option Shift and an arrow" } else { "Alt Shift and an arrow" }, "Move this, with everything it led to"), ("{}Shift Backspace", "Delete it"), ("{}Z", "Undo anything")]),
-        ("Journal", &[("{}N", "New note"), ("{}K", "Search, or go to a day"), ("{}[   {}]", "Earlier or later day"), ("{}T", "Today"), ("{}E", "Hide or show thoughts"), ("{}.", "Fold or unfold long thoughts"), ("{}+   {}−", "Text size")]),
+        ("Journal", &[("{}N", "New note"), ("{}K", "Search, or go to a day"), ("{}[   {}]", "Earlier or later day"), ("{}T", "Today"), ("{}E", "Hide or show thoughts"), ("{}.", "Fold or unfold long thoughts"), ("{}+   {}−", "Text size"), ("{}F", "Find in this page"), ("{}H", "Find and replace")]),
     ];
     let mut body = col().w_full().padding(20.0).gap(20.0);
     for (name, rows) in groups {

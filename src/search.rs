@@ -489,6 +489,27 @@ pub fn marks(q: &Query, text: &Field, typos: bool) -> Vec<Range<usize>> {
     text.source(places.flat_map(|p| p.1).collect())
 }
 
+/// Every place `typed` is in `text`, one after another, as bytes of `text`. Case, accents and
+/// curly quotes don't count, as in search.
+pub fn occurrences(typed: &str, text: &str) -> Vec<Range<usize>> {
+    let needle: Vec<char> = fold(&typed.nfc().collect::<String>()).chars().collect();
+    let mut out = vec![];
+    if needle.is_empty() {
+        return out;
+    }
+    let field = Field::new(text);
+    let mut i = 0;
+    while i + needle.len() <= field.text.len() {
+        if field.text[i..i + needle.len()] == needle[..] {
+            out.push(field.at[i]..field.at[i + needle.len()]);
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 /// The shortest stretch with one place of each word in it.
 fn shortest(places: &[Vec<Range<usize>>]) -> Range<usize> {
     let mut hits: Vec<(usize, &Range<usize>)> = places.iter().enumerate().flat_map(|(n, at)| at.iter().map(move |r| (n, r))).collect();
