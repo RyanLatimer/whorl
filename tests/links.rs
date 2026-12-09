@@ -201,6 +201,30 @@ fn typing_double_brackets_offers_a_link_and_picking_one_makes_it() {
 }
 
 #[test]
+fn the_brackets_close_themselves_and_the_caret_sits_between_them() {
+    let mut w = Window::new("picker-close", "Ask about\n", &[("Notes/Bread.whorl", "# Bread\n\nFlour.\n")]);
+    w.rt.update(|s, tx| {
+        let p = s.tree.paragraphs()[0];
+        s.focus(p, Some(usize::MAX), tx);
+    });
+    w.settle();
+    w.write(" [[");
+    w.settle();
+    let me = w.rt.state.me.unwrap();
+    assert_eq!(w.rt.state.tree[me].body.text, "Ask about [[]]");
+    assert_eq!(w.rt.state.tree[me].body.focus, "Ask about [[".len(), "the caret is between the brackets");
+    // What's typed goes between them.
+    w.write("bre");
+    w.settle();
+    assert_eq!(w.rt.state.tree[me].body.text, "Ask about [[bre]]");
+    // A closing bracket typed by hand doesn't make a third: it goes past the pair.
+    w.write("]");
+    w.settle();
+    assert_eq!(w.rt.state.tree[me].body.text, "Ask about [[bre]]");
+    assert_eq!(w.rt.state.tree[me].body.focus, "Ask about [[bre]]".len());
+}
+
+#[test]
 fn the_picker_steps_with_the_arrows_and_leaves_the_brackets_alone_on_escape() {
     let mut w = Window::new("picker-keys", "Ask about\n", &[("Notes/Bread.whorl", "# Bread\n\nFlour.\n"), ("Notes/Butter.whorl", "# Butter\n\nSalt.\n")]);
     w.rt.update(|s, tx| {
@@ -217,11 +241,11 @@ fn the_picker_steps_with_the_arrows_and_leaves_the_brackets_alone_on_escape() {
     w.press(Key::Up);
     w.settle();
     assert_eq!(w.rt.state.link.as_ref().map(|l| l.picked), Some(0));
-    // Escape leaves what was typed as it was, brackets and all.
+    // Escape leaves what was typed as it was: the brackets closed themselves, so it's a link.
     w.press(Key::Escape);
     w.settle();
     assert!(w.rt.state.link.is_none());
-    assert!(w.rt.state.source().starts_with(r"Ask about \[\[b"), "{}", w.rt.state.source());
+    assert!(w.rt.state.source().starts_with("Ask about [[b]]"), "{}", w.rt.state.source());
 }
 
 #[test]

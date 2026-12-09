@@ -971,12 +971,14 @@ fn field(s: &App, t: &Theme, id: Id, w: f32, notes: &Notes) -> El {
     let marks = s.find_marks(id);
     let picture = shown(s, &node.body);
     // A `[[wikilink]]` reads as its words, underlined: the brackets are hidden and the words kept.
-    let links = format::wiki_spans(&node.body.text);
+    // The one being typed with the picker is the exception: its brackets show until it's taken.
+    let composing = s.link.as_ref().is_some_and(|pick| pick.id == id);
+    let links = if composing { vec![] } else { format::wiki_spans(&node.body.text) };
     let mut hidden: Vec<std::ops::Range<usize>> = vec![];
     for r in &links {
         hidden.extend([r.start..r.start + 2, r.end - 2..r.end]);
     }
-    rune::memo(field_key(id), (&node.body, t.dark, w.to_bits(), hint, s.spelling, &marks, &picture), || {
+    rune::memo(field_key(id), (&node.body, t.dark, w.to_bits(), hint, s.spelling, &marks, &picture, composing), || {
         let body = &node.body;
         // A ticked box's words are struck through and muted, and a highlight is painted behind its words.
         let (mut struck, mut muted) = (vec![], vec![]);

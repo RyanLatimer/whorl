@@ -1396,8 +1396,19 @@ impl App {
         (!typed.contains(['[', ']', '\n'])).then(|| typed.to_owned())
     }
 
-    /// Opens the picker after a `[[`.
+    /// Opens the picker after a `[[`. The brackets close themselves, with the caret between them,
+    /// so a link reads as brackets and words from the first keystroke.
     fn open_link(&mut self, id: Id, at: usize) {
+        if self.tree.has(id) {
+            let body = self.field(id);
+            if !body.text.get(at..).is_some_and(|rest| rest.starts_with("]]")) {
+                body.undo_group(|e| {
+                    e.set_selection(at, at);
+                    e.insert("]]");
+                });
+                body.set_selection(at, at);
+            }
+        }
         let offers = self.link_offers("");
         self.link = Some(LinkPick { id, at, offers, picked: 0 });
     }
@@ -1440,8 +1451,10 @@ impl App {
         if pick.at < 2 || self.tree.body(pick.id).is_some_and(|b| b.text.get(pick.at - 2..pick.at) != Some("[[")) {
             return false;
         }
-        // The brackets and whatever was typed after them become the link.
-        self.insert_link(pick.id, pick.at - 2, caret, &name, tx);
+        // The brackets, whatever was typed between them and the closing pair become the link.
+        let closes = self.tree.has(pick.id) && self.tree[pick.id].body.text.get(caret..caret + 2) == Some("]]");
+        let end = if closes { caret + 2 } else { caret };
+        self.insert_link(pick.id, pick.at - 2, end, &name, tx);
         true
     }
 
@@ -1456,6 +1469,15 @@ impl App {
         match &ev.key {
             Key::Escape => {
                 self.link = None;
+                true
+            }
+            Key::Text(t) if t == "]" && !self.tree[id].body.text[self.tree[id].body.focus..].starts_with("]]") => false,
+            Key::Text(t) if t == "]" => {
+                // The pair is already there, so this one goes past it.
+                let caret = self.tree[id].body.focus;
+                self.link = None;
+                self.field(id).set_selection(caret + 2, caret + 2);
+                self.step(tx);
                 true
             }
             Key::Enter | Key::Tab if plain => self.link_take(tx),
