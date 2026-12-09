@@ -64,14 +64,15 @@ pub fn list(vault: &Path, page: &Path) -> Vec<Version> {
 }
 
 /// Keeps `text`, what `page` says, as a version. Nothing is kept for empty text, or when the
-/// newest version already says the same.
-pub fn keep(vault: &Path, page: &Path, text: &str, pace: Pace) {
+/// newest version already says the same. In an encrypted vault the version is sealed as its page is.
+pub fn keep(journal: &crate::journal::Journal, page: &Path, text: &str, pace: Pace) {
+    let vault = journal.folder.as_path();
     let Some(dir) = folder(vault, page) else { return };
     if text.trim().is_empty() {
         return;
     }
     if let Some(newest) = list(vault, page).first() {
-        if std::fs::read_to_string(&newest.path).is_ok_and(|s| s == text) {
+        if journal.read_page(&newest.path).is_ok_and(|s| s == text) {
             return;
         }
         let age = std::fs::metadata(&newest.path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
@@ -85,7 +86,7 @@ pub fn keep(vault: &Path, page: &Path, text: &str, pace: Pace) {
         .map(|n| dir.join(if n == 1 { format!("{stamp}.whorl") } else { format!("{stamp} {n}.whorl") }))
         .find(|p| !p.exists())
         .expect("a name nobody has used");
-    if crate::journal::write_whole(&path, text).is_ok() {
+    if journal.write_page(&path, text).is_ok() {
         prune(vault, page);
     }
 }
@@ -262,18 +263,18 @@ mod tests {
     fn a_page_keeps_a_version_when_it_changes_and_not_again_too_soon() {
         let vault = scratch("keep");
         let page = vault.join("Notes/Soup.whorl");
-        keep(&vault, &page, "One.\n", Pace::Throttled);
-        keep(&vault, &page, "One.\n", Pace::Now);
+        keep(&crate::journal::Journal::open(vault.clone()), &page, "One.\n", Pace::Throttled);
+        keep(&crate::journal::Journal::open(vault.clone()), &page, "One.\n", Pace::Now);
         assert_eq!(list(&vault, &page).len(), 1, "the same text isn't kept twice");
-        keep(&vault, &page, "Two.\n", Pace::Throttled);
+        keep(&crate::journal::Journal::open(vault.clone()), &page, "Two.\n", Pace::Throttled);
         assert_eq!(list(&vault, &page).len(), 1, "a new version waits for the throttle");
-        keep(&vault, &page, "Two.\n", Pace::Now);
+        keep(&crate::journal::Journal::open(vault.clone()), &page, "Two.\n", Pace::Now);
         let all = list(&vault, &page);
         assert_eq!(all.len(), 2);
         assert_eq!(std::fs::read_to_string(&all[0].path).unwrap(), "Two.\n");
         // Nothing's kept for a page outside the vault, or for an empty one.
-        keep(&vault, &vault.join("elsewhere.whorl"), "Nope.\n", Pace::Now);
-        keep(&vault, &vault.join("Notes/Empty.whorl"), "  \n", Pace::Now);
+        keep(&crate::journal::Journal::open(vault.clone()), &vault.join("elsewhere.whorl"), "Nope.\n", Pace::Now);
+        keep(&crate::journal::Journal::open(vault.clone()), &vault.join("Notes/Empty.whorl"), "  \n", Pace::Now);
         assert!(!vault.join(DIR).join("Notes/Empty.whorl").exists());
         let _ = std::fs::remove_dir_all(vault);
     }
@@ -282,14 +283,14 @@ mod tests {
     fn history_goes_where_its_page_goes() {
         let vault = scratch("follow");
         let bread = vault.join("Notes/Bread.whorl");
-        keep(&vault, &bread, "Flour.\n", Pace::Now);
+        keep(&crate::journal::Journal::open(vault.clone()), &bread, "Flour.\n", Pace::Now);
         let kept = vault.join(DIR).join("Notes/Bread.whorl");
         let deleted = vault.join("Deleted/Bread.whorl");
         follow(&vault, &bread, &deleted);
         assert!(!kept.exists() && vault.join(DIR).join("Deleted/Bread.whorl").exists());
         assert_eq!(list(&vault, &deleted).len(), 1);
         // A folder takes what's kept inside it, and a page that's still there keeps its own.
-        keep(&vault, &vault.join("Notes/Food/Soup.whorl"), "Hot.\n", Pace::Now);
+        keep(&crate::journal::Journal::open(vault.clone()), &vault.join("Notes/Food/Soup.whorl"), "Hot.\n", Pace::Now);
         follow(&vault, &vault.join("Notes/Food"), &vault.join("Notes/Meals"));
         assert_eq!(list(&vault, &vault.join("Notes/Meals/Soup.whorl")).len(), 1);
         let _ = std::fs::remove_dir_all(vault);

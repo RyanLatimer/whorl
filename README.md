@@ -16,6 +16,12 @@ Download it from [ryanlatimer.dev/whorl](https://ryanlatimer.dev/whorl). The dow
 
 Whorl updates itself. It looks for a new version when it opens and every few hours, and the next launch is the new one. Ctrl+K can turn that off.
 
+### Encryption
+
+Ctrl+K has *Encrypt the vault*, which seals every page with a passphrase. Ctrl+L locks it, and it locks itself after ten minutes without a key or the pointer. Search and the sidebar work as normal once it's open.
+
+**A lost passphrase can't be recovered, and then nothing in the vault can be read.** Keep a copy somewhere safe. The format is in [FORMAT.md](FORMAT.md).
+
 ## Build it
 
 ```sh
@@ -59,6 +65,7 @@ Right-click the writing, or use Ctrl+K, to export the page as a PDF or as an HTM
 | Ctrl+F | Find in this page |
 | Ctrl+H | Find and replace |
 | [[ | Link to a note or day. Ctrl+click a link to open it |
+| Ctrl+L | Lock an encrypted vault |
 | Ctrl+[ and Ctrl+] | Earlier or later day |
 | Ctrl+T | Today |
 | Ctrl+E | Hide or show thoughts, leaving just the entry |
