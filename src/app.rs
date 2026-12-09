@@ -142,6 +142,18 @@ pub fn vault_name(folder: &Path) -> String {
     folder.file_name().unwrap_or(folder.as_os_str()).to_string_lossy().into_owned()
 }
 
+/// The find bar over the page. Matches are looked for in every block, the entry and thoughts.
+pub struct Find {
+    pub query: TextEdit,
+    pub with: TextEdit,
+    /// Whether the row for replacing is showing.
+    pub replacing: bool,
+    /// Every match in reading order: the block it's in, and where.
+    pub hits: Vec<(Id, std::ops::Range<usize>)>,
+    /// The match that's current, when there's one.
+    pub at: Option<usize>,
+}
+
 /// A folder being named in the sidebar.
 pub struct Naming {
     /// The folder, or nothing for a new one.
@@ -169,6 +181,7 @@ pub enum Command {
     Folder,
     NewFolder,
     Reveal,
+    Find,
     Keys,
     /// Looking for new versions, on or off.
     Updates,
@@ -205,6 +218,7 @@ pub struct App {
     /// The text size when the control for it was opened.
     pub sizing: Option<f32>,
     pub palette: Option<Palette>,
+    pub find: Option<Find>,
     pub menu: Option<Menu>,
     /// Where the new version is, once there's one in place.
     update: Option<PathBuf>,
@@ -288,6 +302,7 @@ impl App {
             pinch: 0.0,
             sizing: None,
             palette: None,
+            find: None,
             menu: None,
             update: None,
             naming: None,
@@ -565,6 +580,7 @@ impl App {
     }
 
     fn touched(&mut self, tx: &mut Tx) {
+        self.find_look();
         self.dirty = true;
         if matches!(&self.toast, Some(Toast { act: Some(Act::Undo) | None, .. })) {
             self.toast = None;
@@ -1006,6 +1022,7 @@ impl App {
         self.last = self.snap();
         self.history = History::default();
         (self.dirty, self.save_at) = (false, None);
+        self.find_look();
         true
     }
 
@@ -1262,6 +1279,7 @@ impl App {
     pub fn open_palette(&mut self, tx: &mut Tx) {
         self.save();
         self.keys = false;
+        self.find = None;
         self.palette = Some(Palette { query: TextEdit::default(), at: 0, offers: vec![] });
         self.look();
         tx.focus_when_shown("query", false);
@@ -1276,7 +1294,7 @@ impl App {
 
     /// What the palette offers for what's typed in it.
     fn offers(&self, typed: &str) -> Vec<Offer> {
-        let mut commands = vec![Command::New, Command::Today, Command::NewFolder, Command::Folder, Command::Alone, Command::Fold, Command::Map, Command::VaultMap, Command::Sidebar, Command::Dark, Command::Bigger, Command::Smaller, Command::Keys, Command::Reveal, Command::Updates];
+        let mut commands = vec![Command::New, Command::Today, Command::NewFolder, Command::Folder, Command::Alone, Command::Fold, Command::Map, Command::VaultMap, Command::Sidebar, Command::Dark, Command::Bigger, Command::Smaller, Command::Find, Command::Keys, Command::Reveal, Command::Updates];
         if self.update.is_some() {
             commands.insert(0, Command::Restart);
         }
@@ -1397,6 +1415,7 @@ impl App {
         }
         self.keys = false;
         self.palette = None;
+        self.find = None;
         self.map = Some(self.build_map(scope));
         // Typing waits until the map's closed. The caret comes back to the thought it was in.
         tx.blur();
@@ -1419,6 +1438,168 @@ impl App {
         if let Some(me) = self.me.filter(|&me| self.tree.has(me)) {
             tx.focus_when_shown(field_key(me), false);
         }
+    }
+
+    // ---- find and replace ----
+
+    /// Opens the find bar, or brings it to the front. What's selected in the writing is what it
+    /// looks for, as in most editors. With `replace`, the row for replacing shows too.
+    pub fn open_find(&mut self, replace: bool, tx: &mut Tx) {
+        self.palette = None;
+        self.map = None;
+        self.keys = false;
+        let picked = match self.find {
+            Some(_) => None,
+            None => self.me.filter(|&me| self.tree.has(me)).map(|me| self.tree[me].body.selected().to_owned()).filter(|s| !s.is_empty() && !s.contains('\n')),
+        };
+        let f = self.find.get_or_insert_with(|| Find { query: TextEdit::default(), with: TextEdit::default(), replacing: false, hits: vec![], at: None });
+        f.replacing |= replace;
+        if let Some(text) = picked {
+            f.query = TextEdit::new(text);
+        }
+        let len = f.query.text.len();
+        f.query.set_selection(0, len);
+        self.find_look();
+        self.find_nearest();
+        self.reveal_hit(tx);
+        tx.focus_when_shown(if replace { REPLACE } else { FIND }, false);
+    }
+
+    /// Closes the find bar. The caret goes back to the match it was on, which stays selected.
+    pub fn close_find(&mut self, tx: &mut Tx) {
+        self.find = None;
+        if let Some(me) = self.me.filter(|&me| self.tree.has(me)) {
+            tx.focus_when_shown(field_key(me), false);
+        }
+    }
+
+    pub fn find_query(&mut self) -> &mut TextEdit {
+        self.find.as_mut().map_or(&mut self.scratch, |f| &mut f.query)
+    }
+
+    pub fn find_with(&mut self) -> &mut TextEdit {
+        self.find.as_mut().map_or(&mut self.scratch, |f| &mut f.with)
+    }
+
+    /// What's looked for has changed, so the match nearest the caret is the current one.
+    pub fn find_typed(&mut self, tx: &mut Tx) {
+        self.find_look();
+        self.find_nearest();
+        self.reveal_hit(tx);
+    }
+
+    pub fn toggle_replace(&mut self, tx: &mut Tx) {
+        let Some(f) = &mut self.find else { return };
+        f.replacing = !f.replacing;
+        tx.focus_when_shown(if f.replacing { REPLACE } else { FIND }, false);
+    }
+
+    /// Steps to the next or the previous match, and shows it.
+    pub fn step_find(&mut self, forward: bool, tx: &mut Tx) {
+        let Some(f) = &mut self.find else { return };
+        let n = f.hits.len();
+        if n == 0 {
+            return;
+        }
+        f.at = Some(match f.at {
+            Some(i) if forward => (i + 1) % n,
+            Some(i) => (i + n - 1) % n,
+            None if forward => 0,
+            None => n - 1,
+        });
+        self.reveal_hit(tx);
+    }
+
+    /// Replaces the current match, and shows the one after it.
+    pub fn replace_here(&mut self, tx: &mut Tx) {
+        let Some(f) = &self.find else { return };
+        let Some((id, r)) = f.at.and_then(|i| f.hits.get(i)).cloned() else { return };
+        let with = f.with.text.clone();
+        if !self.tree.has(id) {
+            return;
+        }
+        let after = r.start + with.len();
+        self.replace_in(id, r, &with);
+        self.step(tx);
+        self.find_from(id, after);
+        self.reveal_hit(tx);
+    }
+
+    /// Replaces every match, as one step that undo takes back.
+    pub fn replace_all(&mut self, tx: &mut Tx) {
+        let Some(f) = &self.find else { return };
+        let (hits, with) = (f.hits.clone(), f.with.text.clone());
+        if hits.is_empty() {
+            return;
+        }
+        // Last first, so the places still to change are where they were.
+        for (id, r) in hits.iter().rev() {
+            if self.tree.has(*id) {
+                self.replace_in(*id, r.clone(), &with);
+            }
+        }
+        self.step(tx);
+        let n = hits.len();
+        self.toast = Some(Toast { text: format!("Replaced {n} {}.", if n == 1 { "match" } else { "matches" }), act: Some(Act::Undo), until: None });
+    }
+
+    fn replace_in(&mut self, id: Id, r: std::ops::Range<usize>, with: &str) {
+        let body = self.field(id);
+        body.set_selection(r.start, r.end);
+        body.insert(with);
+    }
+
+    /// Shows the current match: its block is open and lit, the page scrolls to it, and the match
+    /// is selected there. The caret stays in the find bar.
+    fn reveal_hit(&mut self, tx: &mut Tx) {
+        let Some((id, r)) = self.find.as_ref().and_then(|f| f.at.and_then(|i| f.hits.get(i))).cloned() else { return };
+        if !self.tree.has(id) {
+            return;
+        }
+        self.alone &= self.tree.is_paragraph(id);
+        self.settle_on(Some(id));
+        self.field(id).set_selection(r.start, r.end);
+        self.caret_moved();
+        tx.scroll_into_view(here_key(id));
+        self.slide(id, tx);
+    }
+
+    /// Looks through every block again, keeping the current match if there's still one.
+    fn find_look(&mut self) {
+        let Some(f) = &self.find else { return };
+        let needle = f.query.text.clone();
+        let mut hits = vec![];
+        for id in self.tree.order() {
+            for r in search::occurrences(&needle, &self.tree[id].body.text) {
+                hits.push((id, r));
+            }
+        }
+        let Some(f) = &mut self.find else { return };
+        f.at = match hits.len() {
+            0 => None,
+            n => Some(f.at.unwrap_or(0).min(n - 1)),
+        };
+        f.hits = hits;
+    }
+
+    /// The first match at or after `at` in block `id`, in reading order, or the first one there is.
+    fn find_from(&mut self, id: Id, at: usize) {
+        let order = self.tree.order();
+        let rank = |k: &Id| order.iter().position(|o| o == k).unwrap_or(0);
+        let here = (rank(&id), at);
+        let Some(f) = &mut self.find else { return };
+        f.at = f.hits.iter().position(|(k, r)| (rank(k), r.start) >= here).or((!f.hits.is_empty()).then_some(0));
+    }
+
+    fn find_nearest(&mut self) {
+        let id = self.me.filter(|&me| self.tree.has(me)).unwrap_or(ROOT);
+        self.find_from(id, 0);
+    }
+
+    /// The matches in block `id`, and whether each is the current one.
+    pub fn find_marks(&self, id: Id) -> Vec<(std::ops::Range<usize>, bool)> {
+        let Some(f) = &self.find else { return vec![] };
+        f.hits.iter().enumerate().filter(|(_, (k, _))| *k == id).map(|(i, (_, r))| (r.clone(), f.at == Some(i))).collect()
     }
 
     // ---- the sidebar ----
@@ -1749,6 +1930,7 @@ impl App {
                 self.save();
                 self.reveal(&self.path(), tx);
             }
+            Command::Find => return self.open_find(false, tx),
             Command::Folder => {
                 let mut options = rune::FileDialogOptions::new();
                 options.title = "Choose a folder for the vault".into();
@@ -1813,6 +1995,7 @@ impl Command {
             Command::Map => "Map of this page",
             Command::VaultMap => "Map of the vault",
             Command::Reveal => "Show this page’s file",
+            Command::Find => "Find in this page",
             Command::Keys => "Keyboard shortcuts",
             Command::Bigger => "Bigger text",
             Command::Smaller => "Smaller text",
@@ -1835,6 +2018,7 @@ impl Command {
             Command::Map => &["picture", "graph", "where thoughts lead", "links"],
             Command::VaultMap => &["graph", "links", "pages", "wikilinks", "picture"],
             Command::Reveal => &["reveal", "open in Finder", "Explorer"],
+            Command::Find => &["search this page", "replace"],
             Command::Keys => &["help", "hotkeys"],
             Command::Bigger | Command::Smaller => &["zoom", "size", "font size", "scale", "make everything"],
             Command::Updates => &["upgrade", "version"],
@@ -1893,6 +2077,10 @@ pub const NAMING: &str = "naming-field";
 
 /// The title of a note.
 pub const TITLE: &str = "title-field";
+
+/// What the find bar is looking for, and what it replaces it with.
+pub const FIND: &str = "find-query";
+pub const REPLACE: &str = "find-with";
 
 pub fn field_key(id: Id) -> String {
     format!("field-{id}")
@@ -1972,6 +2160,18 @@ pub fn shortcut(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.menu.is_some() {
         return menu_key(s, ev, tx);
     }
+    // Ctrl+F and Ctrl+H find and replace from anywhere, the palette included.
+    match ev.key {
+        Key::Command('f') if !m.alt && !m.shift => {
+            s.open_find(false, tx);
+            return true;
+        }
+        Key::Command('h') if !m.alt && !m.shift => {
+            s.open_find(true, tx);
+            return true;
+        }
+        _ => {}
+    }
     if s.palette.is_some() {
         return palette_key(s, ev, tx);
     }
@@ -1979,12 +2179,15 @@ pub fn shortcut(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.map.is_some() && matches!(ev.key, Key::Command('z' | 'y' | 'b' | 'i' | 'u' | 'x')) {
         return true;
     }
+    if s.find.is_some() && find_key(s, ev, tx) {
+        return true;
+    }
     match &ev.key {
         Key::Command(c) if !m.alt => {
             match (c, m.shift) {
                 ('z', false) => s.undo(false, tx),
                 ('z', true) | ('y', false) => s.undo(true, tx),
-                ('k' | 'f' | 'p', false) => s.open_palette(tx),
+                ('k' | 'p', false) => s.open_palette(tx),
                 ('s', false) => {
                     s.save();
                 }
@@ -2080,6 +2283,22 @@ fn menu_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
+/// Keys while the find bar is open. Escape closes it from anywhere. Enter and the arrows step
+/// through the matches from its fields, and Enter in the replace field replaces the current one.
+fn find_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let focus = tx.focused();
+    let in_bar = matches!(focus, Some(FIND | REPLACE));
+    let replacing = focus == Some(REPLACE);
+    match &ev.key {
+        Key::Escape => s.close_find(tx),
+        Key::Enter if in_bar && replacing && !ev.mods.shift => s.replace_here(tx),
+        Key::Enter if in_bar => s.step_find(!ev.mods.shift, tx),
+        Key::Up | Key::Down if in_bar && !ev.mods.cmd && !ev.mods.alt => s.step_find(ev.key == Key::Down, tx),
+        _ => return false,
+    }
+    true
+}
+
 fn palette_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(p) = &mut s.palette else { return false };
     let last = p.offers.len().saturating_sub(1);
@@ -2099,7 +2318,7 @@ fn palette_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
         }
         Key::Tab => {}
-        Key::Command('k' | 'f' | 'p') => s.close_palette(tx),
+        Key::Command('k' | 'p') => s.close_palette(tx),
         _ => return false,
     }
     true
