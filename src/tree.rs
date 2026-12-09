@@ -195,6 +195,31 @@ impl Tree {
         }
     }
 
+    /// Takes the thoughts under `id` out, into a tree of their own: `rest` if there is any, then
+    /// `lead` with them under it. `id` itself is left with nothing under it.
+    pub fn lift(&mut self, id: Id, rest: Option<TextEdit>, lead: TextEdit) -> Tree {
+        let mut out = Tree::empty();
+        if let Some(rest) = rest {
+            out.add(ROOT, usize::MAX, rest);
+        }
+        let at = out.add(ROOT, usize::MAX, lead);
+        let kids = self[id].kids.clone();
+        for &k in &kids {
+            self.copy_into(k, &mut out, at);
+        }
+        for k in kids {
+            self.remove(k);
+        }
+        out
+    }
+
+    fn copy_into(&self, id: Id, out: &mut Tree, parent: Id) {
+        let at = out.add(parent, usize::MAX, self[id].body.clone());
+        for &k in &self[id].kids {
+            self.copy_into(k, out, at);
+        }
+    }
+
     /// Takes out `id` and everything under it. The day always keeps somewhere to type.
     pub fn remove(&mut self, id: Id) {
         if id == ROOT {

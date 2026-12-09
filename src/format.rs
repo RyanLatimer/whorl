@@ -47,6 +47,83 @@ impl<'a> Anchor<'a> {
     }
 }
 
+/// The URL of a `[[wikilink]]`. Its words are the link's text, brackets and all, so the URL only
+/// says what kind of link it is.
+pub const WIKI: &str = "wiki:";
+
+pub fn is_wiki(mark: &Mark) -> bool {
+    mark.link_url() == Some(WIKI)
+}
+
+/// The length of the `[[wikilink]]` that `s` starts with. Its title is words: no brackets, and
+/// no line break.
+pub fn wiki_len(s: &str) -> Option<usize> {
+    let end = s.strip_prefix("[[")?.find("]]")?;
+    let title = &s[2..2 + end];
+    (!title.trim().is_empty() && !title.contains(['[', ']', '\n'])).then_some(end + 4)
+}
+
+/// The titles of the `[[wikilinks]]` in `text`, as written.
+pub fn wiki_titles(text: &str) -> Vec<&str> {
+    wiki_spans(text).into_iter().map(|r| &text[r.start + 2..r.end - 2]).collect()
+}
+
+/// Where each `[[wikilink]]` in `text` is, left to right and never overlapping.
+fn wiki_spans(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut out = vec![];
+    let mut at = 0;
+    while let Some(i) = text[at..].find("[[") {
+        let start = at + i;
+        match wiki_len(&text[start..]) {
+            Some(len) => {
+                out.push(start..start + len);
+                at = start + len;
+            }
+            None => at = start + 1,
+        }
+    }
+    out
+}
+
+/// Makes every `[[wikilink]]` in `edit` a link, and everything else that isn't one not, so the
+/// marks always say what the words are. Code is left as it is.
+pub fn link_wikis(edit: &mut TextEdit) {
+    let spans: Vec<_> = wiki_spans(&edit.text)
+        .into_iter()
+        .filter(|s| !edit.marks().iter().any(|m| m.mark == Mark::Code && m.start < s.end && s.start < m.end))
+        .collect();
+    let mut marks = vec![];
+    for m in edit.marks() {
+        if is_wiki(&m.mark) {
+            continue;
+        }
+        let mut pieces: Vec<std::ops::Range<usize>> = std::iter::once(m.start..m.end).collect();
+        for s in &spans {
+            pieces = pieces.into_iter().flat_map(|p| without(p, s)).collect();
+        }
+        marks.extend(pieces.into_iter().map(|r| MarkRange::new(r, m.mark.clone())));
+    }
+    marks.extend(spans.into_iter().map(|s| MarkRange::new(s, Mark::Link(WIKI.into()))));
+    if marks != edit.marks() {
+        edit.set_marks(marks);
+    }
+}
+
+/// `r` with `cut` taken out of it: what's left either side.
+fn without(r: std::ops::Range<usize>, cut: &std::ops::Range<usize>) -> Vec<std::ops::Range<usize>> {
+    if cut.end <= r.start || r.end <= cut.start {
+        return vec![r];
+    }
+    let mut out = vec![];
+    if r.start < cut.start {
+        out.push(r.start..cut.start);
+    }
+    if cut.end < r.end {
+        out.push(cut.end..r.end);
+    }
+    out
+}
+
 /// Ids are lowercase words joined by dashes, in any script.
 pub fn is_id(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_')
@@ -269,6 +346,7 @@ fn parse_lines(lines: &[&str], thought: bool) -> TextEdit {
         }
     }
     let mut edit = TextEdit::from_parts(b.text, b.marks, b.blocks).with_soft_breaks(b.soft).allow_color(true);
+    link_wikis(&mut edit);
     edit.set_caret(0);
     edit.clear_history();
     edit
@@ -482,7 +560,7 @@ fn parse_inline(md: &str, text: &mut String, marks: &mut Vec<MarkRange>) {
         }
         if let Some((len, inner, mark)) = span_at(rest) {
             let start = text.len();
-            if mark == Mark::Code {
+            if mark == Mark::Code || is_wiki(&mark) {
                 text.push_str(inner);
             } else {
                 parse_inline(inner, text, marks);
@@ -579,6 +657,9 @@ fn span_at(s: &str) -> Option<(usize, &str, Mark)> {
             at = close + run;
         }
         return None;
+    }
+    if let Some(len) = wiki_len(s) {
+        return Some((len, &s[..len], Mark::Link(WIKI.into())));
     }
     if s.starts_with('[') {
         let close = closing_bracket(s)?;
@@ -686,6 +767,7 @@ fn write_inline(edit: &TextEdit, range: std::ops::Range<usize>, start: bool, out
         }
         for mark in &want[keep..] {
             out.push_str(match mark {
+                Mark::Link(url) if url == WIKI => "",
                 Mark::Link(_) => "[",
                 Mark::Underline => "<u>",
                 Mark::Bold => "**",
@@ -698,7 +780,9 @@ fn write_inline(edit: &TextEdit, range: std::ops::Range<usize>, start: bool, out
         open = want;
         let at = piece.0;
         let piece = &text[piece.0..piece.1];
-        if open.last() == Some(&&Mark::Code) {
+        if open.iter().any(|m| is_wiki(m)) {
+            out.push_str(piece);
+        } else if open.last() == Some(&&Mark::Code) {
             let longest = piece.split(|c| c != '`').map(str::len).max().unwrap_or(0);
             let ticks = "`".repeat(longest + 1);
             let pad = if longest > 0 { " " } else { "" };
@@ -714,6 +798,7 @@ fn write_inline(edit: &TextEdit, range: std::ops::Range<usize>, start: bool, out
 
 fn close_mark(mark: &Mark, out: &mut String) {
     match mark {
+        Mark::Link(url) if url == WIKI => {}
         Mark::Link(url) => out.push_str(&format!("]({})", url.replace(')', "%29"))),
         Mark::Underline => out.push_str("</u>"),
         Mark::Bold => out.push_str("**"),

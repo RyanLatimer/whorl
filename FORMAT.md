@@ -24,6 +24,10 @@ The bakery on the corner has gone.
 
 Blocks can hold `**bold**`, `*italic*`, `~~strikethrough~~`, `<u>underline</u>`, `==highlight==`, `` `code` ``, links, `> ` quotes, `1. ` lists and fenced code. The entry can have `#` headings. A backslash at the end of a line breaks the line without ending the paragraph. A backslash on its own is an empty block that something came from. Anything else is kept as plain text.
 
+A `[[wikilink]]` is written as it looks: `[[Note title]]`, or `[[2026-12-07]]` for a day. Its words are the link, so the link is never escaped. Inside code it's plain text.
+
+A note made from a thought starts with a paragraph `Came from [[2026-12-07]].` (or the title of the note it came from), with what the thought led to under it. The sidebar shows the note indented under that page.
+
 When Whorl saves a page it rewrites the whole file in this style. The language after a code fence isn't kept.
 
 A picture is `![](Attachments/2026-12-09-143210.png)` on a line of its own, in the entry or in a thought. Its alt text goes between the brackets, and is empty unless someone writes it. The pictures are in `Attachments`, a folder at the top of the vault, and the path is from the page's own folder: `../Attachments/…` for a note in `Notes`. Pictures are PNG, JPEG, GIF or WebP. A picture that's moved to a folder with its page still shows, and its link is put right the next time the page is saved. Nothing in the journal lists `Attachments`, because it holds no pages.

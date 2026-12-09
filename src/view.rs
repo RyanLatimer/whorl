@@ -1,14 +1,17 @@
 //! What the window shows: a bar, the list of notes and days, and the page.
 
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
 use jiff::civil::Date;
 use rune::{
     Block, CaretStyle, Color, Cursor, Cx, Edge, El, HelpLook, Icon, PillStyle, RichStyle, ScrollSpec, Span, Spring, SurfaceFit, TextEdit, TextHighlight, Transition, Tx, col,
     edit_access, el, icon, row, text, text_input,
 };
-use std::path::PathBuf;
 
 use crate::app::{Act, App, Command, FIND, Go, Item, LISTS, NAMING, Naming, On, Page, REPLACE, TITLE, block_key, field_key, here_key, vault_name};
 use crate::history::{self, Change};
+use crate::journal::Backlink;
 use crate::{format, icons, journal, map, map_view, task};
 use crate::layout::{self, ENTRY_PAD, GAP_X, MID, RAIL, SIDE, THOUGHT_PAD, Widths};
 use crate::theme::{self, Theme};
@@ -20,6 +23,13 @@ pub const FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/Geist-Italic.ttf"),
     include_bytes!("../assets/fonts/GeistPixel-Circle.ttf"),
 ];
+
+/// Which notes are nested under which page, as the sidebar shows them.
+type Branches = HashMap<Page, Vec<PathBuf>>;
+
+/// How far in a note made from a thought steps under the page it came from.
+const STEP: f32 = 24.0;
+const MOST_STEPS: f32 = 3.0 * STEP;
 
 pub const BAR_H: f32 = 48.0;
 /// Everything in the sidebar's lists is this tall, and so a list never ends part of the way
@@ -251,6 +261,7 @@ fn sidebar(s: &App, t: &Theme, w: f32, h: f32) -> El {
     let naming = s.naming.as_ref().map(|n| &n.name);
     let version = ((s.listed, s.split, w.to_bits()), t.dark, h.to_bits(), s.turned, s.path(), now.to_string(), menu, naming, s.over.clone());
     rune::memo("sidebar-list", version, || {
+        let branches = s.journal.branches();
         // Once it's still, a list that stopped between two rows moves on to the nearer one.
         let list = |n: usize, inner: El, rows: usize| {
             let at = s.lists[n].clone();
@@ -267,7 +278,7 @@ fn sidebar(s: &App, t: &Theme, w: f32, h: f32) -> El {
         let pinned_h = if pins.is_empty() { 0.0 } else { 40.0 + pin_rows as f32 * ROW_H + 8.0 };
         let room = h - pinned_h;
         let pinned = if pins.is_empty() { el() } else { pinned_list(s, t, &pins, pin_rows) };
-        let (notes, many) = notes(s, t);
+        let (notes, many) = notes(s, t, &branches);
         // Half each, unless the line between them has been dragged. There are always some days.
         let most = fit(room - 40.0 - 40.0 - 9.0 - 48.0 - 3.0 * ROW_H);
         let many = many.min(s.split.unwrap_or(fit(room * 0.5)).clamp(1, most));
@@ -299,7 +310,7 @@ fn sidebar(s: &App, t: &Theme, w: f32, h: f32) -> El {
                     tx.instant();
                 })
                 .on_double_press(|s: &mut App| s.set_split(None, true)))
-            .child(list(1, days(s, t), left))
+            .child(list(1, days(s, t, &branches), left))
             .child(el().grow(1.0))
             .child(el().w_full().padding(8.0).child(vault))
     })
@@ -351,8 +362,8 @@ fn entry_name(name: &str, faint: bool, open: bool, t: &Theme) -> El {
 }
 
 /// Folders, then the notes that aren't in one, each with the last one written in first. And how
-/// many rows that is.
-fn notes(s: &App, t: &Theme) -> (El, usize) {
+/// many rows that is. A note made from a page is under that page instead.
+fn notes(s: &App, t: &Theme, branches: &Branches) -> (El, usize) {
     let mut all: Vec<_> = s.journal.recent_notes().into_iter().map(|(path, note)| (path.clone(), note.name().to_owned())).collect();
     // One you've just started is there before there's anything in it.
     if let Page::Note(p) = &s.page
@@ -360,11 +371,7 @@ fn notes(s: &App, t: &Theme) -> (El, usize) {
     {
         all.insert(0, (p.clone(), s.name()));
     }
-    let note = |path: &std::path::Path, name: &str, inset: f32| {
-        let page = Page::Note(path.to_owned());
-        let shown = entry_name(name, name == journal::UNTITLED, s.page == page, t);
-        entry(format!("note-{}", path.display()), name.to_owned(), page.clone(), s, t).pl(8.0 + inset).drag_payload(page).drag_preview_label(name.to_owned()).child(shown)
-    };
+    let nested: HashSet<PathBuf> = branches.values().flatten().cloned().collect();
     let field = |n: &Naming| {
         row().w_full().h(32.0).px(8.0).gap(8.0).items_center().radius(4.0).fill(t.hover).child(icon(&icons::FOLDER, 16.0).color(t.muted))
             .child(text_input(&n.name, theme::ROW).key(NAMING).label("Folder name").single_line().grow(1.0).min_w(0.0).color(t.ink).caret_color(t.ink).caret_style(caret()).selection_color(t.selection)
@@ -391,7 +398,7 @@ fn notes(s: &App, t: &Theme) -> (El, usize) {
             continue;
         }
         let (name, closed) = (s.journal.folder_name(folder), s.is_closed(folder));
-        let inside: Vec<_> = all.iter().filter(|n| n.0.parent() == Some(folder)).collect();
+        let inside: Vec<_> = all.iter().filter(|n| n.0.parent() == Some(folder) && !nested.contains(&n.0)).collect();
         let on = On::Folder(folder.clone());
         let mut r = row().key(format!("folder-{}", folder.display())).role("button").label(name.clone()).expanded(!closed).w_full().h(32.0).px(8.0).gap(8.0).items_center().radius(4.0).motion(Spring::NONE).hover(t.hover).press(t.on).focusable(true).cursor(Cursor::Pointer);
         if s.menu.as_ref().is_some_and(|m| m.on == on) {
@@ -404,19 +411,43 @@ fn notes(s: &App, t: &Theme) -> (El, usize) {
             .child(text(inside.len().to_string()).font(theme::DATE).color(t.muted));
         list = list.child(drop_in(r, folder.clone(), s, t));
         if !closed {
-            rows += inside.len();
-            list = inside.into_iter().fold(list, |list, (path, name)| list.child(note(path, name, 24.0)));
+            for (path, name) in inside {
+                let mut under = vec![];
+                note_rows(s, t, branches, path, name, STEP, &mut under);
+                rows += under.len();
+                list = under.into_iter().fold(list, |list, row| list.child(row));
+            }
         }
     }
     let home = s.journal.notes_folder();
-    for (path, name) in all.iter().filter(|n| n.0.parent() == Some(&home)) {
-        rows += 1;
-        list = list.child(note(path, name, 0.0));
+    for (path, name) in all.iter().filter(|n| n.0.parent() == Some(&home) && !nested.contains(&n.0)) {
+        let mut under = vec![];
+        note_rows(s, t, branches, path, name, 0.0, &mut under);
+        rows += under.len();
+        list = under.into_iter().fold(list, |list, row| list.child(row));
     }
     (list, rows)
 }
 
-fn days(s: &App, t: &Theme) -> El {
+/// A note in the list, then the notes made from it, each a step further in.
+fn note_rows(s: &App, t: &Theme, branches: &Branches, path: &Path, name: &str, inset: f32, out: &mut Vec<El>) {
+    out.push(note_entry(path, name, inset, s, t));
+    if inset >= MOST_STEPS {
+        return;
+    }
+    for child in branches.get(&Page::Note(path.to_owned())).into_iter().flatten() {
+        let name = s.journal.notes.get(child).map_or(journal::UNTITLED, |n| n.name());
+        note_rows(s, t, branches, child, name, inset + STEP, out);
+    }
+}
+
+fn note_entry(path: &Path, name: &str, inset: f32, s: &App, t: &Theme) -> El {
+    let page = Page::Note(path.to_owned());
+    let shown = entry_name(name, name == journal::UNTITLED, s.page == page, t);
+    entry(format!("note-{}", path.display()), name.to_owned(), page.clone(), s, t).pl(8.0 + inset).drag_payload(page).drag_preview_label(name.to_owned()).child(shown)
+}
+
+fn days(s: &App, t: &Theme, branches: &Branches) -> El {
     let now = journal::today();
     let open = match s.page {
         Page::Day(d) => Some(d),
@@ -446,6 +477,15 @@ fn days(s: &App, t: &Theme) -> El {
             };
             group = group.child(entry(format!("day-{d}"), format!("{}. {title}", journal::long(d)), Page::Day(d), s, t)
                 .child(when).child(entry_name(if title.is_empty() { "Nothing yet" } else { title }, title.is_empty(), is_open, t)));
+            // Notes made from this day sit under it.
+            let mut under = vec![];
+            for child in branches.get(&Page::Day(d)).into_iter().flatten() {
+                let name = s.journal.notes.get(child).map_or(journal::UNTITLED, |n| n.name());
+                note_rows(s, t, branches, child, name, STEP, &mut under);
+            }
+            for row in under {
+                group = group.child(row);
+            }
         }
         list = list.child(group);
     }
@@ -537,7 +577,9 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
     let full_w = w.max(left + wide + layout::edge(w));
     let sheet_w = full_w.max(if s.is_sliding() { s.seen.get().1 + w } else { 0.0 });
     let h = if full_w > w { h - GUTTER } else { h };
-    let sheet_h = (top + tall + h * 0.4).max(h);
+    let backs = s.linking();
+    let foot = if backs.is_empty() { 0.0 } else { FOOT_GAP + backlinks_height(backs.len()) };
+    let sheet_h = (top + tall + foot + h * 0.4).max(h);
     let mut sheet = el().key("sheet").w(sheet_w).h(sheet_h).on_press_tx(|s: &mut App, tx| s.let_go(tx));
 
     // ---- head ----
@@ -618,6 +660,9 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
     if let Some(hint) = hint(s, t, w, &places, left, top) {
         sheet = sheet.child(hint);
     }
+    if !backs.is_empty() {
+        sheet = sheet.child(backlinks(s, t, &backs, widths.entry, left, top + tall + FOOT_GAP));
+    }
 
     let mut spot = el().key("spot").a11y_hidden().inert().absolute(0.0, 0.0).size(1.0, sheet_h);
     for &id in &order {
@@ -687,6 +732,34 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
         );
     }
     frame
+}
+
+/// Between the entry and what links to the page.
+const FOOT_GAP: f32 = 48.0;
+const BACKS_SHOWN: usize = 8;
+const BACK_ROW: f32 = 52.0;
+
+fn backlinks_height(n: usize) -> f32 {
+    let more = if n > BACKS_SHOWN { 28.0 } else { 0.0 };
+    36.0 + n.min(BACKS_SHOWN) as f32 * BACK_ROW + more
+}
+
+/// What links to this page, under its entry: each page that names it, and the line it's named in.
+fn backlinks(s: &App, t: &Theme, backs: &[Backlink], w: f32, x: f32, y: f32) -> El {
+    let mut list = col().key("backlinks").role("list").label("Linked from").absolute(x, y).w(w)
+        .child(el().w_full().h(1.0).mb(12.0).fill(t.line))
+        .child(text("LINKED FROM").font(theme::HEAD).color(t.muted).pb(4.0).inert());
+    for (n, b) in backs.iter().take(BACKS_SHOWN).enumerate() {
+        let page = b.page.clone();
+        list = list.child(col().key(format!("backlink-{n}")).role("link").label(b.name.clone()).w_full().px(8.0).py(6.0).radius(4.0).hover(t.hover).press(t.on).focusable(true)
+            .cursor(Cursor::Pointer).on_press_tx(move |s: &mut App, tx| s.go(page.clone(), tx))
+            .child(text(b.name.clone()).font(theme::LABEL).color(if s.page == b.page { t.ink } else { t.soft }).truncate())
+            .child(text(b.line.clone()).font(theme::SMALL).color(t.muted).truncate()));
+    }
+    if backs.len() > BACKS_SHOWN {
+        list = list.child(text(format!("and {} more", backs.len() - BACKS_SHOWN)).font(theme::SMALL).color(t.muted).px(8.0).py(6.0));
+    }
+    list
 }
 
 /// The field of dots behind the name of the day, from the very top of the window, so nothing
@@ -845,11 +918,15 @@ fn field(s: &App, t: &Theme, id: Id, w: f32) -> El {
                 }
             })
             .on_input_press(move |s: &mut App, press, tx| {
-                let url = press.glyph_offset().filter(|_| press.mods().cmd).and_then(|at| {
-                    let found = s.tree[id].body.marks().iter().find(|m| m.range().contains(&at) && m.mark.link_url().is_some())?;
-                    found.mark.link_url().map(str::to_owned)
-                });
-                url.is_some_and(|url| tx.open_url(&url).is_ok())
+                let Some(at) = press.glyph_offset().filter(|_| press.mods().cmd) else { return false };
+                let Some(found) = s.tree[id].body.marks().iter().find(|m| m.range().contains(&at) && m.mark.link_url().is_some()).cloned() else { return false };
+                if found.mark.link_url() == Some(format::WIKI) {
+                    let r = found.range();
+                    let title = s.tree[id].body.text[r.start + 2..r.end - 2].to_owned();
+                    s.open_name(&title, tx);
+                    return true;
+                }
+                found.mark.link_url().is_some_and(|url| tx.open_url(url).is_ok())
             });
         // A picture's link is hidden, and the picture drawn in its place, below the line.
         let input = match &picture {
@@ -991,6 +1068,8 @@ fn palette(s: &App, t: &Theme, w: f32, h: f32) -> El {
             Go::Block(Page::Note(p), ..) if s.journal.notes.get(p).is_some_and(|n| n.title.is_empty()) => (&icons::THOUGHT, "Note".into()),
             Go::Block(page, ..) => (&icons::THOUGHT, s.called(page)),
             Go::Run(c) => (&icons::RUN, shortcut(*c)),
+            Go::Link(name) if name.parse::<Date>().is_ok() => (&icons::DAY, name.clone()),
+            Go::Link(_) => (&icons::NOTE, "Link".into()),
         };
         // What was searched for stands out from what's around it.
         let label = offer.label.clone();
@@ -1019,8 +1098,8 @@ fn palette(s: &App, t: &Theme, w: f32, h: f32) -> El {
         .transition(Transition::scale(0.96).springs(theme::FADE)).modal_tx(true, |s: &mut App, tx| s.close_palette(tx))
         .child(row().w_full().h(52.0).px(16.0).gap(10.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line)
             .child(icon(&icons::SEARCH, 16.0).color(t.muted))
-            .child(text_input(&p.query, theme::TITLE.lh(20.0)).key("query").label("Search").single_line().grow(1.0).min_w(0.0).color(t.ink).caret_color(t.ink).caret_style(caret()).selection_color(t.selection)
-                .placeholder("Search your writing, or go to a day", t.muted).no_focus_ring().on_edit(|s: &mut App| s.query())
+            .child(text_input(&p.query, theme::TITLE.lh(20.0)).key("query").label(if p.link.is_some() { "Link" } else { "Search" }).single_line().grow(1.0).min_w(0.0).color(t.ink).caret_color(t.ink).caret_style(caret()).selection_color(t.selection)
+                .placeholder(if p.link.is_some() { "Link to a note or a day" } else { "Search your writing, or go to a day" }, t.muted).no_focus_ring().on_edit(|s: &mut App| s.query())
                 .on_input_change(|s: &mut App, tx| {
                     s.look();
                     tx.scroll_to_instant("offers", 0.0, 0.0);
@@ -1068,7 +1147,7 @@ fn sizes(s: &App, t: &Theme, zoom: f32, from: f32) -> El {
 fn keys(t: &Theme, w: f32, h: f32) -> El {
     let groups: [(&str, &[(&str, &str)]); 4] = [
         ("Writing", &[("Enter", "New line"), ("Tab", "A thought this led to"), ("{}Enter", "Another thought below this one, or the next paragraph"), ("{}Enter on an empty thought", "Step back out"), ("- and a space", "A list. Tab at the start of an item nests it"), ("[ ] and a space", "A box to tick, in a list or a thought"), ("{}Shift H", "Highlight")]),
-        ("Getting around", &[("Arrow keys", "Through the page, as it looks"), (if cfg!(target_os = "macos") { "Option and an arrow" } else { "Alt and an arrow" }, "From thought to thought"), ("Shift Tab", "Back to what this came from"), ("Esc", "Let go, and see everything")]),
+        ("Getting around", &[("Arrow keys", "Through the page, as it looks"), (if cfg!(target_os = "macos") { "Option and an arrow" } else { "Alt and an arrow" }, "From thought to thought"), ("Shift Tab", "Back to what this came from"), ("{}Click", "A [[link]] to the page it names"), ("Esc", "Let go, and see everything")]),
         ("Rearranging", &[(if cfg!(target_os = "macos") { "Option Shift and an arrow" } else { "Alt Shift and an arrow" }, "Move this, with everything it led to"), ("{}Shift Backspace", "Delete it"), ("{}Z", "Undo anything")]),
         ("Journal", &[("{}N", "New note"), ("{}K", "Search, or go to a day"), ("{}[   {}]", "Earlier or later day"), ("{}T", "Today"), ("{}E", "Hide or show thoughts"), ("{}.", "Fold or unfold long thoughts"), ("{}+   {}−", "Text size"), ("{}F", "Find in this page"), ("{}H", "Find and replace")]),
     ];

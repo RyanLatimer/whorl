@@ -58,6 +58,7 @@ Right-click the writing, or use Ctrl+K, to export the page as a PDF or as an HTM
 | Map button, or Ctrl+K then Map | A picture of where thoughts lead, for this page or the whole vault. Esc goes back |
 | Ctrl+F | Find in this page |
 | Ctrl+H | Find and replace |
+| [[ | Link to a note or day. Ctrl+click a link to open it |
 | Ctrl+[ and Ctrl+] | Earlier or later day |
 | Ctrl+T | Today |
 | Ctrl+E | Hide or show thoughts, leaving just the entry |
@@ -77,6 +78,8 @@ Pages keep their earlier versions, in a hidden `.history` folder in the vault. A
 ### Changes from outside
 
 Whorl looks at the folder every couple of seconds, so a file changed by sync or another editor shows up without a restart. A page with nothing unsaved is read again, and the caret stays where it was. If you have writing there that isn't saved, Whorl asks which version to keep. The other one is saved as a note in `Notes`, so nothing is lost. A page deleted outside stays on screen until you write again.
+
+Type `[[` and a title to link to a note or a day, and a page lists what links to it at the foot of its entry. Ctrl+K has “Turn this thought into a note”, which moves a thought and what it led to into a note of its own, indented under the page it came from.
 
 Search ignores case, accents and curly quotes, and forgives a typo when nothing else matches. Put quotes round words to find exactly those. It remembers what you chose for a search, for three weeks, in Whorl's own settings.
 
