@@ -19,6 +19,8 @@ const CHECK: &[u8] = b"whorl";
 const COST: [u32; 3] = [19 * 1024, 2, 1];
 const SALT: usize = 16;
 const NONCE: usize = 12;
+/// The tag every sealed thing ends with. Nothing shorter can be a seal at all.
+const TAG: usize = 16;
 const KEY: usize = 32;
 /// The fewest characters a passphrase can have.
 pub const SHORTEST: usize = 8;
@@ -89,7 +91,12 @@ impl Lock {
         let cost: [u32; 3] = cost.try_into().ok()?;
         let salt: [u8; SALT] = rest.get(..SALT)?.try_into().ok()?;
         let check = rest[SALT..].to_vec();
-        // A file that says a cost that can't be used is damaged, not a wrong passphrase.
+        // A file that says a cost that can't be used, or one nobody would honestly use — trying
+        // an unreasonable one would take the memory or the time it asks for — is damaged, not a
+        // wrong passphrase. And a check too short to be a seal isn't one.
+        if cost[0] > 256 * 1024 || cost[1] > 16 || cost[2] > 8 || check.len() < NONCE + TAG {
+            return None;
+        }
         Params::new(cost[0], cost[1], cost[2], Some(KEY)).ok()?;
         Some(Lock { cost, salt, check })
     }
@@ -159,6 +166,33 @@ mod tests {
         assert!(again.unlock("correct horse").is_some());
         assert!(again.unlock("correct horses").is_none());
         assert!(Lock::from_bytes(b"not a lock file").is_none());
+    }
+
+    #[test]
+    fn a_lock_file_that_asks_too_much_is_damaged() {
+        let (lock, _) = Lock::new("correct horse");
+        let mut bytes = lock.to_bytes();
+        // The cost the file asks for, inflated past anything honest: opening it must say no at
+        // once, not set out to use gigabytes.
+        bytes[LOCK.len()..LOCK.len() + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Lock::from_bytes(&bytes).is_none());
+        let mut bytes = lock.to_bytes();
+        bytes.truncate(bytes.len() - 20);
+        assert!(Lock::from_bytes(&bytes).is_none(), "a check too short to be a seal");
+        // One byte appended is a different check, and no passphrase opens it.
+        let mut bytes = lock.to_bytes();
+        bytes.push(0);
+        let again = Lock::from_bytes(&bytes).expect("it still reads as a lock");
+        assert!(again.unlock("correct horse").is_none());
+    }
+
+    #[test]
+    fn an_empty_page_seals_and_opens_and_kinds_do_not_cross() {
+        let (lock, key) = Lock::new("correct horse");
+        assert_eq!(key.open(&key.seal("")).as_deref(), Some(""));
+        // A lock file is not a sealed page, and a page cut in half is not either.
+        assert_eq!(key.open(&lock.to_bytes()), None);
+        assert_eq!(key.open(&key.seal("x")[..10]), None);
     }
 
     #[test]

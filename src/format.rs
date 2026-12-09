@@ -79,9 +79,18 @@ pub fn unlinked(text: &str) -> String {
     out
 }
 
-/// The titles of the `[[wikilinks]]` in `text`, as written.
+/// The titles of the `[[wikilinks]]` in `text`: what each link points at, without an alias or a
+/// heading after it, or the spaces around it. One parser for the editor, the journal's links and
+/// the map, so they can't disagree about what a link is.
 pub fn wiki_titles(text: &str) -> Vec<&str> {
-    wiki_spans(text).into_iter().map(|r| &text[r.start + 2..r.end - 2]).collect()
+    wiki_spans(text)
+        .into_iter()
+        .filter_map(|r| {
+            let inner = &text[r.start + 2..r.end - 2];
+            let title = inner.split(['|', '#']).next().unwrap_or_default().trim();
+            (!title.is_empty()).then_some(title)
+        })
+        .collect()
 }
 
 /// Where each `[[wikilink]]` in `text` is, left to right and never overlapping.
@@ -1235,6 +1244,16 @@ mod tests {
     fn repeated_ids_are_told_apart() {
         let ids: Vec<_> = parse("~~ a\n\n~~ a\n\n~~ a\n").into_iter().map(|s| s.id).collect();
         assert_eq!(ids, ["", "a", "a-2", "a-3"]);
+    }
+
+    #[test]
+    fn wikilink_titles_are_what_they_point_at() {
+        assert_eq!(wiki_titles("See [[Bakery]] and [[Walks|the walks]], [[Notes#Top]]."), ["Bakery", "Walks", "Notes"]);
+        // Empty ones and ones over a line break are not links; the spaces around a title aren't part of it.
+        assert_eq!(wiki_titles("[[]] [[broken\nlink]] [[ Spaced ]]"), ["Spaced"]);
+        assert!(wiki_titles("no links, [[only one bracket]").is_empty());
+        assert!(wiki_titles("[[|only an alias]]").is_empty());
+        assert_eq!(wiki_titles("[[a]] [[a]]"), ["a", "a"]);
     }
 
     #[test]

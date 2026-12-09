@@ -627,6 +627,19 @@ mod tests {
     }
 
     #[test]
+    fn occurrences_at_their_edges() {
+        assert!(occurrences("longer than the text", "short").is_empty());
+        assert!(occurrences("x", "").is_empty());
+        assert_eq!(occurrences("aa", "aaa").len(), 1);
+        // A needle that folds away to nothing is not a match anywhere.
+        assert!(occurrences("\u{301}", "cafe\u{301}").is_empty());
+        // At the very start there is nothing before to cut off, and no ellipsis.
+        let q = Query::new("cafe").unwrap();
+        let (line, _) = snippet(&q, "Cafe was shut", &(0..4), false);
+        assert_eq!(line, "Cafe was shut");
+    }
+
+    #[test]
     fn a_snippet_shows_the_match() {
         let text = format!("{}and the\nCafe\u{301} was shut", "é word ".repeat(40));
         let q = Query::new("cafe shut").unwrap();

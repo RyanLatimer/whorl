@@ -1,9 +1,13 @@
 //! Encryption and the lock, driven as a person drives them: the palette, the keys and the dialogs,
 //! with no window.
 
+mod shot;
+
+use shot::Shot as Window;
+
 use std::path::PathBuf;
 
-use rune::{Env, Key, KeyEvent, Mods, Runtime, prefs::Prefs};
+use rune::{Key, prefs::Prefs};
 use whorl::app::{App, Go, Page};
 use whorl::journal::{Journal, today};
 use whorl::seal::is_sealed;
@@ -11,41 +15,7 @@ use whorl::seal::is_sealed;
 const WORDS: &str = "Walked to work the long way today.\n";
 const PASS: &str = "correct horse";
 
-struct Window {
-    rt: Runtime<App>,
-    folder: PathBuf,
-}
-
-impl Drop for Window {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.folder);
-    }
-}
-
 impl Window {
-    /// A vault with `files` in it (paths relative to it, `TODAY` standing for today's date), opened
-    /// on today.
-    fn new(name: &str, files: &[(&str, &str)]) -> Window {
-        let folder = std::env::temp_dir().join(format!("whorl-lock-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
-        for (path, text) in files {
-            let path = folder.join(path.replace("TODAY", &today().to_string()));
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, text).unwrap();
-        }
-        let app = whorl::program(|| App::new(Prefs::memory(), PathBuf::from("/nowhere")));
-        let mut rt = app.headless_runtime((1400.0, 860.0), Env::new(true, 1.0));
-        rt.frame(0.0);
-        let f = folder.clone();
-        rt.update(move |s, tx| {
-            *s = App::new(Prefs::memory(), f);
-            s.page = Page::File("/nowhere/else".into());
-            s.go(Page::Day(today()), tx);
-        });
-        let mut w = Window { rt, folder };
-        w.settle();
-        w
-    }
 
     /// The vault again, as it is when the app starts up.
     fn reopen(&mut self) {
@@ -59,36 +29,6 @@ impl Window {
 
     fn today_file(&self) -> PathBuf {
         self.folder.join(format!("{}.whorl", today()))
-    }
-
-    fn settle(&mut self) {
-        for _ in 0..60 {
-            self.rt.frame(1.0 / 60.0);
-        }
-    }
-
-    fn key(&mut self, key: Key, mods: Mods) {
-        self.rt.key(KeyEvent { key, mods });
-        self.rt.frame(1.0 / 60.0);
-        self.rt.frame(1.0 / 60.0);
-    }
-
-    fn press(&mut self, key: Key) {
-        self.key(key, Mods::default());
-    }
-
-    fn ctrl(&mut self, c: char) {
-        self.key(Key::Command(c), Mods { cmd: true, ctrl: true, ..Mods::default() });
-    }
-
-    /// Types, with `\n` for Enter.
-    fn write(&mut self, words: &str) {
-        for c in words.chars() {
-            self.press(match c {
-                '\n' => Key::Enter,
-                c => Key::Text(c.into()),
-            });
-        }
     }
 
     /// Runs what the palette finds for `words`, which is its first offer.
@@ -116,7 +56,7 @@ impl Window {
 
 /// A vault with today's writing and a note, encrypted with `PASS` through the palette.
 fn encrypted_window(name: &str) -> Window {
-    let mut w = Window::new(name, &[("TODAY.whorl", WORDS), ("Notes/Bread.whorl", "# Bread\n\nFlour and water, slowly.\n")]);
+    let mut w = Window::vault(name, &[("TODAY.whorl", WORDS), ("Notes/Bread.whorl", "# Bread\n\nFlour and water, slowly.\n")]);
     w.command("encrypt");
     w.write(PASS);
     w.press(Key::Enter);
@@ -229,7 +169,7 @@ fn turning_encryption_off_writes_plain_pages_again() {
 
 #[test]
 fn a_passphrase_that_is_too_short_is_refused() {
-    let mut w = Window::new("short", &[("TODAY.whorl", WORDS)]);
+    let mut w = Window::vault("short", &[("TODAY.whorl", WORDS)]);
     w.command("encrypt");
     w.write("short");
     w.press(Key::Enter);
@@ -243,7 +183,7 @@ fn a_passphrase_that_is_too_short_is_refused() {
 
 #[test]
 fn a_passphrase_typed_differently_the_second_time_is_refused() {
-    let mut w = Window::new("mismatch", &[("TODAY.whorl", WORDS)]);
+    let mut w = Window::vault("mismatch", &[("TODAY.whorl", WORDS)]);
     w.command("encrypt");
     w.write(PASS);
     w.press(Key::Enter);
@@ -256,7 +196,7 @@ fn a_passphrase_typed_differently_the_second_time_is_refused() {
 
 #[test]
 fn a_change_that_cannot_start_leaves_every_page_as_it_was() {
-    let mut w = Window::new("blocked", &[("TODAY.whorl", WORDS), ("Notes/Bread.whorl", "# Bread\n")]);
+    let mut w = Window::vault("blocked", &[("TODAY.whorl", WORDS), ("Notes/Bread.whorl", "# Bread\n")]);
     // A folder where the lock file would be written stops the change before any page is touched.
     std::fs::create_dir_all(w.folder.join(".whorl-lock.converting")).unwrap();
     w.command("encrypt");
@@ -273,7 +213,7 @@ fn a_change_that_cannot_start_leaves_every_page_as_it_was() {
 
 #[test]
 fn a_page_that_cannot_be_read_stops_the_change_before_anything_moves() {
-    let w = Window::new("unreadable", &[("TODAY.whorl", WORDS), ("2026-01-02.whorl", "")]);
+    let w = Window::vault("unreadable", &[("TODAY.whorl", WORDS), ("2026-01-02.whorl", "")]);
     std::fs::write(w.folder.join("2026-01-03.whorl"), [0xff, 0xfe, 0x00]).unwrap();
     let mut journal = Journal::open(w.folder.clone());
     let err = journal.encrypt(PASS).unwrap_err();

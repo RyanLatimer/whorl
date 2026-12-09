@@ -9,6 +9,7 @@ use std::path::{Path as FsPath, PathBuf};
 use rune::Path;
 
 use crate::app::Go;
+use crate::format::wiki_titles;
 use crate::journal::{self, Journal, Page};
 use crate::search;
 use crate::tree::{Id, ROOT, Tree};
@@ -204,7 +205,7 @@ pub fn vault(journal: &Journal) -> Map {
     let mut hard: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut topics: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
     for (i, item) in items.iter().enumerate() {
-        for target in wikilinks(&item.text) {
+        for target in wiki_titles(&item.text) {
             match resolve(target) {
                 Some(j) if j != i => {
                     hard.insert((i.min(j), i.max(j)));
@@ -425,26 +426,6 @@ fn settle(widths: &[f32], springs: &[(usize, usize, f32)]) -> Vec<[f32; 2]> {
         }
     }
     at
-}
-
-/// The targets of the `[[wikilinks]]` in `text`. `[[Name|shown]]` and `[[Name#heading]]` name
-/// `Name`. A link that runs over a line break isn't one.
-pub fn wikilinks(text: &str) -> Vec<&str> {
-    let mut out = vec![];
-    let mut rest = text;
-    while let Some(start) = rest.find("[[") {
-        let after = &rest[start + 2..];
-        let Some(end) = after.find("]]") else { break };
-        let inner = &after[..end];
-        if !inner.contains('\n') {
-            let target = inner.split(['|', '#']).next().unwrap_or_default().trim();
-            if !target.is_empty() {
-                out.push(target);
-            }
-        }
-        rest = &after[end + 2..];
-    }
-    out
 }
 
 /// A line of a thought with its marks taken out, for a label. None when there are no words.

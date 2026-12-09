@@ -53,8 +53,8 @@ pub fn words_in(t: &Tree) -> usize {
     t.order().into_iter().map(|id| words(&t[id].body.text)).sum()
 }
 
-/// How many words are in some text. Only what's written counts: a dash or a number on its own
-/// doesn't.
+/// How many words are in some text. A token counts when it has a letter or a number in it, so
+/// a dash on its own doesn't.
 pub fn words(text: &str) -> usize {
     text.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).count()
 }
@@ -141,7 +141,10 @@ pub fn safe(title: &str) -> String {
     let plain: String = title.chars().map(|c| if c.is_control() || "/\\:*?\"<>|".contains(c) { ' ' } else { c }).collect();
     let short: String = plain.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
     let mut stem = short.trim_matches(['.', ' ']);
-    if stem.is_empty() || ["con", "prn", "aux", "nul"].contains(&stem.to_lowercase().as_str()) {
+    // Windows keeps these names for its devices, in any case and whatever follows a dot.
+    let head = stem.split('.').next().unwrap_or_default().to_lowercase();
+    let device = matches!(head.as_str(), "con" | "prn" | "aux" | "nul") || (1..=9).any(|n| head == format!("com{n}") || head == format!("lpt{n}"));
+    if stem.is_empty() || device {
         stem = UNTITLED;
     }
     stem.to_owned()
@@ -749,9 +752,11 @@ pub fn named(query: &str) -> Option<Date> {
         return None;
     }
     let number = (1..=12).find(|&m| Date::new(2000, m, 1).is_ok_and(|d| d.strftime("%B").to_string().to_lowercase().starts_with(month)))?;
-    let this = Date::new(year.unwrap_or(now.year()), number, day).ok()?;
-    // A bare date means the last one there was.
-    Some(if year.is_none() && this > now { Date::new(now.year() - 1, number, day).unwrap_or(this) } else { this })
+    if let Some(year) = year {
+        return Date::new(year, number, day).ok();
+    }
+    // A bare date means the last one there was, which for the 29th of February can be years back.
+    (0..=8).find_map(|back: i16| now.year().checked_sub(back).and_then(|y| Date::new(y, number, day).ok()).filter(|d| *d <= now))
 }
 
 /// Something that links to a page: the page, its name, and the line with the link in it.
@@ -775,9 +780,14 @@ fn rewrite_links(source: &str, key: &str, to: &str) -> Option<String> {
         out.push_str(&source[at..start]);
         match format::wiki_len(&source[start..]) {
             Some(len) => {
-                let title = &source[start + 2..start + len - 2];
-                if search::fold(title) == key {
-                    out.push_str(&format!("[[{to}]]"));
+                let inner = &source[start + 2..start + len - 2];
+                // An alias or a heading after the title stays, pointing at the new name.
+                let (target, rest) = match inner.find(['|', '#']) {
+                    Some(i) => (&inner[..i], &inner[i..]),
+                    None => (inner, ""),
+                };
+                if search::fold(target.trim()) == key {
+                    out.push_str(&format!("[[{to}{rest}]]"));
                     changed = true;
                 } else {
                     out.push_str(&source[start..start + len]);
@@ -913,5 +923,50 @@ mod tests {
         assert_eq!(j.beside(day(9), true), Some(day(3)));
         assert_eq!(j.beside(day(3), true), Some(now));
         assert_eq!(j.beside(now, true), None);
+    }
+
+    #[test]
+    fn windows_device_names_are_not_file_names() {
+        for title in ["con", "CON", "Con.txt", "prn", "aux", "nul", "com1", "COM9", "lpt1", "Lpt9", "con "] {
+            assert_eq!(safe(title), UNTITLED, "{title}");
+            assert_eq!(free(Path::new("/nowhere"), title, None).file_name().unwrap().to_str().unwrap(), "Untitled.whorl", "{title}");
+        }
+        // Only the whole first part is a device; these are ordinary names.
+        assert_eq!(safe("console"), "console");
+        assert_eq!(safe("com10"), "com10");
+        assert_eq!(safe("auxiliary"), "auxiliary");
+        assert_eq!(safe("conman"), "conman");
+    }
+
+    #[test]
+    fn a_bare_leap_day_means_the_last_one_there_was() {
+        let d = named("feb 29").expect("a leap day there was");
+        assert_eq!((d.month(), d.day()), (2, 29));
+        assert!(d <= today());
+        assert!(today().until(d).map_or(false, |s| s.get_days() <= 366 * 8));
+        // A year given is that year only, leap or not.
+        assert_eq!(named("feb 29, 2023"), None);
+        assert_eq!(named("feb 29, 2024").unwrap().to_string(), "2024-02-29");
+    }
+
+    #[test]
+    fn renaming_a_link_keeps_its_alias_and_heading() {
+        let key = search::fold("Old Lamp");
+        let of = |source: &str| rewrite_links(source, &key, "New Lamp");
+        assert_eq!(of("See [[Old Lamp]].").as_deref(), Some("See [[New Lamp]]."));
+        assert_eq!(of("See [[Old Lamp|the lamp]].").as_deref(), Some("See [[New Lamp|the lamp]]."));
+        assert_eq!(of("See [[Old Lamp#Top]].").as_deref(), Some("See [[New Lamp#Top]]."));
+        assert_eq!(of("See [[ Old Lamp ]].").as_deref(), Some("See [[New Lamp]]."));
+        assert_eq!(of("See [[Old Lampy]]."), None);
+        assert_eq!(of("See [[Other]]."), None);
+        assert_eq!(of("No links here."), None);
+        assert_eq!(of("[[broken"), None);
+    }
+
+    #[test]
+    fn words_are_what_has_a_letter_or_number_in_them() {
+        assert_eq!(words("one — two 42 ..."), 3);
+        assert_eq!(words("— * –"), 0);
+        assert_eq!(words(""), 0);
     }
 }

@@ -260,6 +260,30 @@ mod tests {
     }
 
     #[test]
+    fn thinning_keeps_the_newest_of_the_day_at_its_edge() {
+        let vault = scratch("prune-edge");
+        let page = vault.join("Notes/Bread.whorl");
+        let dir = vault.join(DIR).join("Notes/Bread.whorl");
+        std::fs::create_dir_all(&dir).unwrap();
+        let today = ZonedDateTime::now().date();
+        let at = |days: i64, hour: u32| format!("{} {hour:02}.00.00", today.checked_sub(days.days()).unwrap());
+        for name in [at(29, 8), at(29, 20), at(30, 8), at(30, 21), at(31, 8), at(31, 22), at(32, 8), at(32, 23)] {
+            std::fs::write(dir.join(format!("{name}.whorl")), name.as_str()).unwrap();
+        }
+        prune(&vault, &page);
+        let left: Vec<String> = list(&vault, &page).iter().map(|v| v.path.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        // The newest of each day through thirty days back, then the newest of the month: the
+        // thirty-second day survives only when its month is not the thirty-first's.
+        let mut want = vec![format!("{}.whorl", at(29, 20)), format!("{}.whorl", at(30, 21)), format!("{}.whorl", at(31, 22))];
+        let (d31, d32) = (today.checked_sub(31.days()).unwrap(), today.checked_sub(32.days()).unwrap());
+        if (d31.year(), d31.month()) != (d32.year(), d32.month()) {
+            want.push(format!("{}.whorl", at(32, 23)));
+        }
+        assert_eq!(left, want);
+        let _ = std::fs::remove_dir_all(vault);
+    }
+
+    #[test]
     fn a_page_keeps_a_version_when_it_changes_and_not_again_too_soon() {
         let vault = scratch("keep");
         let page = vault.join("Notes/Soup.whorl");

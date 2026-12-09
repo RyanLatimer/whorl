@@ -1,118 +1,24 @@
 //! The app driven as a person drives it: real presses and keys, through layout, with no window.
 
+mod shot;
+
+use shot::Shot as Window;
+use shot::read;
+
 use std::path::{Path, PathBuf};
 
-use rune::{Env, Key, KeyEvent, Mods, Runtime, prefs::Prefs};
-use whorl::app::{App, Page, block_key, field_key};
+use rune::{Key, KeyEvent, Mods};
+use whorl::app::{Page, block_key, field_key};
 use whorl::journal::today;
 use whorl::tree::Id;
 
-struct Window {
-    rt: Runtime<App>,
-    folder: PathBuf,
-}
-
-impl Drop for Window {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.folder);
-    }
-}
-
 impl Window {
-    /// A journal with `source` as today, or no journal at all.
-    fn new(name: &str, source: &str) -> Window {
-        Window::sized(name, source, (1400.0, 860.0))
-    }
-
-    fn sized(name: &str, source: &str, size: (f32, f32)) -> Window {
-        let folder = std::env::temp_dir().join(format!("whorl-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
-        if !source.is_empty() {
-            std::fs::create_dir_all(&folder).unwrap();
-            std::fs::write(folder.join(format!("{}.whorl", today())), source).unwrap();
-        }
-        let app = whorl::program(|| App::new(Prefs::memory(), PathBuf::from("/nowhere")));
-        let mut rt = app.headless_runtime(size, Env::new(true, 1.0));
-        rt.frame(0.0);
-        let f = folder.clone();
-        rt.update(move |s, tx| {
-            *s = App::new(Prefs::memory(), f);
-            s.page = Page::File("/nowhere/else".into());
-            s.go(Page::Day(today()), tx);
-        });
-        let mut w = Window { rt, folder };
-        w.settle();
-        w
-    }
-
-    fn file(&self) -> PathBuf {
-        self.folder.join(format!("{}.whorl", today()))
-    }
-
-    fn settle(&mut self) {
-        for _ in 0..60 {
-            self.rt.frame(1.0 / 60.0);
-        }
-    }
-
-    fn key(&mut self, key: Key, mods: Mods) {
-        self.rt.key(KeyEvent { key, mods });
-        self.rt.frame(1.0 / 60.0);
-        self.rt.frame(1.0 / 60.0);
-    }
-
-    fn press(&mut self, key: Key) {
-        self.key(key, Mods::default());
-    }
-
-    fn alt(&mut self, key: Key) {
-        self.key(key, Mods { alt: true, ..Mods::default() });
-    }
-
-    fn shift(&mut self, key: Key) {
-        self.key(key, Mods { shift: true, ..Mods::default() });
-    }
-
-    fn ctrl(&mut self, c: char) {
-        self.key(Key::Command(c), Mods { cmd: true, ctrl: true, ..Mods::default() });
-    }
-
-    /// Types, with `\n` for Enter, `\r` for Ctrl+Enter and `\t` for Tab.
-    fn write(&mut self, words: &str) {
-        for c in words.chars() {
-            if c == '\r' {
-                self.key(Key::Enter, Mods { cmd: true, ctrl: true, ..Mods::default() });
-                continue;
-            }
-            self.press(match c {
-                '\n' => Key::Enter,
-                '\t' => Key::Tab,
-                c => Key::Text(c.into()),
-            });
-        }
-    }
-
-    fn click(&mut self, key: &str) {
-        let (x, y) = self.rt.find(key).unwrap_or_else(|| panic!("nothing on the page is called {key}"));
-        self.rt.pointer_move(x, y);
-        self.rt.pointer_down(x, y);
-        self.rt.pointer_up(x, y);
-        self.settle();
-    }
 
     fn id(&self, starts: &str) -> Id {
         let t = &self.rt.state.tree;
         t.order().into_iter().find(|&id| t[id].body.text.starts_with(starts)).unwrap_or_else(|| panic!("no block starts with {starts}"))
     }
 
-    fn here(&self) -> &str {
-        self.rt.state.me.map_or("nowhere", |id| &self.rt.state.tree[id].body.text)
-    }
-
-    #[track_caller]
-    fn reads(&self, source: &str) {
-        assert_eq!(self.rt.state.tree.source(), source);
-    }
 }
 
 /// What the sidebar calls a note, with the path written as this system writes it.
@@ -120,13 +26,9 @@ fn note_key(path: &Path) -> String {
     format!("note-{}", path.components().collect::<PathBuf>().display())
 }
 
-fn read(path: &Path) -> String {
-    std::fs::read_to_string(path).unwrap_or_default()
-}
-
 #[test]
 fn one_point_sets_off_three_thoughts() {
-    let mut w = Window::new("three", "");
+    let mut w = Window::day("three", "");
     // Straight in, with no clicks, then back out to carry on with the entry.
     w.write("Walked to work.\tI think better moving\rIt was quiet\rThe bakery has gone\r\rThen it rained.");
     w.reads("Walked to work.\n\n- I think better moving\n- It was quiet\n- The bakery has gone\n\nThen it rained.\n");
@@ -134,14 +36,14 @@ fn one_point_sets_off_three_thoughts() {
 
 #[test]
 fn deeper_and_back_out() {
-    let mut w = Window::new("deeper", "");
+    let mut w = Window::day("deeper", "");
     w.write("a\tb\tc\tc2\r\r\rd\r\re");
     w.reads("a\n\n- b\n  - c\n    - c2\n- d\n\ne\n");
 }
 
 #[test]
 fn it_saves_itself_and_leaves_nothing_behind_when_empty() {
-    let mut w = Window::new("saves", "");
+    let mut w = Window::day("saves", "");
     w.settle();
     assert!(!w.folder.exists());
     w.write("hello");
@@ -156,7 +58,7 @@ fn it_saves_itself_and_leaves_nothing_behind_when_empty() {
 
 #[test]
 fn opening_today_leaves_you_ready_to_carry_on_without_changing_it() {
-    let mut w = Window::new("ready", "One.\n\n- a\n");
+    let mut w = Window::day("ready", "One.\n\n- a\n");
     assert_eq!(w.here(), "");
     assert_eq!(w.rt.state.tree.paragraphs().len(), 2);
     w.press(Key::Escape);
@@ -170,7 +72,7 @@ fn opening_today_leaves_you_ready_to_carry_on_without_changing_it() {
 
 #[test]
 fn undo_takes_back_anything() {
-    let mut w = Window::new("undo", "One.\n\n- a\n  - b\n- c\n");
+    let mut w = Window::day("undo", "One.\n\n- a\n  - b\n- c\n");
     let start = w.rt.state.tree.source();
     w.click(&block_key(w.id("a")));
     w.key(Key::Backspace, Mods { cmd: true, ctrl: true, shift: true, ..Mods::default() });
@@ -194,7 +96,7 @@ fn undo_takes_back_anything() {
 
 #[test]
 fn arrows_follow_the_page() {
-    let mut w = Window::new("arrows", "One.\n\n- a\n  - b\n- c\n\nTwo.\n\n- d\n");
+    let mut w = Window::day("arrows", "One.\n\n- a\n  - b\n- c\n\nTwo.\n\n- d\n");
     w.click(&field_key(w.id("One.")));
     w.press(Key::End);
     w.press(Key::Right);
@@ -217,7 +119,7 @@ fn arrows_follow_the_page() {
 
 #[test]
 fn enter_splits_and_backspace_joins() {
-    let mut w = Window::new("splits", "One two.\n\n- a b\n");
+    let mut w = Window::day("splits", "One two.\n\n- a b\n");
     w.click(&field_key(w.id("One")));
     w.press(Key::Home);
     for _ in 0..4 {
@@ -229,7 +131,7 @@ fn enter_splits_and_backspace_joins() {
     w.press(Key::Backspace);
     w.reads("One two.\n\n- a b\n");
     // And in plain writing, the next paragraph.
-    let mut w = Window::new("splits-plain", "One two.\n");
+    let mut w = Window::day("splits-plain", "One two.\n");
     w.click(&field_key(w.id("One")));
     w.press(Key::Home);
     for _ in 0..4 {
@@ -248,7 +150,7 @@ fn enter_splits_and_backspace_joins() {
 #[test]
 fn clicking_a_thought_opens_it_under_the_pointer() {
     let long = "word ".repeat(60);
-    let mut w = Window::new("opens", &format!("One.\n\n- a {long}\n- b {long}\n\nTwo.\n\n- c {long}\n"));
+    let mut w = Window::day("opens", &format!("One.\n\n- a {long}\n- b {long}\n\nTwo.\n\n- c {long}\n"));
     w.press(Key::Escape);
     w.settle();
     w.click(&block_key(w.id("a")));
@@ -264,14 +166,14 @@ fn clicking_a_thought_opens_it_under_the_pointer() {
 
 #[test]
 fn a_dash_starts_a_list() {
-    let mut w = Window::new("dash", "");
+    let mut w = Window::day("dash", "");
     // Tab nests an item before it has words, and branches after.
     w.write("One\n- a\n\tb\tthought\r\r");
     w.reads("One\n\n* a\n  * b\n\n- thought\n");
     w.write("- c\n\td\n\ne\n\nTwo");
     w.reads("One\n\n* a\n  * b\n\n- thought\n\n* c\n  * d\n* e\n\nTwo\n");
     // An empty item in the middle breaks the list around a paragraph.
-    let mut w = Window::new("dash-middle", "* a\n* b\n");
+    let mut w = Window::day("dash-middle", "* a\n* b\n");
     w.click(&field_key(w.id("a")));
     w.key(Key::Home, Mods { cmd: true, ctrl: true, ..Mods::default() });
     w.press(Key::End);
@@ -287,7 +189,7 @@ fn a_dash_starts_a_list() {
 
 #[test]
 fn backspace_on_a_first_item_keeps_the_caret() {
-    let mut w = Window::new("unlist", "* a\n* b\n");
+    let mut w = Window::day("unlist", "* a\n* b\n");
     w.click(&field_key(w.id("a")));
     w.key(Key::Home, Mods { cmd: true, ctrl: true, ..Mods::default() });
     w.press(Key::Up);
@@ -299,14 +201,14 @@ fn backspace_on_a_first_item_keeps_the_caret() {
 
 #[test]
 fn a_heading_ends_with_its_line() {
-    let mut w = Window::new("heading", "");
+    let mut w = Window::day("heading", "");
     w.write("## One\ntwo\n> three\nfour");
     w.reads("## One\n\ntwo\n\n> three\n\nfour\n");
 }
 
 #[test]
 fn search_goes_to_the_thought() {
-    let mut w = Window::new("search", "One.\n\n- a\n  - the bakery has gone\n");
+    let mut w = Window::day("search", "One.\n\n- a\n  - the bakery has gone\n");
     w.ctrl('k');
     w.write("gone bak");
     w.press(Key::Enter);
@@ -321,7 +223,7 @@ fn search_goes_to_the_thought() {
 
 #[test]
 fn days_turn_and_come_back() {
-    let mut w = Window::new("days", "Now.\n");
+    let mut w = Window::day("days", "Now.\n");
     let old = today().yesterday().unwrap().yesterday().unwrap();
     std::fs::write(w.folder.join(format!("{old}.whorl")), "Then.\n").unwrap();
     let f = w.folder.clone();
@@ -340,7 +242,7 @@ fn days_turn_and_come_back() {
 
 #[test]
 fn someone_elses_changes_are_never_written_over() {
-    let mut w = Window::new("theirs", "mine\n");
+    let mut w = Window::day("theirs", "mine\n");
     std::fs::write(w.file(), "theirs\n").unwrap();
     w.write("x");
     w.settle();
@@ -359,7 +261,7 @@ fn someone_elses_changes_are_never_written_over() {
 #[test]
 fn an_entry_stays_beside_its_thoughts_while_they_scroll_past() {
     let thoughts = "- a thought\n".repeat(60);
-    let mut w = Window::new("stays", &format!("One.\n\n{thoughts}\nTwo.\n"));
+    let mut w = Window::day("stays", &format!("One.\n\n{thoughts}\nTwo.\n"));
     w.press(Key::Escape);
     let one = block_key(w.id("One."));
     for (scroll, held) in [(0.0, false), (600.0, true), (1500.0, true)] {
@@ -372,7 +274,7 @@ fn an_entry_stays_beside_its_thoughts_while_they_scroll_past() {
 
 #[test]
 fn the_round_buttons_keep_out_of_the_way_of_typing() {
-    let mut w = Window::new("buttons", "One.\n\n- a\n");
+    let mut w = Window::day("buttons", "One.\n\n- a\n");
     let a = w.id("a");
     let button = format!("delete-{a}");
     w.click(&block_key(a));
@@ -409,7 +311,7 @@ fn every_size_works() {
 
 #[test]
 fn an_essay_is_one_centred_column_until_it_branches() {
-    let mut w = Window::new("essay", "");
+    let mut w = Window::day("essay", "");
     w.write("One.\nTwo.");
     w.settle();
     let at = |w: &Window, starts: &str| w.rt.presented(&block_key(w.id(starts))).unwrap().0;
@@ -435,7 +337,7 @@ fn an_essay_is_one_centred_column_until_it_branches() {
 
 #[test]
 fn the_caret_runs_through_an_essay() {
-    let mut w = Window::new("runs", "Hello there.\n\nHello again.\n");
+    let mut w = Window::day("runs", "Hello there.\n\nHello again.\n");
     w.click(&field_key(w.id("Hello there")));
     w.press(Key::Home);
     for _ in 0..5 {
@@ -458,7 +360,7 @@ fn the_caret_runs_through_an_essay() {
 
 #[test]
 fn a_note_has_a_title_and_a_file_named_after_it() {
-    let mut w = Window::new("note", "Now.\n");
+    let mut w = Window::day("note", "Now.\n");
     let notes = w.folder.join("Notes");
     w.ctrl('n');
     w.settle();
@@ -499,7 +401,7 @@ fn a_note_has_a_title_and_a_file_named_after_it() {
 
 #[test]
 fn undo_reaches_a_notes_title() {
-    let mut w = Window::new("title-undo", "");
+    let mut w = Window::day("title-undo", "");
     w.ctrl('n');
     w.settle();
     w.write("Bread\nFlour");
@@ -514,7 +416,7 @@ fn undo_reaches_a_notes_title() {
 
 #[test]
 fn a_deleted_note_can_be_brought_back() {
-    let mut w = Window::new("deleted", "");
+    let mut w = Window::day("deleted", "");
     w.ctrl('n');
     w.settle();
     w.write("Bread\nFlour");
@@ -529,7 +431,7 @@ fn a_deleted_note_can_be_brought_back() {
 
 #[test]
 fn enter_is_a_new_line_in_a_thought() {
-    let mut w = Window::new("lines", "");
+    let mut w = Window::day("lines", "");
     w.write("One\ta\nb\n- x\n\ty\n\n\nafter\r1. n\nm\r\rTwo");
     w.settle();
     let source = "One\n\n- a\\\n  b\n\n  * x\n    * y\n\n  after\n- 1. n\n  2. m\n\nTwo\n";
@@ -540,7 +442,7 @@ fn enter_is_a_new_line_in_a_thought() {
 
 #[test]
 fn a_paragraph_that_branched_keeps_its_lines_and_its_list() {
-    let mut w = Window::new("boxed", "One\n\n- a\n");
+    let mut w = Window::day("boxed", "One\n\n- a\n");
     w.click(&field_key(w.id("One")));
     w.press(Key::End);
     w.write("\n- x\ny");
@@ -555,7 +457,7 @@ fn a_paragraph_that_branched_keeps_its_lines_and_its_list() {
 
 #[test]
 fn alt_and_an_arrow_goes_from_thought_to_thought() {
-    let mut w = Window::new("hop", "One two.\n\n- a b\n  - c\n- d\n\nThree.\n");
+    let mut w = Window::day("hop", "One two.\n\n- a b\n  - c\n- d\n\nThree.\n");
     w.press(Key::Escape);
     for (key, to) in [(Key::Right, "One two."), (Key::Right, "a b"), (Key::Right, "c"), (Key::Right, "c"), (Key::Left, "a b"), (Key::Down, "d"), (Key::Up, "a b"), (Key::Left, "One two."), (Key::Down, "Three."), (Key::Down, "Three.")] {
         w.alt(key);
@@ -568,7 +470,7 @@ fn alt_and_an_arrow_goes_from_thought_to_thought() {
 /// The page slides along to a new column, and back when it goes, rather than jumping.
 #[test]
 fn the_page_slides_along() {
-    let mut w = Window::new("slides", "One.\n\n- a\n  - b\n");
+    let mut w = Window::day("slides", "One.\n\n- a\n  - b\n");
     w.click(&field_key(w.id("b")));
     let steps = |w: &mut Window| -> Vec<f32> {
         let mut last = w.rt.state.seen.get().1;
@@ -599,18 +501,11 @@ impl Window {
         note_key(&self.folder.join(format!("Notes/{title}.whorl")))
     }
 
-    fn right_click(&mut self, key: &str) {
-        let (x, y) = self.rt.find(key).unwrap_or_else(|| panic!("nothing on the page is called {key}"));
-        self.rt.pointer_move(x, y);
-        self.rt.secondary_down(x, y);
-        self.rt.secondary_up(x, y);
-        self.settle();
-    }
 }
 
 #[test]
 fn a_note_in_the_sidebar_has_a_menu() {
-    let mut w = Window::new("menu", "Now.\n");
+    let mut w = Window::day("menu", "Now.\n");
     let (bread, soup) = (w.note("Bread"), w.note("Soup"));
     // Deleting a note that isn't open leaves you where you are, and so does bringing it back.
     w.right_click(&bread);
@@ -645,7 +540,7 @@ fn a_note_in_the_sidebar_has_a_menu() {
 
 #[test]
 fn the_menu_opens_at_the_pointer_at_any_size() {
-    let mut w = Window::new("menu-zoom", "Now.\n");
+    let mut w = Window::day("menu-zoom", "Now.\n");
     let bread = w.note("Bread");
     w.rt.update(|s, _| s.set_zoom(1.3));
     w.settle();
@@ -657,7 +552,7 @@ fn the_menu_opens_at_the_pointer_at_any_size() {
 
 #[test]
 fn search_forgives_and_remembers() {
-    let mut w = Window::new("forgives", "We don’t go to the café.\n\n- Ice cream by the river\n\nThe bakery has gone.\n\nGoing home.\n");
+    let mut w = Window::day("forgives", "We don’t go to the café.\n\n- Ice cream by the river\n\nThe bakery has gone.\n\nGoing home.\n");
     let first = |w: &mut Window, query: &str| {
         w.ctrl('k');
         w.write(query);
@@ -686,7 +581,7 @@ fn search_forgives_and_remembers() {
 
 #[test]
 fn notes_go_in_folders() {
-    let mut w = Window::new("folders", "Now.\n");
+    let mut w = Window::day("folders", "Now.\n");
     let notes = w.folder.join("Notes");
     let bread = w.note("Bread");
     let soup = w.note("Soup");
@@ -757,7 +652,7 @@ fn notes_go_in_folders() {
 
 #[test]
 fn vaults_are_kept_apart() {
-    let mut w = Window::new("vaults", "Home.\n");
+    let mut w = Window::day("vaults", "Home.\n");
     let home = w.folder.clone();
     let work = home.join("Work vault");
     std::fs::create_dir_all(&work).unwrap();
@@ -783,7 +678,7 @@ fn vaults_are_kept_apart() {
 #[test]
 fn thoughts_can_be_hidden() {
     let source = "One.\n\n- a\n  - b\n    - c\n\nTwo.\n";
-    let mut w = Window::new("alone", source);
+    let mut w = Window::day("alone", source);
     let (one, c) = (w.id("One."), w.id("c"));
     w.rt.update(move |s, tx| s.focus(c, Some(0), tx));
     w.settle();
@@ -833,7 +728,7 @@ fn the_sidebar_never_cuts_a_name_in_two() {
 
 #[test]
 fn the_sidebar_can_be_resized() {
-    let mut w = Window::new("resize", "Now.\n");
+    let mut w = Window::day("resize", "Now.\n");
     for n in 0..9 {
         w.note(&format!("Note {n}"));
     }
@@ -860,7 +755,7 @@ fn the_sidebar_can_be_resized() {
 
 #[test]
 fn the_text_size_can_be_changed() {
-    let mut w = Window::new("sizes", "Now.\n");
+    let mut w = Window::day("sizes", "Now.\n");
     w.click("sizes");
     let at = w.rt.presented("bigger").unwrap().0;
     for _ in 0..4 {

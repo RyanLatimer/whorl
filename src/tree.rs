@@ -681,6 +681,21 @@ mod tests {
         assert_eq!(t.source(), "The lamp was lit.\n\n- Old lamp. It had nine keepers.\n\n  More.\n  - Deep.\n\nNext.\n\nNobody.\n");
     }
 
+    /// A file nested deeper than anyone writes by hand — from an editor or a sync — still opens,
+    /// measures and saves, without the stack giving out.
+    #[test]
+    fn a_very_deep_file_opens_and_saves() {
+        let depth = 2_000;
+        let mut source = String::from("One.\n");
+        for d in 0..depth {
+            source.push_str(&format!("{}- level {d}\n", "  ".repeat(d)));
+        }
+        let t = Tree::parse(&source);
+        assert_eq!(t.columns(), depth + 1);
+        let out = t.source();
+        assert_eq!(Tree::parse(&out).source(), out);
+    }
+
     /// Hand-typed or damaged files may be read oddly, but nothing is lost after the first save.
     #[test]
     fn any_file_settles_after_one_save() {
