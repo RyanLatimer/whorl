@@ -248,6 +248,8 @@ pub enum Command {
     Reveal,
     Find,
     Keys,
+    /// Words, days and streaks, with a year's days on a grid.
+    Stats,
     /// Looking for new versions, on or off.
     Updates,
     Restart,
@@ -335,6 +337,8 @@ pub struct App {
     pub locked_why: Option<&'static str>,
     /// When a key or the pointer last moved, for locking an encrypted vault that's been left.
     pub touched: f64,
+    /// The statistics panel, open at this year, when it is.
+    pub stats: Option<i16>,
     pub toast: Option<Toast>,
     pub dirty: bool,
     last: Snap,
@@ -431,6 +435,7 @@ impl App {
             unlock_wrong: false,
             locked_why: None,
             touched: 0.0,
+            stats: None,
             toast: None,
             dirty: false,
             history: History::default(),
@@ -2080,6 +2085,7 @@ impl App {
         self.save();
         self.keys = false;
         self.find = None;
+        self.stats = None;
         self.palette = Some(Palette { query: TextEdit::default(), at: 0, offers: vec![], link: None });
         self.look();
         tx.focus_when_shown("query", false);
@@ -2154,7 +2160,7 @@ impl App {
         if self.palette.as_ref().is_some_and(|p| p.link.is_some()) {
             return self.link_offers(typed);
         }
-        let mut commands = vec![Command::New, Command::Today, Command::NewFolder, Command::Folder, Command::Alone, Command::Fold, Command::Map, Command::VaultMap, Command::Sidebar, Command::Dark, Command::Spelling, Command::Bigger, Command::Smaller, Command::Find, Command::Keys, Command::Reveal, Command::Updates];
+        let mut commands = vec![Command::New, Command::Today, Command::NewFolder, Command::Folder, Command::Alone, Command::Fold, Command::Map, Command::VaultMap, Command::Sidebar, Command::Dark, Command::Spelling, Command::Bigger, Command::Smaller, Command::Find, Command::Stats, Command::Keys, Command::Reveal, Command::Updates];
         if self.update.is_some() {
             commands.insert(0, Command::Restart);
         }
@@ -3022,6 +3028,10 @@ impl App {
             }
             Command::Map => return self.open_map(map::Scope::Page, tx),
             Command::VaultMap => return self.open_map(map::Scope::Vault, tx),
+            Command::Stats => {
+                self.stats = Some(journal::today().year());
+                return;
+            }
             Command::Bigger => self.set_zoom(self.zoom + 0.1),
             Command::Smaller => self.set_zoom(self.zoom - 0.1),
             Command::Table => {
@@ -3144,6 +3154,7 @@ impl Command {
             Command::Reveal => "Show this page’s file",
             Command::Find => "Find in this page",
             Command::Keys => "Keyboard shortcuts",
+            Command::Stats => "Statistics",
             Command::Bigger => "Bigger text",
             Command::Smaller => "Smaller text",
             Command::Spelling if s.spelling => "Turn off spell check",
@@ -3181,6 +3192,7 @@ impl Command {
             Command::Reveal => &["reveal", "open in Finder", "Explorer"],
             Command::Find => &["search this page", "replace"],
             Command::Keys => &["help", "hotkeys"],
+            Command::Stats => &["streaks", "words", "heatmap", "count", "numbers"],
             Command::Bigger | Command::Smaller => &["zoom", "size", "font size", "scale", "make everything"],
             Command::Updates => &["upgrade", "version"],
             Command::Spelling => &["spelling", "typos", "misspelt", "dictionary"],
@@ -3433,6 +3445,10 @@ pub fn shortcut(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.keys = false;
             true
         }
+        Key::Escape if s.stats.is_some() => {
+            s.stats = None;
+            true
+        }
         Key::Escape if s.toast.is_some() => {
             s.toast = None;
             true
@@ -3450,7 +3466,7 @@ pub fn shortcut(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.hop(&ev.key, tx);
             true
         }
-        _ if m.cmd || m.alt || m.ctrl || m.logo || s.keys || s.map.is_some() || tx.focused().is_some() => false,
+        _ if m.cmd || m.alt || m.ctrl || m.logo || s.keys || s.map.is_some() || s.stats.is_some() || tx.focused().is_some() => false,
         // With the caret nowhere, start writing and the words land at the end of the entry.
         Key::Enter => {
             s.carry_on(tx);

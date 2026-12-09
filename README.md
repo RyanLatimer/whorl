@@ -77,6 +77,7 @@ Right-click the writing, or use Ctrl+K, to export the page as a PDF or as an HTM
 | Ctrl+/ | All the shortcuts |
 
 Spell check runs as you write. Turn it off or on from Ctrl+K, or from the right-click menu in a field, and Whorl remembers.
+Statistics (Ctrl+K, or the button at the foot of the sidebar) counts words and days, shows your current and longest streaks, and a year of days on a grid, each shaded by its words. Press a square to open that day.
 
 Drag the edge of the sidebar, or the line between notes and days, to resize them. Double-click to put them back.
 

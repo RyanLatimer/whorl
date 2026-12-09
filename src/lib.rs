@@ -15,6 +15,7 @@ pub mod pdf;
 pub mod search;
 pub mod task;
 pub mod seal;
+pub mod stats;
 pub mod theme;
 pub mod tree;
 pub mod typing;
