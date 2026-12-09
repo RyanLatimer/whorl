@@ -118,6 +118,13 @@ impl Tree {
         out
     }
 
+    /// Only the paragraphs, with nothing that came from them.
+    pub fn trunk(&self) -> Tree {
+        let nodes = self.nodes.iter().filter(|(id, n)| **id == ROOT || n.parent == ROOT);
+        let alone = |(&id, n): (&Id, &Node)| (id, Node { kids: if id == ROOT { n.kids.clone() } else { vec![] }, ..n.clone() });
+        Tree { nodes: nodes.map(alone).collect(), next: self.next }
+    }
+
     /// How many columns the page takes: one for an entry that hasn't branched.
     pub fn columns(&self) -> usize {
         fn deepest(t: &Tree, id: Id) -> usize {
@@ -405,7 +412,7 @@ impl Tree {
             if !out.is_empty() {
                 out.push_str("\n\n");
             }
-            out.push_str(&block(&self[p].body));
+            out.push_str(&whole(format::write_entry(&self[p].body)));
             for (i, &k) in thoughts.iter().enumerate() {
                 out.push_str(if i == 0 { "\n\n" } else { "\n" });
                 self.write_thought(k, 0, &mut out);
@@ -423,7 +430,7 @@ impl Tree {
 
     fn write_thought(&self, id: Id, depth: usize, out: &mut String) {
         let pad = "  ".repeat(depth);
-        for (i, line) in block(&self[id].body).split('\n').enumerate() {
+        for (i, line) in whole(format::write_body(&self[id].body)).split('\n').enumerate() {
             match (i, line.is_empty()) {
                 (0, _) => out.push_str(&format!("{pad}- {line}")),
                 (_, true) => out.push('\n'),
@@ -492,16 +499,18 @@ pub fn is_strands(source: &str) -> bool {
     source.lines().any(|l| l.starts_with("~~ ") && !l[3..].contains("~~"))
 }
 
-fn block(body: &TextEdit) -> String {
-    let s = format::write_body(body);
+/// A block that's empty still has to be something for what came from it to be under.
+fn whole(s: String) -> String {
     if s.is_empty() { "\\".into() } else { s }
 }
 
-/// The first line break that starts a new paragraph, not a line of the same one.
+/// The first line break that starts a new paragraph, not a line of the same one or a list it
+/// introduces.
 fn hard_break(body: &TextEdit) -> Option<usize> {
     let lines = body.paragraphs();
     let whole = |a: Block, b: Block| (a.is_list() && b.is_list()) || (matches!(a, Block::Code | Block::Quote) && a.same_kind(b));
-    lines.windows(2).find(|w| !w[1].soft_break && !whole(w[0].block, w[1].block)).map(|w| w[0].range.end)
+    let intro = |w: &[rune::ParagraphInfo]| w[0].block == Block::Paragraph && w[1].block.is_list() && !body.text[w[0].range.clone()].trim().is_empty();
+    lines.windows(2).find(|w| !w[1].soft_break && !whole(w[0].block, w[1].block) && !intro(w)).map(|w| w[0].range.end)
 }
 
 /// `range` of some rich text, as its own.

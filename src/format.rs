@@ -258,6 +258,15 @@ fn block_of(line: &str) -> (Block, &str) {
 }
 
 pub fn write_body(edit: &TextEdit) -> String {
+    write_lines(edit, false)
+}
+
+/// A paragraph of the entry. With no blank line between them, its list is part of it.
+pub fn write_entry(edit: &TextEdit) -> String {
+    write_lines(edit, true)
+}
+
+fn write_lines(edit: &TextEdit, entry: bool) -> String {
     let mut lines = edit.paragraphs();
     // Blank lines left hanging at the end of a paragraph have nothing to hold them in the file.
     let mut i = lines.len();
@@ -289,7 +298,8 @@ pub fn write_body(edit: &TextEdit) -> String {
         let prev = i.checked_sub(1).map(|p| &lines[p]);
         let soft = line.soft_break && line.block != Block::Code;
         if let Some(prev) = prev {
-            let tight = (line.block.is_list() && prev.block.is_list()) || (line.block == Block::Code && prev.block == Block::Code);
+            let intro = entry && prev.block == Block::Paragraph && !edit.text[prev.range.clone()].trim().is_empty();
+            let tight = (line.block.is_list() && (prev.block.is_list() || intro)) || (line.block == Block::Code && prev.block == Block::Code);
             out.push_str(if soft { "\\\n" } else if tight { "\n" } else { "\n\n" });
         }
         match line.block {

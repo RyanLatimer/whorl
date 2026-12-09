@@ -6,6 +6,7 @@ pub mod format;
 pub mod icons;
 pub mod journal;
 pub mod layout;
+pub mod search;
 pub mod theme;
 pub mod tree;
 pub mod typing;
@@ -26,6 +27,8 @@ pub fn program(init: fn() -> App) -> rune::App<App> {
     #[cfg(windows)]
     rune::set_app_icon_resource(1);
     let app = rune::App::new(spec);
+    // The window's own buttons sit level with the ones in the bar.
+    let app = if cfg!(target_os = "macos") { app.titlebar(rune::Titlebar::new(view::BAR_H)) } else { app };
     let handle = app.handle();
     app.color_scheme(rune::ColorScheme::System)
         .on_key_capture(app::shortcut)

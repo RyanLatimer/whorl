@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 jiff = "1"
 rune = { git = "https://github.com/anomalyco/rune", rev = "50511c7279a7ce58bd5b6e2b58e57f63f6f06b84", default-features = false, features = ["native-file-dialog", "accessibility", "dbus", "hunspell", "metal-backend", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "x11"] }
+unicode-normalization = "0.1.26"
 
 # The icon on the Windows program.
 [target.'cfg(windows)'.build-dependencies]

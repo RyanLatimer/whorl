@@ -76,13 +76,17 @@ pub fn left(view: f32, columns: usize) -> f32 {
 }
 
 /// How far along a page `view` wide, showing from `x`, has to slide for a block `depth` deep to
-/// show with the column after it. Not so far that the block itself starts to leave.
-pub fn along(view: f32, columns: usize, x: f32, depth: usize) -> Option<f32> {
+/// show, with the column after it if it `led` to something. Not so far that the block itself
+/// starts to leave.
+pub fn along(view: f32, columns: usize, x: f32, depth: usize, led: bool) -> Option<f32> {
     let w = Widths::of(view, columns);
     let start = left(view, columns) + if depth == 0 { 0.0 } else { w.entry + GAP_X + (depth - 1) as f32 * (w.thought + GAP_X) };
-    let end = start + if depth == 0 { w.entry } else { w.thought } + GAP_X + w.thought + edge(view);
-    let to = (end - view).min(start - edge(view)).max(0.0);
-    (to > x + 1.0).then_some(to)
+    let end = start + if depth == 0 { w.entry } else { w.thought } + if led { GAP_X + w.thought } else { 0.0 } + edge(view);
+    let most = if depth == 0 { 0.0 } else { start - edge(view) };
+    // The page only goes as far as its last column.
+    let last = left(view, columns) + w.entry + columns.saturating_sub(1) as f32 * (GAP_X + w.thought) + edge(view) - view;
+    let to = x.max(end - view).min(most).min(last).max(0.0);
+    ((to - x).abs() > 1.0).then_some(to)
 }
 
 /// Whether a block `depth` deep only shows once its entry has slid off the side.
@@ -253,7 +257,7 @@ mod tests {
                 assert!(columns == 1 || x + w.entry + GAP_X <= view + 1.0, "{view}");
                 // Wide enough for three columns, opening a thought never slides the entry away.
                 if view >= 1060.0 {
-                    assert_eq!(along(view, columns, 0.0, 1).filter(|_| columns > 2), None, "{view}");
+                    assert_eq!(along(view, columns, 0.0, 1, true).filter(|_| columns > 2), None, "{view}");
                 }
             }
         }

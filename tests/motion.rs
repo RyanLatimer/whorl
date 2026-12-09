@@ -65,19 +65,30 @@ fn open_b(rt: &mut rune::Runtime<App>) {
     Run::tap(rt, &block_key(3));
 }
 
+/// Three columns, so the next one is off the side of the page.
+fn deep(rt: &mut rune::Runtime<App>) {
+    Run::tap(rt, &block_key(4));
+}
+
 #[test]
 fn nothing_jumps() {
     record("open", |_| {}, open_b);
     record("close", open_b, |rt| key(rt, Key::Escape, Mods::default()));
     record("another", open_b, |rt| Run::tap(rt, &block_key(2)));
-    record("beside", open_b, |rt| key(rt, Key::Enter, Mods::default()));
+    record("beside", open_b, |rt| key(rt, Key::Enter, Mods { cmd: true, ctrl: true, ..Mods::default() }));
+    record("line", open_b, |rt| key(rt, Key::Enter, Mods::default()));
+    record("hop", open_b, |rt| key(rt, Key::Right, Mods { alt: true, ..Mods::default() }));
+    record("slide", deep, |rt| key(rt, Key::Tab, Mods::default()));
+    record("slide-back", |rt| { deep(rt); for _ in 0..120 { rt.frame(1.0 / 120.0); } key(rt, Key::Tab, Mods::default()) }, |rt| key(rt, Key::Backspace, Mods::default()));
     record("led", open_b, |rt| key(rt, Key::Tab, Mods::default()));
     record("new-column", |rt| Run::tap(rt, &block_key(4)), |rt| key(rt, Key::Tab, Mods::default()));
     record("branch", open_essay, |rt| key(rt, Key::Tab, Mods::default()));
     record("new-note", |_| {}, |rt| Run::tap(rt, "new-note"));
-    record("move", open_b, |rt| key(rt, Key::Up, Mods { alt: true, ..Mods::default() }));
+    record("move", open_b, |rt| key(rt, Key::Up, Mods { alt: true, shift: true, ..Mods::default() }));
     record("delete", open_b, |rt| Run::tap(rt, "delete-3"));
     record("unfold", |_| {}, |rt| Run::tap(rt, "fold"));
+    record("alone", |_| {}, |rt| Run::tap(rt, "alone"));
+    record("alone-back", |rt| Run::tap(rt, "alone"), |rt| Run::tap(rt, "alone"));
     record("sidebar", |_| {}, |rt| Run::tap(rt, "sidebar"));
     record("sidebar-back", |rt| Run::tap(rt, "sidebar"), |rt| Run::tap(rt, "sidebar"));
     record("day", |_| {}, |rt| Run::tap(rt, "older"));

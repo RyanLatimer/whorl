@@ -2,14 +2,14 @@
 
 use jiff::civil::Date;
 use rune::{
-    Block, CaretStyle, Color, Cursor, Cx, Edge, El, HelpLook, Icon, RichStyle, ScrollSpec, Spring, Transition, Tx, col, edit_access, el, icon, row, text, text_input,
+    Block, CaretStyle, Color, Cursor, Cx, Edge, El, HelpLook, Icon, RichStyle, ScrollSpec, Span, Spring, Transition, Tx, col, edit_access, el, icon, row, text, text_input,
 };
 
-use crate::app::{Act, App, Command, Go, Page, TITLE, block_key, field_key};
+use crate::app::{Act, App, Command, Go, Item, NAMING, Naming, On, Page, TITLE, block_key, field_key, here_key, vault_name};
 use crate::{icons, journal};
 use crate::layout::{self, ENTRY_PAD, GAP_X, MID, RAIL, SIDE, THOUGHT_PAD, Widths};
 use crate::theme::{self, Theme};
-use crate::tree::{Id, ROOT};
+use crate::tree::{Id, ROOT, Tree};
 
 pub const FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/Geist.ttf"),
@@ -18,8 +18,8 @@ pub const FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/GeistPixel-Circle.ttf"),
 ];
 
-const BAR_H: f32 = 48.0;
-const SIDE_W: f32 = 248.0;
+pub const BAR_H: f32 = 48.0;
+const SIDE_W: f32 = 264.0;
 /// Below this the sidebar would leave too little room to write beside it.
 const SIDE_MIN: f32 = 900.0;
 /// The name of the page goes here, over a field of dots, and scrolls away with it.
@@ -40,6 +40,9 @@ const MOD: &str = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl " };
 
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     cx.zoom(s.zoom);
+    if cfg!(target_os = "macos") {
+        cx.titlebar_height(BAR_H * s.zoom);
+    }
     let t = Theme::new(s.dark.unwrap_or(cx.system_dark()));
     s.drawn_dark.set(t.dark);
     cx.foreground(t.ink);
@@ -65,6 +68,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if s.keys {
         root = root.child(keys(&t, w, h));
+    }
+    if let Some(menu) = menu(s, &t, w, h) {
+        root = root.child(menu);
     }
     let bars = s.bars.clone();
     let left = if side { SIDE_W } else { 0.0 };
@@ -134,7 +140,7 @@ fn bar(s: &App, cx: &Cx<App>, t: &Theme, w: f32) -> El {
     left = left.child(text(s.name()).key("name").font(theme::NAME).color(t.ink).ml(8.0).truncate().live_opacity(s.named.smooth(theme::MOVE)));
     // How you got here, once the start of the chain is off the side of the page.
     let view = if s.sidebar && w >= SIDE_MIN { w - SIDE_W } else { w } - GUTTER;
-    if let Some(me) = s.me.filter(|&me| s.tree.has(me) && w >= 900.0 && layout::far(view, s.tree.columns(), s.tree.chain(me).len() - 1)) {
+    if let Some(me) = s.me.filter(|&me| s.tree.has(me) && w >= 900.0 && layout::far(view, s.shown().columns(), s.tree.chain(me).len() - 1)) {
         let chain = s.tree.chain(me);
         let mut line = row().key("chain").items_center().ml(16.0).shrink().min_w(0.0).animated_changes().transition(Transition::opacity().springs(theme::FADE));
         for (n, &id) in chain[..chain.len() - 1].iter().enumerate() {
@@ -152,38 +158,76 @@ fn bar(s: &App, cx: &Cx<App>, t: &Theme, w: f32) -> El {
         right = right.child(tool("delete-note", "Delete this note", "", &icons::TRASH, false, t, |s, tx| s.run(Command::Delete, tx)));
     }
     let right = right
+        .child(off(tool("alone", Command::Alone.label(s), &format!("{MOD}E"), if s.alone { &icons::ALONE } else { &icons::BRANCHED }, s.alone, t, |s, tx| s.run(Command::Alone, tx)), s.tree.columns() > 1))
         .child(tool("fold", Command::Fold.label(s), &format!("{MOD}."), if s.fold { &icons::FOLD } else { &icons::FULL }, !s.fold, t,
             |s, tx| s.run(Command::Fold, tx)))
         .child(tool("search", "Search and commands", &format!("{MOD}K"), &icons::SEARCH, false, t, |s, tx| s.open_palette(tx)))
         .child(tool("keys", "Keyboard shortcuts", &format!("{MOD}/"), &icons::KEYS, s.keys, t, |s, tx| s.run(Command::Keys, tx)));
-    row().key("bar").w_full().h(BAR_H).pr(8.0).window_drag().gap(12.0).items_center().fill(t.side).border_sides([0.0, 0.0, 1.0, 0.0], t.line).child(left).child(right)
+    row().key("bar").w_full().h(BAR_H).pr(8.0).window_drag().gap(12.0).items_center().fill(t.side).child(left).child(right)
 }
 
 // ---- sidebar ----
 
 /// Notes over days. Each scrolls by itself, so however many there are of one, the other is there.
+/// Names are the loudest thing in it, and the page you're on is the loudest name.
 fn sidebar(s: &App, t: &Theme, h: f32) -> El {
     let now = journal::today();
-    let version = (s.listed, t.dark, h.to_bits(), s.turned, s.path(), now.to_string());
+    let menu = s.menu.as_ref().map(|m| format!("{:?}", m.on));
+    let naming = s.naming.as_ref().map(|n| &n.name);
+    let version = (s.listed, t.dark, h.to_bits(), s.turned, s.path(), now.to_string(), menu, naming, s.over.clone());
     rune::memo("sidebar-list", version, || {
-        let list = |key: &str, inner: El| col().key(key.to_owned()).w_full().min_h(0.0).shrink().scroll(ScrollSpec { stick_bottom: false }).child(inner);
-        let add = press("new-note", "New note", t, |s, tx| s.run(Command::New, tx)).size(28.0, 28.0).help(format!("New note   {MOD}N")).child(icon(&icons::PLUS, 16.0).color(t.muted));
-        let name = |name: &str| text(name.to_owned()).font(theme::TITLE).color(t.ink).grow(1.0);
-        col().role("navigation").label("Notes and days").w(SIDE_W).h_full().fill(t.side).border_sides([0.0, 1.0, 0.0, 0.0], t.line)
+        let list = |key: &str, inner: El| col().key(key.to_owned()).w_full().min_h(0.0).shrink().scroll(ScrollSpec { stick_bottom: false }).scroll_edge_fade(16.0).scroll_margin(32.0).child(inner);
+        let add = |key: &str, label: &str, keys: String, i: &'static Icon, f: fn(&mut App, &mut Tx)| press(key, label, t, f).size(28.0, 28.0).help(format!("{label}{keys}")).child(icon(i, 16.0).color(t.muted));
+        let home = s.journal.notes_folder();
+        let top = row().w_full().h(40.0).pl(16.0).pr(8.0).items_center().child(text("Notes").font(theme::GROUP).color(t.muted).grow(1.0))
+            .child(add("new-folder", "New folder", String::new(), &icons::NEW_FOLDER, |s, tx| s.run(Command::NewFolder, tx)))
+            .child(add("new-note", "New note", format!("   {MOD}N"), &icons::PLUS, |s, tx| s.new_note(&s.journal.notes_folder(), tx)));
+        let vault = row().key("vault").role("button").label(format!("Vault: {}", vault_name(&s.journal.folder))).w_full().h(32.0).px(8.0).gap(8.0).items_center().radius(4.0).motion(Spring::NONE).hover(t.hover).press(t.on).focusable(true)
+            .preserve_focus_on_press(true).cursor(Cursor::Pointer).help(s.journal.folder.display().to_string()).on_press_tx(move |s: &mut App, tx| s.open_menu(On::Vaults, 8.0, BAR_H + h - 48.0, tx))
+            .child(icon(&icons::VAULT, 16.0).color(t.muted)).child(text(vault_name(&s.journal.folder)).font(theme::LABEL).color(t.soft).truncate().grow(1.0).min_w(0.0)).child(icon(&icons::CHOOSE, 12.0).color(t.muted));
+        col().role("navigation").label("Notes and days").w(SIDE_W).h_full().fill(t.side)
             .transition(Transition::move_edge(Edge::Leading).fade_last(0.01).springs(theme::MOVES))
-            .child(row().w_full().h(44.0).pl(16.0).pr(8.0).items_center().child(name("Notes")).child(add))
-            .child(list("notes", notes(s, t)).max_h(h * 0.4))
-            .child(row().w_full().h(44.0).mt(12.0).px(16.0).items_center().border_sides([1.0, 0.0, 0.0, 0.0], t.line).child(name("Days")))
+            .child(drop_in(top, home, s, t))
+            .child(list("notes", notes(s, t)).max_h(h * 0.5))
+            .child(el().w_full().px(16.0).pt(4.0).child(el().w_full().h(1.0).fill(t.line)))
             .child(list("days", days(s, t)).grow(1.0))
+            .child(el().w_full().padding(8.0).child(vault))
+            // Up at the bar it's faint, so nothing is boxed in.
+            .child(el().a11y_hidden().inert().pin(None, Some(0.0), Some(0.0), Some(0.0)).w(1.0).clip_fade(0.0, 64.0, 0.0, 0.0).child(el().w(1.0).h(h).fill(t.line)))
     })
+}
+
+/// A note dragged on to this goes in `folder`.
+fn drop_in(e: El, folder: std::path::PathBuf, s: &App, t: &Theme) -> El {
+    let e = if s.over.as_ref() == Some(&folder) { e.fill(t.on) } else { e };
+    let over = folder.clone();
+    e.on_payload_hover(move |s: &mut App, hover, _| match hover.phase() {
+        rune::PayloadHoverPhase::Leave => s.over = s.over.take().filter(|o| *o != over),
+        _ => s.over = Some(over.clone()),
+    })
+    .on_payload_drop_as(move |s: &mut App, page: &Page, _, _| s.move_note(page.clone(), &folder))
 }
 
 fn entry(key: String, label: String, page: Page, s: &App, t: &Theme) -> El {
     let r = row().key(key).role("link").label(label).w_full().h(32.0).px(8.0).gap(8.0).items_center().radius(4.0).motion(Spring::NONE).hover(t.hover).press(t.on).focusable(true).cursor(Cursor::Pointer);
-    let r = if s.page == page { r.fill(t.on) } else { r };
-    r.on_press_tx(move |s: &mut App, tx| s.go(page.clone(), tx))
+    let on = On::Page(page.clone());
+    let r = if s.page == page {
+        r.fill(t.on)
+    } else if s.menu.as_ref().is_some_and(|m| m.on == on) {
+        r.fill(t.hover)
+    } else {
+        r
+    };
+    r.on_press_tx(move |s: &mut App, tx| s.go(page.clone(), tx)).on_secondary_press(move |s: &mut App, at, tx| s.open_menu(on.clone(), at.x, at.y, tx))
 }
 
+/// What a page in the list is called.
+fn entry_name(name: &str, faint: bool, open: bool, t: &Theme) -> El {
+    let color = if faint { t.muted } else if open { t.ink } else { t.soft };
+    text(name.to_owned()).font(if open { theme::HERE } else { theme::ROW }).color(color).truncate().grow(1.0).min_w(0.0)
+}
+
+/// Folders, then the notes that aren't in one, each with the last one written in first.
 fn notes(s: &App, t: &Theme) -> El {
     let mut all: Vec<_> = s.journal.recent_notes().into_iter().map(|(path, note)| (path.clone(), note.name().to_owned())).collect();
     // One you've just started is there before there's anything in it.
@@ -192,15 +236,52 @@ fn notes(s: &App, t: &Theme) -> El {
     {
         all.insert(0, (p.clone(), s.name()));
     }
+    let note = |path: &std::path::Path, name: &str, inset: f32| {
+        let page = Page::Note(path.to_owned());
+        let shown = entry_name(name, name == journal::UNTITLED, s.page == page, t);
+        entry(format!("note-{}", path.display()), name.to_owned(), page.clone(), s, t).pl(8.0 + inset).drag_payload(page).drag_preview_label(name.to_owned()).child(shown)
+    };
+    let field = |n: &Naming| {
+        row().w_full().h(32.0).px(8.0).gap(8.0).items_center().radius(4.0).fill(t.hover).child(icon(&icons::FOLDER, 16.0).color(t.muted))
+            .child(text_input(&n.name, theme::ROW).key(NAMING).label("Folder name").single_line().grow(1.0).min_w(0.0).color(t.ink).caret_color(t.ink).caret_style(caret()).selection_color(t.selection)
+                .placeholder("Folder name", t.muted).no_focus_ring().on_edit(|s: &mut App| s.naming())
+                .on_focus_change(|s: &mut App, on, _| {
+                    if !on {
+                        s.named_folder(true);
+                    }
+                }))
+    };
     let mut list = col().w_full().px(8.0).pb(8.0);
-    if all.is_empty() {
+    if all.is_empty() && s.journal.folders.is_empty() && s.naming.is_none() {
         list = list.child(text("For anything that isn’t about a day.").font(theme::LABEL).color(t.muted).wrap().px(8.0).pb(4.0));
     }
-    for (path, name) in all {
-        let faint = name == journal::UNTITLED;
-        list = list.child(entry(format!("note-{}", path.display()), name.clone(), Page::Note(path), s, t).child(text(name).font(theme::LABEL).color(if faint { t.muted } else { t.ink }).truncate().grow(1.0).min_w(0.0)));
+    if let Some(n) = s.naming.as_ref().filter(|n| n.folder.is_none()) {
+        list = list.child(field(n));
     }
-    list
+    for folder in &s.journal.folders {
+        if let Some(n) = s.naming.as_ref().filter(|n| n.folder.as_ref() == Some(folder)) {
+            list = list.child(field(n));
+            continue;
+        }
+        let (name, closed) = (s.journal.folder_name(folder), s.is_closed(folder));
+        let inside: Vec<_> = all.iter().filter(|n| n.0.parent() == Some(folder)).collect();
+        let on = On::Folder(folder.clone());
+        let mut r = row().key(format!("folder-{}", folder.display())).role("button").label(name.clone()).expanded(!closed).w_full().h(32.0).px(8.0).gap(8.0).items_center().radius(4.0).motion(Spring::NONE).hover(t.hover).press(t.on).focusable(true).cursor(Cursor::Pointer);
+        if s.menu.as_ref().is_some_and(|m| m.on == on) {
+            r = r.fill(t.hover);
+        }
+        let toggle = folder.clone();
+        let r = r.on_press(move |s: &mut App| s.set_closed(&toggle, !closed)).on_secondary_press(move |s: &mut App, at, tx| s.open_menu(on.clone(), at.x, at.y, tx))
+            .child(icon(if closed { &icons::ON } else { &icons::OPEN }, 16.0).color(t.muted))
+            .child(entry_name(&name, false, false, t))
+            .child(text(inside.len().to_string()).font(theme::DATE).color(t.muted));
+        list = list.child(drop_in(r, folder.clone(), s, t));
+        if !closed {
+            list = inside.into_iter().fold(list, |list, (path, name)| list.child(note(path, name, 24.0)));
+        }
+    }
+    let home = s.journal.notes_folder();
+    all.iter().filter(|n| n.0.parent() == Some(&home)).fold(list, |list, (path, name)| list.child(note(path, name, 0.0)))
 }
 
 fn days(s: &App, t: &Theme) -> El {
@@ -217,47 +298,107 @@ fn days(s: &App, t: &Theme) -> El {
         }
     }
     let mut list = col().w_full().px(8.0).pb(24.0);
-    let mut month = None;
-    for d in dates {
-        if month != Some((d.year(), d.month())) {
-            let first = month.is_none();
-            month = Some((d.year(), d.month()));
-            let form = if d.year() == now.year() { "%B" } else { "%B %Y" };
-            list = list.child(text(d.strftime(form).to_string().to_uppercase()).font(theme::HEAD).color(t.muted).px(8.0).pt(if first { 0.0 } else { 20.0 }).pb(6.0));
+    for month in dates.chunk_by(|a, b| (a.year(), a.month()) == (b.year(), b.month())) {
+        let form = if month[0].year() == now.year() { "%B" } else { "%B %Y" };
+        // It stays at the top while its days scroll under it.
+        let name = row().w_full().h(40.0).px(8.0).pt(4.0).items_center().fill(t.side).sticky_top(0.0).child(text(month[0].strftime(form).to_string()).font(theme::GROUP).color(t.muted));
+        let mut group = col().w_full().pb(4.0).child(name);
+        for &d in month {
+            let title = s.journal.days.get(&d).map_or("", |day| day.title.as_str());
+            let is_open = open == Some(d);
+            let date = if is_open { t.ink } else { t.muted };
+            // The day in two columns, so the numbers line up.
+            let when = row().w(48.0).items_center();
+            let when = if d == now { when.child(text("Today").font(theme::DATE).color(t.ink)) } else {
+                when.child(text(d.strftime("%a").to_string()).font(theme::DATE).color(date).w(28.0)).child(row().w(18.0).justify_end().child(text(d.day().to_string()).font(theme::DATE).color(date)))
+            };
+            group = group.child(entry(format!("day-{d}"), format!("{}. {title}", journal::long(d)), Page::Day(d), s, t)
+                .child(when).child(entry_name(if title.is_empty() { "Nothing yet" } else { title }, title.is_empty(), is_open, t)));
         }
-        let title = s.journal.days.get(&d).map_or("", |day| day.title.as_str());
-        list = list.child(entry(format!("day-{d}"), format!("{}. {title}", journal::long(d)), Page::Day(d), s, t)
-            .child(text(if d == now { "Today".into() } else { d.strftime("%a").to_string() }).font(theme::LABEL).color(if d == now { t.ink } else { t.muted }).w(40.0))
-            .child(text(d.day().to_string()).font(theme::NUMBER).color(if open == Some(d) || d == now { t.ink } else { t.muted }).w(20.0))
-            .child(text(if title.is_empty() { "Nothing yet" } else { title }).font(theme::LABEL).color(if title.is_empty() { t.muted } else { t.ink }).truncate().grow(1.0).min_w(0.0)));
+        list = list.child(group);
     }
     list
+}
+
+/// A menu in the sidebar. It opens from the pointer, and up when there's no room below.
+fn menu(s: &App, t: &Theme, w: f32, h: f32) -> Option<El> {
+    let m = s.menu.as_ref()?;
+    const WIDE: f32 = 248.0;
+    let apart = |n: usize| n > 0 && m.items[n].is_apart();
+    let lines = (0..m.items.len()).filter(|&n| apart(n)).count();
+    let tall = (10.0 + 32.0 * m.items.len() as f32 + 9.0 * lines as f32).min(h - 16.0);
+    let up = m.y + tall + 8.0 > h;
+    let name = match &m.on {
+        On::Page(page) => s.called(page),
+        On::Folder(folder) => s.journal.folder_name(folder),
+        On::Vaults => "Vaults".into(),
+    };
+    let mut list = col().w_full().padding(4.0);
+    for (n, item) in m.items.iter().enumerate() {
+        let (key, face) = match item {
+            Item::NewNote => ("new".into(), &icons::PLUS),
+            Item::Rename => ("rename".into(), &icons::RENAME),
+            Item::Copy => ("copy".into(), &icons::COPY),
+            Item::Move => ("move".into(), &icons::FOLDER),
+            Item::To(folder) if *folder == s.journal.notes_folder() => ("to-none".into(), &icons::NOTE),
+            Item::To(folder) => (format!("to-{}", s.journal.folder_name(folder)), &icons::FOLDER),
+            Item::NewFolder => ("new-folder".into(), &icons::NEW_FOLDER),
+            Item::Reveal => ("reveal".into(), if matches!(m.on, On::Page(_)) { &icons::NOTE } else { &icons::FOLDER }),
+            Item::Delete => ("delete".into(), &icons::TRASH),
+            Item::Vault(folder) => (format!("vault-{}", vault_name(folder)), &icons::VAULT),
+            Item::OpenVault => ("open-vault".into(), &icons::PLUS),
+            Item::Forget => ("forget".into(), &icons::CLOSE),
+        };
+        if apart(n) {
+            list = list.child(el().a11y_hidden().w_full().h(1.0).my(4.0).fill(t.line));
+        }
+        let (label, pick) = (item.label(s), item.clone());
+        let mut r = row().key(format!("menu-{key}")).role("menuitem").label(label.clone()).w_full().h(32.0).px(8.0).gap(10.0).items_center().radius(4.0).motion(Spring::NONE).press(t.on).cursor(Cursor::Pointer)
+            .on_hover(move |s: &mut App| {
+                if let Some(m) = &mut s.menu {
+                    m.at = Some(n);
+                }
+            })
+            .on_press_tx(move |s: &mut App, tx| s.pick_item(pick.clone(), tx))
+            .child(icon(face, 16.0).color(t.muted)).child(text(label).font(theme::LABEL).color(t.ink).truncate().grow(1.0).min_w(0.0));
+        if matches!(item, Item::Vault(v) if *v == s.journal.folder) {
+            r = r.child(icon(&icons::CHECK, 16.0).color(t.ink));
+        }
+        list = list.child(if m.at == Some(n) { r.fill(t.on) } else { r });
+    }
+    Some(floating(t).key("menu").role("menu").label(name).w(WIDE).max_h(h - 16.0).absolute(m.x.min(w - WIDE - 8.0).max(8.0), if up { (m.y - tall).max(8.0) } else { m.y })
+        .transition(Transition::scale_anchor(0.96, rune::Vec2::new(0.0, if up { 1.0 } else { 0.0 })).springs(theme::FADE))
+        .modal_tx(true, |s: &mut App, tx| s.close_menu(tx)).modal_secondary_repost(true)
+        .child(col().w_full().min_h(0.0).shrink().scroll(ScrollSpec { stick_bottom: false }).child(list)))
 }
 
 // ---- page ----
 
 /// `w` is the room for writing. The gutter comes after it.
 fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
-    let columns = s.tree.columns();
+    let tree = s.shown();
+    let columns = tree.columns();
     let widths = Widths::of(w, columns);
     s.still.set(cx.is_reduced_motion());
     s.caret.set(s.me.and_then(|me| cx.caret(&field_key(me))).map(|c| c[0]));
-    let full: std::collections::HashMap<Id, f32> = s.tree.order().into_iter()
-        .map(|id| (id, 2.0 * pad(s.tree.is_paragraph(id)) + cx.layout_size(&field_key(id)).map_or(2.0 * (MID - pad(s.tree.is_paragraph(id))), |z| z[1]))).collect();
-    let folded = layout::rest(&s.tree, &|id| full[&id]);
-    let (places, [wide, tall]) = layout::lay(&s.tree, widths, &|id| if s.is_open(id) { full[&id] } else { folded[&id] });
+    let full: std::collections::HashMap<Id, f32> = tree.order().into_iter()
+        .map(|id| (id, 2.0 * pad(tree.is_paragraph(id)) + cx.layout_size(&field_key(id)).map_or(2.0 * (MID - pad(tree.is_paragraph(id))), |z| z[1]))).collect();
+    let folded = layout::rest(&tree, &|id| full[&id]);
+    let (places, [wide, tall]) = layout::lay(&tree, widths, &|id| if s.is_open(id) { full[&id] } else { folded[&id] });
     // A long title pushes the writing down.
     let top = TOP + if matches!(s.page, Page::Note(_)) { cx.layout_size(TITLE).map_or(0.0, |z| (z[1] - theme::HEADING_LINE).max(0.0)) } else { 0.0 };
-    let order = s.tree.order();
-    let lit: Vec<Id> = match s.me.filter(|&me| s.tree.has(me)) {
-        Some(me) => s.tree.chain(me).into_iter().chain(s.tree.under(me)).collect(),
+    let order = tree.order();
+    let lit: Vec<Id> = match s.me.filter(|&me| tree.has(me)) {
+        Some(me) => tree.chain(me).into_iter().chain(tree.under(me)).collect(),
         None => vec![],
     };
     let left = layout::left(w, columns);
     s.seen.set((w, s.seen.get().1));
-    *s.tops.borrow_mut() = s.tree.paragraphs().iter().map(|id| (*id, top + places[id].y + places[id].h + places[id].slide)).collect();
-    let sheet_w = w.max(left + wide + layout::edge(w));
-    let h = if sheet_w > w { h - GUTTER } else { h };
+    *s.tops.borrow_mut() = tree.paragraphs().iter().map(|id| (*id, top + places[id].y + places[id].h + places[id].slide)).collect();
+    // When the last column goes while it's in view, its room stays until the page has slid back.
+    let full_w = w.max(left + wide + layout::edge(w));
+    let sheet_w = full_w.max(if s.is_sliding() { s.seen.get().1 + w } else { 0.0 });
+    let h = if full_w > w { h - GUTTER } else { h };
     let sheet_h = (top + tall + h * 0.4).max(h);
     let mut sheet = el().key("sheet").w(sheet_w).h(sheet_h).on_press_tx(|s: &mut App, tx| s.let_go(tx));
 
@@ -288,14 +429,15 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
 
     // A thought that starts a new column comes in from the right, just as far as the writing moves
     // over for it, so the two never cross.
-    let deep = |id: &Id| s.tree.chain(*id).len() == columns;
+    let deep = |id: &Id| tree.chain(*id).len() == columns;
     let opens = Some(order.iter().copied().filter(deep).collect::<Vec<_>>()).filter(|d| d.len() == 1 && columns > 1).map(|d| {
         let was = Widths::of(w, columns - 1);
         let end = layout::left(w, columns - 1) + was.entry + (columns - 2) as f32 * (GAP_X + was.thought);
         (d[0], (end + GAP_X - left - places[&d[0]].x).max(0.0))
     });
     let arrive = |id: Id, from: Transition| match opens {
-        Some((new, by)) if new == id && by > 0.0 && !s.whole => Transition::asymmetric(Transition::offset(by, 0.0).combined(Transition::opacity()), Transition::opacity()).springs(rune::SpringPair::new(theme::MOVE, theme::FADE.exit)),
+        // Where nothing else makes room for it, the page slides along and brings it in.
+        Some((new, by)) if new == id && !s.whole => Transition::asymmetric(Transition::offset(by, 0.0).combined(Transition::opacity()), Transition::opacity()).springs(rune::SpringPair::new(theme::MOVE, theme::FADE.exit)),
         _ => enter(from),
     };
 
@@ -305,7 +447,7 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
         for &id in &order {
             let p = places[&id];
             let (x, from) = (left + p.x + p.w + RAIL, top + p.mid());
-            for &k in &s.tree[id].kids {
+            for &k in &tree[id].kids {
                 if (lit.contains(&id) && lit.contains(&k)) != bright {
                     continue;
                 }
@@ -323,13 +465,13 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
     // Each lies over the ones after it, so a new one comes out from under what it follows.
     for (n, &id) in order.iter().enumerate() {
         let p = places[&id];
-        let mut b = block(s, t, id, p.w, (!s.is_open(id)).then_some((p.h, p.h < full[&id])), &lit);
+        let mut b = block(s, &tree, t, id, p.w, (!s.is_open(id)).then_some((p.h, p.h < full[&id])), &lit);
         // One too tall for the window has to scroll, or its end could never be read.
         if p.slide > 0.0 && p.h + 2.0 * HOLD < h {
             b = b.sticky_top(HOLD);
         }
         // The first thought comes out of what it came from, and any other from the one before it.
-        let first = !s.tree.is_paragraph(id) && s.tree.before(id).is_none();
+        let first = !tree.is_paragraph(id) && tree.before(id).is_none();
         let from = if first { Transition::offset(-12.0, 0.0) } else { Transition::offset(0.0, -12.0) };
         sheet = sheet.child(el().key(format!("at-{id}")).absolute(left + p.x, top + p.y).size(p.w, p.h + p.slide).items_start().motion(theme::MOVE).paint_order((order.len() - n).min(i16::MAX as usize) as i16)
             .transition(arrive(id, from.combined(Transition::opacity())))
@@ -337,6 +479,14 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
     }
     if let Some(hint) = hint(s, t, w, &places, left, top) {
         sheet = sheet.child(hint);
+    }
+
+    let mut spot = el().key("spot").a11y_hidden().inert().absolute(0.0, 0.0).size(1.0, sheet_h);
+    for &id in &order {
+        let p = places[&id];
+        let here = el().key(here_key(id)).size(1.0, p.h);
+        let here = if p.slide > 0.0 && p.h + 2.0 * HOLD < h { here.sticky_top(HOLD) } else { here };
+        spot = spot.child(el().key(format!("spot-{id}")).motion(theme::MOVE).absolute(0.0, top + p.y).size(1.0, p.h + p.slide).items_start().child(here));
     }
 
     let (scroll, thumb, across) = (s.scroll.clone(), s.thumb.clone(), s.across.clone());
@@ -350,8 +500,8 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
     let turn = Transition::asymmetric(Transition::offset(slide, 0.0).combined(Transition::opacity()), Transition::opacity());
     // Every page is its own, so turning to another never moves one day's writing into the next.
     let named = s.named.clone();
-    let view = el().key(format!("view-{}", s.turned)).absolute(0.0, 0.0).w_full().h(h).clip_fade(0.0, 0.0, 0.0, if sheet_w > w { 24.0 } else { 0.0 }).transition(turn).transition_motion(theme::MOVE, Spring::new(0.1, 0.0)).child(
-        el().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).scroll_margin(48.0)
+    let view = el().key(format!("view-{}", s.turned)).absolute(0.0, 0.0).w_full().h(h).clip_fade(0.0, 0.0, 0.0, if full_w > w { 24.0 } else { 0.0 }).transition(turn).transition_motion(theme::MOVE, Spring::new(0.1, 0.0)).child(
+        el().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).scroll_edge_fade(24.0).scroll_margin(48.0)
             .on_scroll_offset(move |at| {
                 if at.offset[1] != scroll.replace(at.offset[1]) {
                     bars.pulse(1.0, 0.0, LINGER);
@@ -361,6 +511,7 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
             })
             .child(dots(s, t, w + GUTTER))
             .child(head.paint_order(i16::from(note)))
+            .child(spot)
             .child(el().key("across").w(w).h(sheet_h).scroll_x().scroll_margin(48.0).scroll_edge_fade(24.0)
                 .on_scroll_offset(move |at| {
                     if at.offset[0] != seen.get().1 {
@@ -377,7 +528,7 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
         let g = el().key(key.to_owned()).a11y_hidden().radius(3.0).fill(t.ink.alpha(0.18)).hover(t.ink.alpha(0.32)).paint_order(4);
         if overlay { g.live_opacity(s.bars.smooth(Spring::new(0.12, 0.0)).rest(Spring::new(0.4, 0.0))) } else { g }
     };
-    if sheet_w > w {
+    if full_w > w {
         frame = frame.child(grip("scroll-across").pin(Some(4.0), None, None, Some(3.0)).size(bar_w, 6.0).live_offset(&s.across).on_drag(move |s: &mut App, d, tx| {
             if d.phase == rune::Phase::Down {
                 d.data = s.seen.get().1;
@@ -409,16 +560,16 @@ fn dots(s: &App, t: &Theme, w: f32) -> El {
 /// A paragraph only has a box round it once it has led to something, so plain writing reads like
 /// any other page. `folded` is how tall to make
 /// a thought that isn't open, and whether that cuts it short.
-fn block(s: &App, t: &Theme, id: Id, w: f32, folded: Option<(f32, bool)>, lit: &[Id]) -> El {
-    let node = &s.tree[id];
+fn block(s: &App, tree: &Tree, t: &Theme, id: Id, w: f32, folded: Option<(f32, bool)>, lit: &[Id]) -> El {
+    let node = &tree[id];
     let paragraph = node.parent == ROOT;
     let here = s.me == Some(id);
     let is_lit = lit.contains(&id);
     let pad = pad(paragraph);
     // While you're in a thought, what it has nothing to do with steps back.
-    let in_thought = s.me.is_some_and(|me| s.tree.has(me) && !s.tree.is_paragraph(me));
+    let in_thought = s.me.is_some_and(|me| tree.has(me) && !tree.is_paragraph(me));
     // Thoughts beside it came from the same place, so they stay.
-    let parallel = s.me.is_some_and(|me| s.tree.has(me) && s.tree[me].parent == node.parent && !paragraph);
+    let parallel = s.me.is_some_and(|me| tree.has(me) && tree[me].parent == node.parent && !paragraph);
     let shown = if is_lit || parallel || !in_thought { 1.0 } else { 0.4 };
     let words = field(s, t, id, w - 2.0 * SIDE).opacity(shown).opacity_motion(theme::MOVE);
     let mut words = col().key("words").w(w).px(SIDE).py(pad).child(words);
@@ -453,7 +604,7 @@ fn block(s: &App, t: &Theme, id: Id, w: f32, folded: Option<(f32, bool)>, lit: &
         };
         b = b.child(dot("led", "A thought this led to", "Tab", &icons::PLUS, App::led_to).pin(None, Some(MID - 10.0), Some(-10.0), None));
         if !paragraph {
-            b = b.child(dot("beside", "Another beside it", "Enter", &icons::PLUS, App::beside).pin(Some(16.0), None, None, Some(-10.0)))
+            b = b.child(dot("beside", "Another below it", &format!("{MOD}Enter"), &icons::PLUS, App::beside).pin(Some(16.0), None, None, Some(-10.0)))
                 .child(dot("delete", "Delete", &format!("{MOD}Shift Backspace"), &icons::TRASH, App::delete).pin(None, None, Some(16.0), Some(-10.0)));
         }
     }
@@ -496,7 +647,9 @@ fn field(s: &App, t: &Theme, id: Id, w: f32) -> El {
         // Space between the paragraphs of one block, which the text itself doesn't hold.
         body.paragraphs().windows(2).fold(input, |input, pair| {
             let together = pair[1].soft_break || (pair[0].block.is_list() && pair[1].block.is_list()) || (pair[0].block == pair[1].block && pair[0].block != Block::Paragraph);
-            if together { input } else { input.line_widget(pair[0].range.end, 10.0, el().inert()) }
+            // A list sits close under the line that introduces it.
+            let gap = if pair[0].block == Block::Paragraph && pair[1].block.is_list() { 4.0 } else { 10.0 };
+            if together { input } else { input.line_widget(pair[0].range.end, gap, el().inert()) }
         })
     })
 }
@@ -551,7 +704,7 @@ fn toast(s: &App, t: &Theme, w: f32) -> Option<El> {
         .shadow(8.0, 32.0, Color::BLACK.alpha(if t.dark { 0.4 } else { 0.12 }))
         .child(text(toast.text.clone()).font(theme::LABEL).color(t.ink).wrap().shrink().min_w(0.0).mr(8.0));
     let line = match toast.act {
-        Some(Act::Undo | Act::Restore(..)) => line.child(button("toast-undo", "Undo", t, |s, tx| s.act(true, tx))),
+        Some(Act::Undo | Act::Restore { .. }) => line.child(button("toast-undo", "Undo", t, |s, tx| s.act(true, tx))),
         Some(Act::Conflict) => line.child(button("toast-theirs", "Use theirs", t, |s, tx| s.act(false, tx))).child(button("toast-mine", "Keep mine", t, |s, tx| s.act(true, tx))),
         None => line,
     };
@@ -565,24 +718,24 @@ fn shade() -> El {
 
 fn palette(s: &App, t: &Theme, w: f32, h: f32) -> El {
     let Some(p) = &s.palette else { return el() };
-    let offers = s.offers();
+    let offers = &p.offers;
     let at = p.at.min(offers.len().saturating_sub(1));
     let pw = 600.0f32.min(w - 32.0);
     let mut list = col().w_full().padding(6.0);
-    for (n, go) in offers.iter().enumerate() {
-        let (face, label, note) = match go {
-            Go::Open(Page::Day(d)) => (&icons::DAY, journal::long(*d), s.journal.days.get(d).map_or("Nothing written".into(), |day| day.title.clone())),
-            Go::Open(page) => (&icons::NOTE, called(s, page), "Note".into()),
-            Go::Block(page, i) => {
-                let text = match page {
-                    Page::Day(d) => s.journal.days.get(d),
-                    Page::Note(n) | Page::File(n) => s.journal.notes.get(n).map(|n| &n.text),
-                };
-                (&icons::THOUGHT, around(text.map_or("", |t| &t.blocks[*i]), &p.query.text), called(s, page))
-            }
-            Go::Run(c) => (&icons::RUN, c.label(s).to_owned(), shortcut(*c)),
+    for (n, offer) in offers.iter().enumerate() {
+        let (face, note) = match &offer.go {
+            Go::Open(Page::Day(d)) => (&icons::DAY, s.journal.days.get(d).map_or("Nothing written".into(), |day| day.title.clone())),
+            Go::Open(_) => (&icons::NOTE, "Note".into()),
+            // A note with no title is called by its first line, which may be the very line found.
+            Go::Block(Page::Note(p), ..) if s.journal.notes.get(p).is_some_and(|n| n.title.is_empty()) => (&icons::THOUGHT, "Note".into()),
+            Go::Block(page, ..) => (&icons::THOUGHT, s.called(page)),
+            Go::Run(c) => (&icons::RUN, shortcut(*c)),
         };
-        let pick = go.clone();
+        // What was searched for stands out from what's around it.
+        let label = offer.label.clone();
+        let lit: Vec<Span> = offer.marks.iter().map(|m| Span::new(m.start, m.end).weight(650.0).color(t.ink)).collect();
+        let color = if lit.is_empty() { t.ink } else { t.soft };
+        let pick = offer.go.clone();
         let mut r = row().key(format!("offer-{n}")).role("option").label(label.clone()).w_full().h(36.0).px(10.0).gap(10.0).items_center().radius(4.0).motion(Spring::NONE).cursor(Cursor::Pointer)
             .on_hover(move |s: &mut App| {
                 if let Some(p) = &mut s.palette {
@@ -591,7 +744,7 @@ fn palette(s: &App, t: &Theme, w: f32, h: f32) -> El {
             })
             .on_press_tx(move |s: &mut App, tx| s.choose(pick.clone(), tx))
             .child(icon(face, 16.0).color(t.muted))
-            .child(text(label).font(theme::LABEL).color(t.ink).truncate().grow(1.0).min_w(0.0))
+            .child(text(label).font(theme::LABEL).color(color).spans(lit).truncate().grow(1.0).min_w(0.0))
             .child(text(note).font(theme::SMALL).color(t.muted).truncate().max_w(pw * 0.4));
         if n == at {
             r = r.fill(t.on);
@@ -608,19 +761,10 @@ fn palette(s: &App, t: &Theme, w: f32, h: f32) -> El {
             .child(text_input(&p.query, theme::TITLE.lh(20.0)).key("query").label("Search").single_line().grow(1.0).min_w(0.0).color(t.ink).caret_color(t.ink).caret_style(caret()).selection_color(t.selection)
                 .placeholder("Search your writing, or go to a day", t.muted).no_focus_ring().on_edit(|s: &mut App| s.query())
                 .on_input_change(|s: &mut App, tx| {
-                    if let Some(p) = &mut s.palette {
-                        p.at = 0;
-                    }
+                    s.look();
                     tx.scroll_to_instant("offers", 0.0, 0.0);
                 })))
         .child(col().key("offers").role("listbox").w_full().shrink().min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
-}
-
-fn called(s: &App, page: &Page) -> String {
-    match page {
-        Page::Day(d) => journal::name(*d),
-        Page::Note(p) | Page::File(p) => s.journal.notes.get(p).map_or(journal::UNTITLED, |n| n.name()).to_owned(),
-    }
 }
 
 fn shortcut(c: Command) -> String {
@@ -628,30 +772,19 @@ fn shortcut(c: Command) -> String {
         Command::New => format!("{MOD}N"),
         Command::Today => format!("{MOD}T"),
         Command::Fold => format!("{MOD}."),
+        Command::Alone => format!("{MOD}E"),
         Command::Sidebar => format!("{MOD}\\"),
         Command::Keys => format!("{MOD}/"),
         _ => String::new(),
     }
 }
 
-/// The part of `text` around the first word searched for, on one line.
-fn around(text: &str, query: &str) -> String {
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let word = query.split_whitespace().next().unwrap_or("").to_lowercase();
-    let at = line.char_indices().position(|(i, _)| line[i..].to_lowercase().starts_with(&word)).unwrap_or(0);
-    if at <= 40 {
-        return line;
-    }
-    let tail: String = line.chars().skip(at - 24).collect();
-    format!("…{}", tail.split_once(' ').map_or(tail.as_str(), |t| t.1))
-}
-
 fn keys(t: &Theme, w: f32, h: f32) -> El {
     let groups: [(&str, &[(&str, &str)]); 4] = [
-        ("Writing", &[("Enter", "Next paragraph, or another thought beside this one"), ("Tab", "A thought this led to"), ("Enter on an empty thought", "Step back out"), ("Shift Enter", "New line in the same block"), ("- and a space", "A list. Tab at the start of an item nests it")]),
-        ("Getting around", &[("Arrow keys", "Through the page, as it looks"), ("Shift Tab", "Back to what this came from"), ("Esc", "Let go, and see everything")]),
-        ("Rearranging", &[(if cfg!(target_os = "macos") { "Option and an arrow" } else { "Alt and an arrow" }, "Move this, with everything it led to"), ("{}Shift Backspace", "Delete it"), ("{}Z", "Undo anything")]),
-        ("Journal", &[("{}N", "New note"), ("{}K", "Search, or go to a day"), ("{}[   {}]", "Earlier or later day"), ("{}T", "Today"), ("{}.", "Fold or unfold long thoughts"), ("{}+   {}−", "Text size")]),
+        ("Writing", &[("Enter", "New line"), ("Tab", "A thought this led to"), ("{}Enter", "Another thought below this one, or the next paragraph"), ("{}Enter on an empty thought", "Step back out"), ("- and a space", "A list. Tab at the start of an item nests it")]),
+        ("Getting around", &[("Arrow keys", "Through the page, as it looks"), (if cfg!(target_os = "macos") { "Option and an arrow" } else { "Alt and an arrow" }, "From thought to thought"), ("Shift Tab", "Back to what this came from"), ("Esc", "Let go, and see everything")]),
+        ("Rearranging", &[(if cfg!(target_os = "macos") { "Option Shift and an arrow" } else { "Alt Shift and an arrow" }, "Move this, with everything it led to"), ("{}Shift Backspace", "Delete it"), ("{}Z", "Undo anything")]),
+        ("Journal", &[("{}N", "New note"), ("{}K", "Search, or go to a day"), ("{}[   {}]", "Earlier or later day"), ("{}T", "Today"), ("{}E", "Hide or show thoughts"), ("{}.", "Fold or unfold long thoughts"), ("{}+   {}−", "Text size")]),
     ];
     let mut body = col().w_full().padding(20.0).gap(20.0);
     for (name, rows) in groups {

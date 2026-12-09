@@ -21,20 +21,25 @@ cargo run --release
 linux/install.sh      # install it for your user
 ```
 
-It opens on today, ready to type. Everything saves itself as plain text in `~/Documents/Journal`, or `~/Journal` if you don't have a Documents folder. Notes go in `Notes` inside it, and deleted ones in `Deleted`. Press Ctrl+K to move the folder. A day runs until 4am, so a late night still counts.
+It opens on today, ready to type. Everything saves itself as plain text in `~/Documents/Journal`, or `~/Journal` if you don't have a Documents folder. Notes go in `Notes` inside it, and deleted ones in `Deleted`. A day runs until 4am, so a late night still counts.
+
+### Vaults and folders
+
+That folder is a vault. Click its name at the bottom of the sidebar to open another or make a new one, say for work, each with its own days and notes. Notes can go in folders, which are ordinary folders inside `Notes`. Drag a note on to one, or right-click it.
 
 ## Keys
 
 | Key | Does |
 | --- | --- |
-| Enter | Next paragraph, or another thought beside this one |
+| Enter | New line |
 | Tab | A thought this led to |
-| Enter on an empty thought | Step back out |
-| Shift+Enter | New line in the same block |
+| Ctrl+Enter | Another thought below this one, or the next paragraph |
+| Ctrl+Enter on an empty thought | Step back out |
 | - or 1. and a space | A list. Tab at the start of an item nests it |
 | Arrow keys | Move through the page |
+| Alt+arrow | Go from thought to thought |
 | Shift+Tab | Back to what this came from |
-| Alt+arrow | Move a block, with everything it led to |
+| Alt+Shift+arrow | Move a block, with everything it led to |
 | Ctrl+Shift+Backspace | Delete a block, with everything it led to |
 | Ctrl+Z | Undo anything |
 | Ctrl+B, Ctrl+I, Ctrl+U | Bold, italic, underline |
@@ -42,8 +47,13 @@ It opens on today, ready to type. Everything saves itself as plain text in `~/Do
 | Ctrl+K | Search, go to a day, or run a command |
 | Ctrl+[ and Ctrl+] | Earlier or later day |
 | Ctrl+T | Today |
+| Ctrl+E | Hide or show thoughts, leaving just the entry |
 | Ctrl+. | Fold or unfold long thoughts |
 | Ctrl+/ | All the shortcuts |
+
+On a Mac it's Cmd and Option instead of Ctrl and Alt. Right-click a page in the sidebar to rename, copy, find or delete it.
+
+Search ignores case, accents and curly quotes, and forgives a typo when nothing else matches. Put quotes round words to find exactly those. It remembers what you chose for a search, for three weeks, in Whorl's own settings.
 
 The files are Markdown: see [FORMAT.md](FORMAT.md).
 
@@ -51,4 +61,4 @@ The files are Markdown: see [FORMAT.md](FORMAT.md).
 
 `cargo test` drives the real interface without a window. `WHORL_DIR` points it at another folder, and `WHORL_PREFS` at other settings. The Build workflow makes the downloads. The sketches that led here are in `ideas`.
 
-Geist, Geist Mono and Geist Pixel are under the SIL Open Font License (`assets/fonts`).
+Search is a port of [T3 Code](https://github.com/pingdotgg/t3code)'s, under the MIT License (`licences/t3code.txt`). Geist, Geist Mono and Geist Pixel are under the SIL Open Font License (`assets/fonts`).

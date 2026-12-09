@@ -1,13 +1,15 @@
 //! The app's state and everything that changes it.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use rune::{Block, CloseResponse, Key, KeyEvent, Mark, TextEdit, Tx, prefs::Prefs};
+use rune::{Block, CloseResponse, Key, KeyEvent, Mark, Mods, TextEdit, Tx, prefs::Prefs};
 
 pub use crate::journal::Page;
 use crate::journal::{self, Day, Journal, Note};
+use crate::search::{self, Query};
 use crate::tree::{Id, ROOT, Tree, blank};
 use crate::{layout, theme, typing};
 
@@ -16,6 +18,11 @@ const TOAST: f64 = 6.0;
 /// Typing without a pause this long undoes as one step.
 const PAUSE: f64 = 0.8;
 const STEPS: usize = 500;
+/// Long enough for the page to have finished sliding along.
+const SLID: f64 = 0.8;
+/// How many searches are remembered, and for how many seconds.
+const PICKS: usize = 100;
+const PICKED: i64 = 21 * 24 * 60 * 60;
 /// How long the name of the day takes to settle, and how often it changes on the way.
 const NOISE: f64 = 0.6;
 const NOISE_STEP: f64 = 0.055;
@@ -40,8 +47,8 @@ struct History {
 #[derive(Clone)]
 pub enum Act {
     Undo,
-    /// A note was deleted: where it went, and where it was.
-    Restore(PathBuf, PathBuf),
+    /// A note was deleted: where it went, where it was, and whether it was open.
+    Restore { from: PathBuf, to: PathBuf, open: bool },
     /// The file changed on disk: keep what's here, or take what's there.
     Conflict,
 }
@@ -55,6 +62,88 @@ pub struct Toast {
 pub struct Palette {
     pub query: TextEdit,
     pub at: usize,
+    pub offers: Vec<Offer>,
+}
+
+/// One line of the palette.
+pub struct Offer {
+    pub go: Go,
+    pub label: String,
+    /// The parts of the label that were searched for.
+    pub marks: Vec<std::ops::Range<usize>>,
+}
+
+/// What a menu in the sidebar is for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum On {
+    Page(Page),
+    Folder(PathBuf),
+    Vaults,
+}
+
+pub struct Menu {
+    pub on: On,
+    pub x: f32,
+    pub y: f32,
+    pub items: Vec<Item>,
+    pub at: Option<usize>,
+    /// What had the focus before.
+    back: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Item {
+    NewNote,
+    Rename,
+    Copy,
+    /// Shows the folders it could go in.
+    Move,
+    To(PathBuf),
+    NewFolder,
+    Reveal,
+    Delete,
+    Vault(PathBuf),
+    OpenVault,
+    /// Takes the open vault off the list. Its files stay where they are.
+    Forget,
+}
+
+impl Item {
+    pub fn label(&self, s: &App) -> String {
+        match self {
+            Item::NewNote => "New note".into(),
+            Item::Rename => "Rename".into(),
+            Item::Copy => "Copy as Markdown".into(),
+            Item::Move => "Move to folder…".into(),
+            Item::To(folder) if *folder == s.journal.notes_folder() => "No folder".into(),
+            Item::To(folder) => s.journal.folder_name(folder),
+            Item::NewFolder => "New folder…".into(),
+            Item::Reveal if s.menu.as_ref().is_some_and(|m| matches!(m.on, On::Page(_))) => "Show file".into(),
+            Item::Reveal => "Show in files".into(),
+            Item::Delete => "Delete".into(),
+            Item::Vault(folder) => vault_name(folder),
+            Item::OpenVault => "Open or create a vault…".into(),
+            Item::Forget => "Take off this list".into(),
+        }
+    }
+
+    /// Comes after a line, away from what's above it.
+    pub fn is_apart(&self) -> bool {
+        matches!(self, Item::Delete | Item::OpenVault | Item::NewFolder)
+    }
+}
+
+pub fn vault_name(folder: &Path) -> String {
+    folder.file_name().unwrap_or(folder.as_os_str()).to_string_lossy().into_owned()
+}
+
+/// A folder being named in the sidebar.
+pub struct Naming {
+    /// The folder, or nothing for a new one.
+    pub folder: Option<PathBuf>,
+    /// A note to put in it once there is one.
+    note: Option<Page>,
+    pub name: TextEdit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,9 +152,12 @@ pub enum Command {
     New,
     Delete,
     Fold,
+    /// Only the entry, without the thoughts that came from it.
+    Alone,
     Sidebar,
     Dark,
     Folder,
+    NewFolder,
     Reveal,
     Keys,
 }
@@ -73,7 +165,8 @@ pub enum Command {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Go {
     Open(Page),
-    Block(Page, usize),
+    /// A block of a page, and where in it to put the caret.
+    Block(Page, usize, usize),
     Run(Command),
 }
 
@@ -93,6 +186,14 @@ pub struct App {
     pub dark: Option<bool>,
     pub zoom: f32,
     pub palette: Option<Palette>,
+    pub menu: Option<Menu>,
+    pub naming: Option<Naming>,
+    /// The folder a note is being dragged over.
+    pub over: Option<PathBuf>,
+    /// Folders that are closed in the sidebar.
+    closed: Vec<PathBuf>,
+    /// Thoughts are hidden, and only the entry shows.
+    pub alone: bool,
     pub keys: bool,
     pub toast: Option<Toast>,
     pub dirty: bool,
@@ -101,6 +202,8 @@ pub struct App {
     /// What the file held when it was last read or written here. `None` when there wasn't one.
     disk: Option<String>,
     save_at: Option<f64>,
+    /// When to take back the room that's kept while the page slides out of a column that went.
+    slid_at: Option<f64>,
     /// The page's scroll offset, and whether it was drawn dark, kept by the view.
     pub scroll: Rc<Cell<f32>>,
     pub drawn_dark: Rc<Cell<bool>>,
@@ -153,12 +256,18 @@ impl App {
             dark: prefs.get("dark"),
             zoom: prefs.get("zoom").unwrap_or(1.0),
             palette: None,
+            menu: None,
+            naming: None,
+            over: None,
+            closed: prefs.get("closed").unwrap_or_default(),
+            alone: false,
             keys: false,
             toast: None,
             dirty: false,
             history: History::default(),
             disk: None,
             save_at: None,
+            slid_at: None,
             scroll: Rc::default(),
             drawn_dark: Rc::default(),
             seen: Rc::new(Cell::new((1000.0, 0.0))),
@@ -224,13 +333,27 @@ impl App {
         self.last.me = self.me;
     }
 
-    /// Slides along so that what `id` led to can be seen.
-    fn show_led(&self, id: Id, tx: &mut Tx) {
+    /// What the page shows of the writing.
+    pub fn shown(&self) -> Cow<'_, Tree> {
+        if self.alone { Cow::Owned(self.tree.trunk()) } else { Cow::Borrowed(&self.tree) }
+    }
+
+    /// Whether what `id` led to shows beside it.
+    fn is_boxed(&self, id: Id) -> bool {
+        !self.alone && !self.tree[id].kids.is_empty()
+    }
+
+    /// Slides along so that `id` can be seen, with what it led to. It moves as everything else
+    /// does, so a thought that starts a new column comes in with the page.
+    fn slide(&mut self, id: Id, tx: &mut Tx) {
         let (w, x) = self.seen.get();
-        if !self.tree[id].kids.is_empty()
-            && let Some(to) = layout::along(w, self.tree.columns(), x, self.tree.chain(id).len() - 1)
-        {
-            tx.scroll_to("across", to, 0.0);
+        let to = layout::along(w, self.shown().columns(), x, self.tree.chain(id).len() - 1, self.is_boxed(id));
+        // Even when it's in view already, so a slide to somewhere else stops.
+        tx.scroll_to_with("across", to.unwrap_or(x), 0.0, theme::MOVE);
+        if x > 0.0 {
+            let at = tx.clock() + SLID;
+            self.slid_at = Some(at);
+            tx.wake_at(at);
         }
     }
 
@@ -252,7 +375,7 @@ impl App {
             // What was pressed stays under the pointer while the rest makes room.
             tx.keep_on_screen(block_key(id));
             self.settle_on(Some(id));
-            self.show_led(id, tx);
+            self.slide(id, tx);
         }
     }
 
@@ -261,14 +384,16 @@ impl App {
         if !self.tree.has(id) || id == ROOT {
             return;
         }
+        // There's no going to a thought that's hidden.
+        self.alone &= self.tree.is_paragraph(id);
         self.settle_on(Some(id));
         if let Some(at) = at {
             self.field(id).set_caret(at);
         }
         self.caret_moved();
         tx.focus_when_shown(field_key(id), false);
-        tx.scroll_into_view(block_key(id));
-        self.show_led(id, tx);
+        tx.scroll_into_view(here_key(id));
+        self.slide(id, tx);
     }
 
     /// Opens a folded thought where it is.
@@ -278,7 +403,7 @@ impl App {
         self.field(id).set_caret(usize::MAX);
         self.caret_moved();
         tx.focus_when_shown(field_key(id), false);
-        self.show_led(id, tx);
+        self.slide(id, tx);
     }
 
     /// Moves on to the block above or below, keeping the caret's place across the page.
@@ -294,6 +419,11 @@ impl App {
                 }
             });
         }
+    }
+
+    /// The page may still be sliding along.
+    pub fn is_sliding(&self) -> bool {
+        self.slid_at.is_some()
     }
 
     pub fn focus_title(&mut self, tx: &mut Tx) {
@@ -442,9 +572,12 @@ impl App {
         self.focus(new, Some(0), tx);
     }
 
-    /// A new block after `id`: the next paragraph, or another thought beside it.
+    /// A new block after `id`: the next paragraph, or another thought below it. From one that's
+    /// still empty there's nothing more to add, so it steps back out.
     pub fn beside(&mut self, id: Id, tx: &mut Tx) {
         if self.tree[id].is_blank() && self.tree[id].kids.is_empty() {
+            let did = self.tree.outdent(id);
+            self.moved(id, did, tx);
             return;
         }
         let (parent, at) = (self.tree[id].parent, self.tree.place(id) + 1);
@@ -476,7 +609,8 @@ impl App {
         self.toast = Some(Toast { text, act: Some(Act::Undo), until: None });
     }
 
-    /// Enter: on to the next block.
+    /// Enter: a new line. A thought, and a paragraph with a box round it, keep it inside. Plain
+    /// writing has no box to keep it in, so there each paragraph is its own, ready to branch.
     fn enter(&mut self, id: Id, tx: &mut Tx) -> bool {
         let body = &self.tree[id].body;
         let line = body.line_range(body.line_of_byte(body.focus));
@@ -487,14 +621,19 @@ impl App {
                 self.leave_list(id, line, tx);
                 return true;
             }
+            Block::Quote if !self.tree.is_paragraph(id) => return false,
+            Block::Paragraph if !self.tree.is_paragraph(id) || self.is_boxed(id) => {
+                let line = KeyEvent { key: Key::Enter, mods: Mods { shift: true, ..Mods::default() } };
+                let body = self.field(id);
+                body.set_return_inserts_newline(true);
+                body.key(&line, None);
+                self.step(tx);
+                self.focus(id, None, tx);
+                return true;
+            }
             _ => {}
         }
         if self.tree[id].is_blank() && self.tree[id].kids.is_empty() {
-            // Nothing more to add here, so step back out.
-            if self.tree.outdent(id) {
-                self.step(tx);
-                self.focus(id, Some(0), tx);
-            }
             return true;
         }
         let new = if body.range() == (0, 0) && !body.text.is_empty() {
@@ -520,7 +659,8 @@ impl App {
         let nested = self.tree[id].body.active_block().list_level().is_some_and(|l| l > 0);
         if nested {
             self.field(id).outdent_list();
-        } else if len == 0 {
+        } else if len == 0 || !self.tree.is_paragraph(id) {
+            // The thought carries on under its list.
             self.field(id).set_block(Block::Paragraph);
         } else {
             // The items after it carry on as a list of their own.
@@ -603,7 +743,11 @@ impl App {
         let len = self.tree[id].body.text.len();
         let field = field_key(id);
         match &ev.key {
-            Key::Enter if plain || m.cmd => return self.enter_or_format(id, ev, tx),
+            Key::Enter if plain => return self.format_key(id, ev, tx) || self.enter(id, tx),
+            Key::Enter if m.cmd && !m.alt && !m.shift => {
+                self.beside(id, tx);
+                return true;
+            }
             Key::Tab if (plain || m.shift) && self.nest(id, m.shift, tx) => return true,
             Key::Tab if plain => {
                 if !is_blank {
@@ -630,6 +774,10 @@ impl App {
                 return true;
             }
             Key::Up | Key::Down | Key::Left | Key::Right if m.alt && !m.cmd && !m.shift => {
+                self.hop(&ev.key, tx);
+                return true;
+            }
+            Key::Up | Key::Down | Key::Left | Key::Right if m.alt && !m.cmd => {
                 let did = match ev.key {
                     Key::Up => self.tree.nudge(id, false),
                     Key::Down => self.tree.nudge(id, true),
@@ -664,7 +812,7 @@ impl App {
             }
             Key::Right if plain && (a, b) == (len, len) => {
                 let on = if self.tree.is_paragraph(id) { self.tree.after(id) } else { None };
-                if let Some(to) = self.tree[id].kids.first().copied().or(on) {
+                if let Some(to) = self.tree[id].kids.first().copied().filter(|_| !self.alone).or(on) {
                     self.focus(to, Some(0), tx);
                 }
                 return true;
@@ -674,8 +822,23 @@ impl App {
         self.format_key(id, ev, tx)
     }
 
-    fn enter_or_format(&mut self, id: Id, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        self.format_key(id, ev, tx) || self.enter(id, tx)
+    /// From block to block, the way the page looks, wherever the caret is in this one.
+    fn hop(&mut self, key: &Key, tx: &mut Tx) {
+        let Some(id) = self.me.filter(|&id| self.tree.has(id)) else {
+            let first = self.tree.paragraphs()[0];
+            return self.focus(first, Some(usize::MAX), tx);
+        };
+        let to = match key {
+            Key::Up => self.above(id),
+            Key::Down => self.below(id),
+            Key::Left => Some(self.tree[id].parent).filter(|&p| p != ROOT),
+            _ => self.tree[id].kids.first().copied().filter(|_| !self.alone),
+        };
+        match to {
+            Some(to) => self.focus(to, Some(usize::MAX), tx),
+            None if *key == Key::Up && self.tree.is_paragraph(id) && matches!(self.page, Page::Note(_)) => self.focus_title(tx),
+            None => {}
+        }
     }
 
     fn format_key(&mut self, id: Id, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -689,7 +852,12 @@ impl App {
                 self.typed(id, tx);
                 *self.field(id) = made;
             }
+            // A quote or some code can't share a block with a paragraph, so it gets its own.
+            let moved = self.tree.settle(id);
             self.step(tx);
+            if let Some(to) = moved {
+                self.focus(to, None, tx);
+            }
         }
         done
     }
@@ -737,7 +905,7 @@ impl App {
 
     fn page_of(&self, path: &Path) -> Page {
         let path = std::path::absolute(path).unwrap_or(path.to_owned());
-        if path.parent() == Some(&self.journal.notes_folder()) {
+        if path.starts_with(self.journal.notes_folder()) {
             return Page::Note(path);
         }
         let date = path.file_stem().and_then(|s| s.to_str()?.parse().ok());
@@ -748,7 +916,11 @@ impl App {
     }
 
     pub fn path(&self) -> PathBuf {
-        match &self.page {
+        self.file(&self.page)
+    }
+
+    pub fn file(&self, page: &Page) -> PathBuf {
+        match page {
             Page::Day(d) => self.journal.path(*d),
             Page::Note(p) | Page::File(p) => p.clone(),
         }
@@ -877,7 +1049,8 @@ impl App {
         if !self.retitled {
             return Ok(());
         }
-        let to = journal::free(&self.journal.notes_folder(), &self.head.text, Some(from));
+        let folder = from.parent().map_or(self.journal.notes_folder(), Path::to_owned);
+        let to = journal::free(&folder, &self.head.text, Some(from));
         if to != *from {
             if from.exists() {
                 std::fs::rename(from, &to)?;
@@ -892,26 +1065,35 @@ impl App {
         Ok(())
     }
 
-    pub fn new_note(&mut self, tx: &mut Tx) {
+    pub fn new_note(&mut self, folder: &Path, tx: &mut Tx) {
         self.settle_on(None);
         if !self.save() {
             return;
         }
         // The one that's open may still be waiting for its first word.
         let page = match &self.page {
-            Page::Note(_) if self.source().is_empty() => self.page.clone(),
-            _ => Page::Note(journal::free(&self.journal.notes_folder(), "", None)),
+            Page::Note(p) if self.source().is_empty() && p.parent() == Some(folder) => self.page.clone(),
+            _ => Page::Note(journal::free(folder, "", None)),
         };
+        if self.is_closed(folder) {
+            self.set_closed(folder, false);
+        }
         self.go(page, tx);
     }
 
     /// Deleted notes are kept in a folder of their own, so nothing written is ever lost.
-    fn delete_note(&mut self, tx: &mut Tx) {
-        self.settle_on(None);
-        if !matches!(self.page, Page::Note(_)) || !self.save() {
-            return;
+    fn delete_note(&mut self, page: Page, tx: &mut Tx) {
+        let open = page == self.page;
+        if open {
+            self.settle_on(None);
+            if !self.save() {
+                return;
+            }
         }
-        let (from, name) = (self.path(), self.name());
+        // Saving may have given this note's file another name.
+        let page = if open { self.page.clone() } else { page };
+        let name = if open { self.name() } else { self.called(&page) };
+        let Page::Note(from) = page else { return };
         let mut toast = None;
         if from.exists() {
             let folder = self.journal.deleted_folder();
@@ -919,22 +1101,29 @@ impl App {
             if let Err(e) = std::fs::create_dir_all(&folder).and_then(|()| std::fs::rename(&from, &to)) {
                 return self.say(format!("Couldn’t delete “{name}”: {e}."));
             }
-            toast = Some(Toast { text: format!("Moved “{name}” to the Deleted folder."), act: Some(Act::Restore(to, from.clone())), until: None });
+            toast = Some(Toast { text: format!("Moved “{name}” to the Deleted folder."), act: Some(Act::Restore { from: to, to: from.clone(), open }), until: None });
         }
         self.journal.notes.remove(&from);
         self.listed += 1;
-        self.go(Page::Day(journal::today()), tx);
+        // Deleting some other note leaves you where you were.
+        if open {
+            self.go(Page::Day(journal::today()), tx);
+        }
         self.toast = toast;
     }
 
-    fn restore(&mut self, from: &Path, to: &Path, tx: &mut Tx) {
-        let to = journal::free(&self.journal.notes_folder(), &to.file_stem().unwrap_or_default().to_string_lossy(), None);
-        if let Err(e) = std::fs::rename(from, &to) {
+    fn restore(&mut self, from: &Path, to: &Path, open: bool, tx: &mut Tx) {
+        let home = to.parent().map_or(self.journal.notes_folder(), Path::to_owned);
+        let name = to.file_stem().unwrap_or_default().to_string_lossy();
+        let to = if from.is_dir() { journal::free_folder(&home, &vault_name(to)) } else { journal::free(&home, &name, None) };
+        if let Err(e) = std::fs::create_dir_all(&home).and_then(|()| std::fs::rename(from, &to)) {
             return self.say(format!("Couldn’t bring it back: {e}. It’s still in {}.", from.display()));
         }
-        self.journal.read_note(&to);
+        self.journal.read_notes();
         self.listed += 1;
-        self.go(Page::Note(to), tx);
+        if open {
+            self.go(Page::Note(to), tx);
+        }
     }
 
     /// Writes the page to its file. False when it isn't safely on disk.
@@ -992,7 +1181,7 @@ impl App {
     pub fn act(&mut self, keep: bool, tx: &mut Tx) {
         match self.toast.take().and_then(|t| t.act) {
             Some(Act::Undo) => self.undo(false, tx),
-            Some(Act::Restore(from, to)) => self.restore(&from, &to, tx),
+            Some(Act::Restore { from, to, open }) => self.restore(&from, &to, open, tx),
             Some(Act::Conflict) if keep => {
                 self.disk = std::fs::read_to_string(self.path()).ok();
                 self.save();
@@ -1014,7 +1203,8 @@ impl App {
     pub fn open_palette(&mut self, tx: &mut Tx) {
         self.save();
         self.keys = false;
-        self.palette = Some(Palette { query: TextEdit::default(), at: 0 });
+        self.palette = Some(Palette { query: TextEdit::default(), at: 0, offers: vec![] });
+        self.look();
         tx.focus_when_shown("query", false);
     }
 
@@ -1026,49 +1216,391 @@ impl App {
     }
 
     /// What the palette offers for what's typed in it.
-    pub fn offers(&self) -> Vec<Go> {
-        let Some(p) = &self.palette else { return vec![] };
-        let q = p.query.text.trim().to_lowercase();
-        let mut commands = vec![Command::New, Command::Today, Command::Fold, Command::Sidebar, Command::Dark, Command::Keys, Command::Folder, Command::Reveal];
+    fn offers(&self, typed: &str) -> Vec<Offer> {
+        let mut commands = vec![Command::New, Command::Today, Command::NewFolder, Command::Folder, Command::Alone, Command::Fold, Command::Sidebar, Command::Dark, Command::Keys, Command::Reveal];
         if matches!(self.page, Page::Note(_)) {
             commands.push(Command::Delete);
         }
-        if q.is_empty() {
+        let Some(q) = Query::new(typed) else {
             let notes = self.journal.recent_notes().into_iter().map(|n| Page::Note(n.0.clone())).filter(|p| *p != self.page).take(3);
             let days = self.journal.days.keys().rev().map(|&d| Page::Day(d)).filter(|p| *p != self.page).take(3);
-            return notes.chain(days).map(Go::Open).chain(commands.into_iter().map(Go::Run)).collect();
+            let open = notes.chain(days).map(|p| Offer { label: self.called(&p), go: Go::Open(p), marks: vec![] });
+            return open.chain(commands.into_iter().map(|c| Offer { go: Go::Run(c), label: c.label(self).into(), marks: vec![] })).collect();
+        };
+        let picks: Vec<_> = self.picks().into_iter().filter(|p| p.0 == q.folded() || (q.folded().chars().count() >= 3 && p.0.starts_with(q.folded()))).collect();
+        let picked = |page: &Page| {
+            let id = self.journal.id(page);
+            picks.iter().filter(|p| p.1 == id).map(|p| p.2).max().unwrap_or(0)
+        };
+        // A typo is only forgiven when nothing matches without one.
+        let look = |typos| {
+            let found = self.journal.search(&q, typos, &picked);
+            let mut runs: Vec<_> = commands.iter().filter_map(|&c| Some((c, search::name(&q, &search::Field::new(c.label(self)), c.also(), false, typos)?))).collect();
+            runs.sort_by(|a, b| b.1.quality.total_cmp(&a.1.quality));
+            (found, runs)
+        };
+        let (mut found, mut runs) = look(false);
+        if !found.iter().flatten().any(|h| h.strong) && !runs.iter().any(|r| r.1.strong) {
+            (found, runs) = look(true);
         }
-        let mut out: Vec<Go> = journal::named(&q).map(|d| Go::Open(Page::Day(d))).into_iter().collect();
-        out.extend(self.journal.search(&q, 40).into_iter().map(|(page, block)| match block {
-            Some(i) => Go::Block(page, i),
-            None => Go::Open(page),
-        }));
-        out.extend(commands.into_iter().filter(|c| c.label(self).to_lowercase().contains(&q)).map(Go::Run));
+        let mut out = vec![];
+        let date = journal::named(q.folded());
+        if let Some(d) = date {
+            out.push(Offer { go: Go::Open(Page::Day(d)), label: journal::long(d), marks: vec![] });
+        }
+        // The group with the best match comes first. Only a command called exactly this can come
+        // before writing that says it.
+        let mut groups: Vec<(u8, Vec<Offer>)> = vec![];
+        for (hits, most) in found.into_iter().zip([10, 40, 5]) {
+            let best = hits.iter().map(|h| search::class(h.quality).min(2)).max().unwrap_or(0);
+            let shown = hits.into_iter().filter(|h| h.block.is_some() || date.is_none_or(|d| h.page != Page::Day(d))).take(most);
+            groups.push((best, shown.map(|h| {
+                let go = match h.block {
+                    Some((i, at)) => Go::Block(h.page, i, at.end),
+                    None => Go::Open(h.page),
+                };
+                Offer { go, label: h.label, marks: h.marks }
+            }).collect()));
+        }
+        // One that only goes by another name comes after what's called this.
+        let best = runs.iter().map(|r| search::class(if r.1.marks.is_empty() { r.1.quality.min(0.65) } else { r.1.quality })).max().unwrap_or(0);
+        groups.push((best, runs.into_iter().map(|(c, m)| Offer { go: Go::Run(c), label: c.label(self).into(), marks: m.marks }).collect()));
+        groups.sort_by_key(|g| std::cmp::Reverse(g.0));
+        out.extend(groups.into_iter().flat_map(|g| g.1));
         out
     }
 
+    /// Looks again, after the query changed.
+    pub fn look(&mut self) {
+        if let Some(p) = &self.palette {
+            let offers = self.offers(&p.query.text);
+            if let Some(p) = &mut self.palette {
+                (p.offers, p.at) = (offers, 0);
+            }
+        }
+    }
+
+    /// What was searched for, the page chosen for it, and when. The same search finds it first.
+    fn picks(&self) -> Vec<(String, String, i64)> {
+        let now = jiff::Timestamp::now().as_second();
+        let mut all: Vec<(String, String, i64)> = self.prefs.get("picks").unwrap_or_default();
+        all.retain(|p| now - p.2 < PICKED);
+        all
+    }
+
+    fn pick(&mut self, page: &Page) {
+        let Some(q) = self.palette.as_ref().and_then(|p| Query::new(&p.query.text)) else { return };
+        let (query, id) = (q.folded().to_owned(), self.journal.id(page));
+        let mut all = self.picks();
+        all.retain(|p| (&p.0, &p.1) != (&query, &id));
+        all.insert(0, (query, id, jiff::Timestamp::now().as_second()));
+        all.truncate(PICKS);
+        let _ = self.prefs.set("picks", &all);
+    }
+
+    pub fn called(&self, page: &Page) -> String {
+        match page {
+            Page::Day(d) => journal::name(*d),
+            Page::Note(p) | Page::File(p) => self.journal.notes.get(p).map_or(journal::UNTITLED, |n| n.name()).to_owned(),
+        }
+    }
+
     pub fn choose(&mut self, go: Go, tx: &mut Tx) {
+        if let Go::Open(page) | Go::Block(page, ..) = &go {
+            self.pick(page);
+        }
         self.palette = None;
         match go {
             Go::Open(page) => self.go(page, tx),
-            Go::Block(page, i) => {
+            Go::Block(page, i, at) => {
                 self.go(page.clone(), tx);
                 if self.page == page
                     && let Some(&id) = self.tree.order().get(i)
                 {
-                    self.focus(id, Some(usize::MAX), tx);
-                    tx.scroll_center(block_key(id));
+                    self.focus(id, Some(at), tx);
+                    tx.scroll_center(here_key(id));
                 }
             }
             Go::Run(c) => self.run(c, tx),
         }
     }
 
+    // ---- the sidebar ----
+
+    pub fn open_menu(&mut self, on: On, x: f32, y: f32, tx: &mut Tx) {
+        // Saving may give the open note's file another name.
+        let here = on == On::Page(self.page.clone());
+        self.save();
+        let on = if here { On::Page(self.page.clone()) } else { on };
+        let items = match &on {
+            On::Page(page) => match (page, self.file(page).exists()) {
+                (Page::Note(_), true) => vec![Item::Rename, Item::Move, Item::Copy, Item::Reveal, Item::Delete],
+                (Page::Note(_), false) => vec![Item::Rename, Item::Delete],
+                (_, true) => vec![Item::Copy, Item::Reveal],
+                // Nothing's been written, so there's nothing to do with it.
+                _ => return,
+            },
+            On::Folder(_) => vec![Item::NewNote, Item::Rename, Item::Reveal, Item::Delete],
+            On::Vaults => {
+                let vaults = self.vaults();
+                let many = vaults.len() > 1;
+                let items = vaults.into_iter().map(Item::Vault).chain([Item::OpenVault, Item::Reveal]);
+                items.chain(many.then_some(Item::Forget)).collect()
+            }
+        };
+        let back = tx.focused().map(str::to_owned);
+        self.menu = Some(Menu { on, x, y, items, at: None, back });
+    }
+
+    pub fn close_menu(&mut self, tx: &mut Tx) {
+        if let Some(back) = self.menu.take().and_then(|m| m.back) {
+            tx.focus_when_shown(back, false);
+        }
+    }
+
+    pub fn pick_item(&mut self, item: Item, tx: &mut Tx) {
+        if item == Item::Move {
+            let mut folders = vec![self.journal.notes_folder()];
+            folders.extend(self.journal.folders.iter().cloned());
+            if let Some(m) = &mut self.menu
+                && let On::Page(Page::Note(p)) = &m.on
+            {
+                folders.retain(|f| p.parent() != Some(f));
+                (m.items, m.at) = (folders.into_iter().map(Item::To).chain([Item::NewFolder]).collect(), None);
+            }
+            return;
+        }
+        let Some(on) = self.menu.as_ref().map(|m| m.on.clone()) else { return };
+        self.close_menu(tx);
+        match (item, on) {
+            (Item::Rename, On::Page(page)) => {
+                self.go(page.clone(), tx);
+                if self.page == page {
+                    self.focus_title(tx);
+                    let len = self.head.text.len();
+                    self.head.set_selection(0, len);
+                }
+            }
+            (Item::Rename, On::Folder(folder)) => self.name_folder(Some(folder), None, tx),
+            (Item::NewFolder, On::Page(page)) => self.name_folder(None, Some(page), tx),
+            (Item::To(folder), On::Page(page)) => self.move_note(page, &folder),
+            (Item::Copy, On::Page(page)) if page == self.page => tx.copy(self.source()),
+            (Item::Copy, On::Page(page)) => match std::fs::read_to_string(self.file(&page)) {
+                Ok(source) => tx.copy(source),
+                Err(e) => self.say(format!("Couldn’t copy “{}”: {e}.", self.called(&page))),
+            },
+            (Item::Reveal, On::Page(page)) => self.reveal(&self.file(&page), tx),
+            (Item::Reveal, On::Folder(folder)) => self.reveal(&folder, tx),
+            (Item::Reveal, On::Vaults) => self.reveal(&self.journal.folder.clone(), tx),
+            (Item::Delete, On::Page(page)) => self.delete_note(page, tx),
+            (Item::Delete, On::Folder(folder)) => self.delete_folder(&folder, tx),
+            (Item::NewNote, On::Folder(folder)) => self.new_note(&folder, tx),
+            (Item::Vault(folder), _) => self.open_vault(folder, tx),
+            (Item::OpenVault, _) => self.run(Command::Folder, tx),
+            (Item::Forget, _) => {
+                let gone = self.journal.folder.clone();
+                if let Some(next) = self.vaults().into_iter().find(|v| *v != gone) {
+                    self.open_vault(next, tx);
+                    if self.journal.folder != gone {
+                        let left: Vec<PathBuf> = self.vaults().into_iter().filter(|v| *v != gone).collect();
+                        let _ = self.prefs.set("vaults", &left);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Every vault there is to open, by name. A vault is a folder with a journal and notes in it.
+    pub fn vaults(&self) -> Vec<PathBuf> {
+        let mut all: Vec<PathBuf> = self.prefs.get("vaults").unwrap_or_default();
+        all.retain(|v| v.is_dir() && *v != self.journal.folder);
+        all.push(self.journal.folder.clone());
+        all.sort_by_key(|v| vault_name(v).to_lowercase());
+        all
+    }
+
+    pub fn open_vault(&mut self, folder: PathBuf, tx: &mut Tx) {
+        if folder == self.journal.folder {
+            return;
+        }
+        if !folder.is_dir() {
+            return self.say(format!("“{}” isn’t there any more.", folder.display()));
+        }
+        self.settle_on(None);
+        if !self.save() {
+            return;
+        }
+        let mut vaults = self.vaults();
+        vaults.retain(|v| *v != folder);
+        vaults.push(folder.clone());
+        let _ = self.prefs.set("vaults", &vaults);
+        let _ = self.prefs.set("folder", &folder);
+        self.journal = Journal::open(folder);
+        self.listed += 1;
+        self.toast = None;
+        self.naming = None;
+        // The same day in another vault is another page.
+        self.turned += 1;
+        self.load(Page::Day(journal::today()));
+        self.seen.set((self.seen.get().0, 0.0));
+        self.scroll.set(0.0);
+        self.named.set(0.0);
+        self.start_noise(tx);
+        self.arrive(tx);
+    }
+
+    pub fn is_closed(&self, folder: &Path) -> bool {
+        self.closed.iter().any(|c| c == folder)
+    }
+
+    /// Opens or closes a folder in the sidebar.
+    pub fn set_closed(&mut self, folder: &Path, closed: bool) {
+        self.closed.retain(|c| c != folder);
+        if closed {
+            self.closed.push(folder.to_owned());
+        }
+        self.listed += 1;
+        let _ = self.prefs.set("closed", &self.closed);
+    }
+
+    /// Starts naming a folder: an old one, or a new one to put `note` in.
+    pub fn name_folder(&mut self, folder: Option<PathBuf>, note: Option<Page>, tx: &mut Tx) {
+        let mut name = TextEdit::new(folder.as_deref().map(vault_name).unwrap_or_default());
+        let len = name.text.len();
+        name.set_selection(0, len);
+        self.naming = Some(Naming { folder, note, name });
+        self.palette = None;
+        if !self.sidebar {
+            self.run(Command::Sidebar, tx);
+        }
+        tx.focus_when_shown(NAMING, false);
+        tx.scroll_into_view(NAMING);
+    }
+
+    pub fn naming(&mut self) -> &mut TextEdit {
+        self.naming.as_mut().map_or(&mut self.scratch, |n| &mut n.name)
+    }
+
+    /// The name's been typed, or nothing was.
+    pub fn named_folder(&mut self, keep: bool) {
+        let Some(Naming { folder, note, name }) = self.naming.take() else { return };
+        self.listed += 1;
+        if !keep || name.text.trim().is_empty() {
+            return;
+        }
+        let name = journal::safe(&name.text);
+        let Some(was) = folder else {
+            let new = self.journal.notes_folder().join(&name);
+            if let Err(e) = std::fs::create_dir_all(&new) {
+                return self.say(format!("Couldn’t make “{name}”: {e}."));
+            }
+            self.journal.folders.insert(new.clone());
+            if let Some(note) = note {
+                self.move_note(note, &new);
+            }
+            return;
+        };
+        let to = was.with_file_name(&name);
+        if to == was || !self.save() {
+            return;
+        }
+        // Only the case may be changing, which some systems say is there already.
+        if to.exists() && to.canonicalize().ok() != was.canonicalize().ok() {
+            return self.say(format!("There’s already a folder called “{name}”."));
+        }
+        if let Err(e) = std::fs::rename(&was, &to) {
+            return self.say(format!("Couldn’t rename “{}”: {e}.", vault_name(&was)));
+        }
+        if let Page::Note(p) = &self.page
+            && let Ok(rest) = p.strip_prefix(&was)
+        {
+            self.page = Page::Note(to.join(rest));
+        }
+        self.journal.read_notes();
+    }
+
+    pub fn move_note(&mut self, page: Page, folder: &Path) {
+        self.over = None;
+        let open = page == self.page;
+        if open && !self.save() {
+            return;
+        }
+        let Page::Note(from) = (if open { self.page.clone() } else { page }) else { return };
+        if from.parent() == Some(folder) {
+            return;
+        }
+        let to = journal::free(folder, &from.file_stem().unwrap_or_default().to_string_lossy(), None);
+        if from.exists()
+            && let Err(e) = std::fs::create_dir_all(folder).and_then(|()| std::fs::rename(&from, &to))
+        {
+            return self.say(format!("Couldn’t move “{}”: {e}.", self.called(&Page::Note(from))));
+        }
+        if let Some(note) = self.journal.notes.remove(&from) {
+            self.journal.notes.insert(to.clone(), note);
+        }
+        if open {
+            self.page = Page::Note(to);
+        }
+        // So you can see where it went.
+        self.set_closed(folder, false);
+    }
+
+    /// A folder goes to the Deleted folder with everything in it.
+    fn delete_folder(&mut self, folder: &Path, tx: &mut Tx) {
+        self.settle_on(None);
+        if !self.save() {
+            return;
+        }
+        let name = vault_name(folder);
+        let deleted = self.journal.deleted_folder();
+        let to = journal::free_folder(&deleted, &name);
+        if let Err(e) = std::fs::create_dir_all(&deleted).and_then(|()| std::fs::rename(folder, &to)) {
+            return self.say(format!("Couldn’t delete “{name}”: {e}."));
+        }
+        self.journal.read_notes();
+        self.listed += 1;
+        if matches!(&self.page, Page::Note(p) if p.starts_with(folder)) {
+            self.go(Page::Day(journal::today()), tx);
+        }
+        self.toast = Some(Toast { text: format!("Moved “{name}” and its notes to the Deleted folder."), act: Some(Act::Restore { from: to, to: folder.to_owned(), open: false }), until: None });
+    }
+
+    fn reveal(&mut self, path: &Path, tx: &mut Tx) {
+        let path = if path.exists() { path } else { &self.journal.folder };
+        if tx.reveal_path(path).is_err() {
+            self.say(format!("Your journal is in {}.", self.journal.folder.display()));
+        }
+    }
+
     pub fn run(&mut self, c: Command, tx: &mut Tx) {
         match c {
             Command::Today => return self.go(Page::Day(journal::today()), tx),
-            Command::New => return self.new_note(tx),
-            Command::Delete => return self.delete_note(tx),
+            Command::New => {
+                // Beside the one that's open.
+                let folder = match &self.page {
+                    Page::Note(p) => p.parent().map(Path::to_owned),
+                    _ => None,
+                };
+                return self.new_note(&folder.unwrap_or(self.journal.notes_folder()), tx);
+            }
+            Command::NewFolder => return self.name_folder(None, None, tx),
+            Command::Alone => {
+                self.alone = !self.alone;
+                self.whole = false;
+                // The caret goes back to the paragraph it all came from.
+                if let Some(me) = self.me.filter(|&me| self.tree.has(me)) {
+                    let top = self.tree.chain(me)[0];
+                    if self.alone && top != me {
+                        self.settle_on(Some(top));
+                        self.field(top).set_caret(usize::MAX);
+                    }
+                    tx.keep_on_screen(block_key(top));
+                }
+                let at = self.me.unwrap_or(self.tree.paragraphs()[0]);
+                self.slide(at, tx);
+            }
+            Command::Delete => return self.delete_note(self.page.clone(), tx),
             Command::Fold => {
                 // Whatever you were looking at stays where it is.
                 let top = self.tops.borrow().iter().find(|p| p.1 > self.scroll.get() + 24.0).map(|p| p.0);
@@ -1095,23 +1627,14 @@ impl App {
             }
             Command::Reveal => {
                 self.save();
-                let path = if self.path().exists() { self.path() } else { self.journal.folder.clone() };
-                if tx.reveal_path(&path).is_err() {
-                    self.say(format!("Your journal is in {}.", self.journal.folder.display()));
-                }
+                self.reveal(&self.path(), tx);
             }
             Command::Folder => {
                 let mut options = rune::FileDialogOptions::new();
-                options.title = "Keep your journal in".into();
-                options.directory = Some(self.journal.folder.clone()).filter(|f| f.is_dir());
+                options.title = "Choose a folder for the vault".into();
+                options.directory = self.journal.folder.parent().filter(|f| f.is_dir()).map(Path::to_owned);
                 tx.open_folder(options, |s: &mut App, answer, tx| match answer {
-                    Ok(Some(folder)) if s.save() => {
-                        let _ = s.prefs.set("folder", &folder);
-                        s.journal = Journal::open(folder);
-                        s.listed += 1;
-                        s.load(Page::Day(journal::today()));
-                        s.arrive(tx);
-                    }
+                    Ok(Some(folder)) => s.open_vault(folder, tx),
                     Err(e) => s.say(format!("Couldn’t show the folder dialog: {e}.")),
                     _ => {}
                 });
@@ -1139,9 +1662,28 @@ impl Command {
             Command::Sidebar if s.sidebar => "Hide the sidebar",
             Command::Sidebar => "Show the sidebar",
             Command::Dark => "Switch between light and dark",
-            Command::Folder => "Keep the journal in another folder…",
+            Command::Folder => "Open or create a vault…",
+            Command::NewFolder => "New folder for notes…",
+            Command::Alone if s.alone => "Show thoughts",
+            Command::Alone => "Hide thoughts",
             Command::Reveal => "Show this page’s file",
             Command::Keys => "Keyboard shortcuts",
+        }
+    }
+
+    /// Other words someone might look for it by.
+    fn also(self) -> &'static [&'static str] {
+        match self {
+            Command::New => &["create", "add"],
+            Command::Delete => &["remove", "trash"],
+            Command::Fold => &["collapse", "expand"],
+            Command::Dark => &["theme", "appearance", "night mode"],
+            Command::Folder => &["switch", "change location", "directory", "workspace"],
+            Command::NewFolder => &["create", "organize", "group"],
+            Command::Alone => &["main thread", "children", "focus"],
+            Command::Reveal => &["reveal", "open in Finder", "Explorer"],
+            Command::Keys => &["help", "hotkeys"],
+            Command::Today | Command::Sidebar => &[],
         }
     }
 }
@@ -1180,6 +1722,15 @@ pub fn block_key(id: Id) -> String {
     format!("block-{id}")
 }
 
+/// As far down the page as the block is. Bringing this into view never moves the page sideways,
+/// which would be a jump.
+pub fn here_key(id: Id) -> String {
+    format!("here-{id}")
+}
+
+/// The name of a folder while it's being typed.
+pub const NAMING: &str = "naming-field";
+
 /// The title of a note.
 pub const TITLE: &str = "title-field";
 
@@ -1211,6 +1762,10 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         } else {
             tx.wake_at(until);
         }
+    }
+    if s.slid_at.is_some_and(|t| t <= now) {
+        s.slid_at = None;
+        changed = true;
     }
     if s.save_at.is_some_and(|t| t <= now) {
         let quiet = s.toast.is_none();
@@ -1245,6 +1800,9 @@ pub fn close_request(s: &mut App, _: &mut Tx) -> CloseResponse {
 /// Shortcuts that work anywhere in the window.
 pub fn shortcut(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let m = ev.mods;
+    if s.menu.is_some() {
+        return menu_key(s, ev, tx);
+    }
     if s.palette.is_some() {
         return palette_key(s, ev, tx);
     }
@@ -1260,6 +1818,7 @@ pub fn shortcut(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 ('t', false) => s.run(Command::Today, tx),
                 ('n', false) => s.run(Command::New, tx),
                 ('.', false) => s.run(Command::Fold, tx),
+                ('e', false) => s.run(Command::Alone, tx),
                 ('\\', false) => s.run(Command::Sidebar, tx),
                 ('/' | '?', _) => s.run(Command::Keys, tx),
                 ('[', false) => s.turn(false, tx),
@@ -1275,6 +1834,11 @@ pub fn shortcut(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             true
         }
+        Key::Escape | Key::Enter if s.naming.as_ref().is_some_and(|n| !n.name.is_composing()) => {
+            s.named_folder(ev.key == Key::Enter);
+            tx.blur();
+            true
+        }
         Key::Escape if s.keys => {
             s.keys = false;
             true
@@ -1285,6 +1849,11 @@ pub fn shortcut(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Escape => {
             s.let_go(tx);
+            true
+        }
+        // With the caret nowhere, or in a note's title, the writing is the place to start.
+        Key::Up | Key::Down | Key::Left | Key::Right if m.alt && !m.cmd && !m.shift && !s.keys && s.me.is_none() => {
+            s.hop(&ev.key, tx);
             true
         }
         _ if m.cmd || m.alt || m.ctrl || m.logo || s.keys || tx.focused().is_some() => false,
@@ -1305,10 +1874,34 @@ pub fn shortcut(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
+/// Nothing gets past an open menu.
+fn menu_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let Some(m) = &mut s.menu else { return false };
+    let n = m.items.len();
+    match &ev.key {
+        Key::Down => m.at = Some(m.at.map_or(0, |at| (at + 1) % n)),
+        Key::Up => m.at = Some(m.at.map_or(n - 1, |at| (at + n - 1) % n)),
+        Key::Home => m.at = Some(0),
+        Key::End => m.at = Some(n - 1),
+        Key::Enter => {
+            if let Some(item) = m.at.map(|at| m.items[at].clone()) {
+                s.pick_item(item, tx);
+            }
+        }
+        Key::Text(t) if t == " " => {
+            if let Some(item) = m.at.map(|at| m.items[at].clone()) {
+                s.pick_item(item, tx);
+            }
+        }
+        Key::Escape | Key::Tab => s.close_menu(tx),
+        _ => {}
+    }
+    true
+}
+
 fn palette_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let offers = s.offers();
     let Some(p) = &mut s.palette else { return false };
-    let last = offers.len().saturating_sub(1);
+    let last = p.offers.len().saturating_sub(1);
     match &ev.key {
         Key::Escape => s.close_palette(tx),
         Key::Down => {
@@ -1320,7 +1913,7 @@ fn palette_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             tx.scroll_into_view(format!("offer-{}", p.at));
         }
         Key::Enter => {
-            if let Some(go) = offers.get(p.at.min(last)).cloned() {
+            if let Some(go) = p.offers.get(p.at.min(last)).map(|o| o.go.clone()) {
                 s.choose(go, tx);
             }
         }

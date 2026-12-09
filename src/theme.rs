@@ -11,6 +11,8 @@ pub struct Theme {
     /// Things that float: the palette, the toast.
     pub raised: Color,
     pub ink: Color,
+    /// Names in a list, beside the one that's open.
+    pub soft: Color,
     pub muted: Color,
     pub line: Color,
     /// The lines from a block to what it led to.
@@ -39,6 +41,7 @@ impl Theme {
             block: page,
             raised: grey(0x0a, 0xff),
             ink,
+            soft: grey(0xc4, 0x3a),
             muted: grey(0x8f, 0x73),
             line: grey(0x26, 0xe5),
             wire: grey(0x52, 0xb0),
@@ -64,7 +67,11 @@ pub const HEADING: TextStyle = TextStyle::new(40.0, 400.0).family(PIXEL).lh(HEAD
 pub const NAME: TextStyle = TextStyle::new(16.0, 400.0).family(PIXEL).lh(20.0);
 /// Capitals over a group of things.
 pub const HEAD: TextStyle = TextStyle::new(12.0, 400.0).family(PIXEL).lh(16.0).tracking(0.9);
-pub const NUMBER: TextStyle = TextStyle::new(14.0, 400.0).family(PIXEL).lh(20.0);
+/// The sidebar: a group's name, a page's, the one that's open, and the date beside it.
+pub const GROUP: TextStyle = TextStyle::new(12.0, 500.0).lh(16.0);
+pub const ROW: TextStyle = TextStyle::new(14.0, 420.0).lh(20.0);
+pub const HERE: TextStyle = TextStyle::new(14.0, 520.0).lh(20.0);
+pub const DATE: TextStyle = TextStyle::new(12.0, 450.0).lh(20.0);
 pub const TITLE: TextStyle = TextStyle::new(14.0, 550.0).lh(20.0);
 pub const LABEL: TextStyle = TextStyle::new(13.0, 450.0).lh(20.0);
 pub const SMALL: TextStyle = TextStyle::new(12.0, 450.0).lh(16.0);

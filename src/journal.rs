@@ -1,13 +1,14 @@
 //! The journal on disk: a folder with one plain Markdown file for each day, and one inside it for
 //! notes, which are about a subject rather than a day.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use jiff::civil::Date;
 use jiff::{ToSpan, ZonedDateTime};
 
+use crate::search::{self, Query};
 use crate::tree::Tree;
 
 /// A day runs until four in the morning, so a late night still belongs to the day it was.
@@ -27,11 +28,14 @@ pub struct Day {
     pub title: String,
     /// Each block's text, in reading order.
     pub blocks: Vec<String>,
+    /// The same without case or accents, to search.
+    folded: Vec<String>,
 }
 
 impl Day {
     pub fn of(t: &Tree) -> Day {
-        Day { title: t.title().to_owned(), blocks: t.order().into_iter().map(|id| t[id].body.text.clone()).collect() }
+        let blocks: Vec<String> = t.order().into_iter().map(|id| t[id].body.text.clone()).collect();
+        Day { title: t.title().to_owned(), folded: blocks.iter().map(|b| search::fold(b)).collect(), blocks }
     }
 }
 
@@ -82,22 +86,37 @@ pub fn titled<'a>(source: &'a str, path: &Path) -> (String, &'a str) {
 
 /// A file in `folder` for something called `title`, which is either `now` or not there yet.
 pub fn free(folder: &Path, title: &str, now: Option<&Path>) -> PathBuf {
-    // Only what every system allows in a file's name.
+    let stem = safe(title);
+    let same = |p: &Path| now.is_some_and(|n| n == p || (n.exists() && n.canonicalize().ok() == p.canonicalize().ok()));
+    numbered(&stem).map(|n| folder.join(format!("{n}.whorl"))).find(|p| same(p) || !p.exists()).expect("a name nobody has used")
+}
+
+/// A folder in `folder` called `name`, or as near as there's room for.
+pub fn free_folder(folder: &Path, name: &str) -> PathBuf {
+    numbered(name).map(|n| folder.join(n)).find(|p| !p.exists()).expect("a name nobody has used")
+}
+
+fn numbered(name: &str) -> impl Iterator<Item = String> {
+    std::iter::once(name.to_owned()).chain((2..).map(move |n| format!("{name} {n}")))
+}
+
+/// `title` as the name of a file or folder: only what every system allows in one.
+pub fn safe(title: &str) -> String {
     let plain: String = title.chars().map(|c| if c.is_control() || "/\\:*?\"<>|".contains(c) { ' ' } else { c }).collect();
     let short: String = plain.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
     let mut stem = short.trim_matches(['.', ' ']);
     if stem.is_empty() || ["con", "prn", "aux", "nul"].contains(&stem.to_lowercase().as_str()) {
         stem = UNTITLED;
     }
-    let same = |p: &Path| now.is_some_and(|n| n == p || (n.exists() && n.canonicalize().ok() == p.canonicalize().ok()));
-    let names = std::iter::once(stem.to_owned()).chain((2..).map(|n| format!("{stem} {n}")));
-    names.map(|n| folder.join(format!("{n}.whorl"))).find(|p| same(p) || !p.exists()).expect("a name nobody has used")
+    stem.to_owned()
 }
 
 pub struct Journal {
     pub folder: PathBuf,
     pub days: BTreeMap<Date, Day>,
     pub notes: BTreeMap<PathBuf, Note>,
+    /// The folders notes are kept in, which are folders inside the notes folder.
+    pub folders: BTreeSet<PathBuf>,
 }
 
 impl Journal {
@@ -112,13 +131,34 @@ impl Journal {
                 days.insert(date, Day::of(&Tree::parse(&source)));
             }
         }
-        let mut journal = Journal { folder, days, notes: BTreeMap::new() };
-        for entry in std::fs::read_dir(journal.notes_folder()).into_iter().flatten().flatten() {
-            if entry.path().extension().is_some_and(|e| e == "whorl") {
-                journal.read_note(&entry.path());
+        let mut journal = Journal { folder, days, notes: BTreeMap::new(), folders: BTreeSet::new() };
+        journal.read_notes();
+        journal
+    }
+
+    /// Reads every note again, after a folder of them has moved.
+    pub fn read_notes(&mut self) {
+        self.notes.clear();
+        self.folders.clear();
+        let mut left = vec![self.notes_folder()];
+        while let Some(folder) = left.pop() {
+            for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+                let path = entry.path();
+                // Not through links, which could go round in circles.
+                if entry.file_type().is_ok_and(|t| t.is_dir()) && !entry.file_name().to_string_lossy().starts_with('.') {
+                    self.folders.insert(path.clone());
+                    left.push(path);
+                } else if path.extension().is_some_and(|e| e == "whorl") {
+                    self.read_note(&path);
+                }
             }
         }
-        journal
+    }
+
+    /// What to call a folder of notes: its name, after any folders it's in.
+    pub fn folder_name(&self, folder: &Path) -> String {
+        let inside = folder.strip_prefix(self.notes_folder()).unwrap_or(folder);
+        inside.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join(" / ")
     }
 
     pub fn notes_folder(&self) -> PathBuf {
@@ -159,23 +199,127 @@ impl Journal {
         }
     }
 
-    /// Notes with every word of `query` in their title, then blocks with every word in them: the
-    /// page, and which block of it. Newest first, notes before days.
-    pub fn search(&self, query: &str, limit: usize) -> Vec<(Page, Option<usize>)> {
-        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-        if words.is_empty() {
-            return vec![];
+    /// How this page is remembered: the same wherever the folder is.
+    pub fn id(&self, page: &Page) -> String {
+        match page {
+            Page::Day(d) => d.to_string(),
+            Page::Note(p) | Page::File(p) => p.strip_prefix(&self.folder).unwrap_or(p).to_string_lossy().into_owned(),
         }
-        let has = |text: &str| {
-            let low = text.to_lowercase();
-            words.iter().all(|w| low.contains(w))
-        };
-        let notes = self.recent_notes();
-        let titles = notes.iter().filter(|n| has(&n.1.title)).map(|n| (Page::Note(n.0.clone()), None));
-        let pages = notes.iter().map(|n| (Page::Note(n.0.clone()), &n.1.text)).chain(self.days.iter().rev().map(|d| (Page::Day(*d.0), d.1)));
-        let blocks = pages.flat_map(|(page, text)| text.blocks.iter().enumerate().filter(|b| has(b.1)).map(move |b| (page.clone(), Some(b.0))));
-        titles.chain(blocks).take(limit).collect()
     }
+
+    /// Notes called something like `q`, then writing that says it, then days it names, each best
+    /// first. `picked` says when a page was last chosen for this.
+    pub fn search(&self, q: &Query, typos: bool, picked: &dyn Fn(&Page) -> i64) -> [Vec<Hit>; 3] {
+        let now = today();
+        let (mut titles, mut writing, mut days) = (vec![], vec![], vec![]);
+        // A long journal is shared out, so every letter typed still answers at once.
+        let notes = self.recent_notes().into_iter().map(|(path, n)| {
+            let age = n.changed.elapsed().map_or(0.0, |t| t.as_secs_f32() / 86400.0);
+            (Page::Note(path.clone()), n.title.clone(), &n.text, age)
+        });
+        let dates = self.days.iter().rev().map(|(d, text)| {
+            let age = d.until(now).map_or(0.0, |s| s.get_days() as f32);
+            (Page::Day(*d), d.strftime("%A, %B %-d, %Y").to_string(), text, age)
+        });
+        let pages: Vec<_> = notes.chain(dates).map(|(page, title, text, age)| (picked(&page), page, title, text, age)).collect();
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let each = pages.len().div_ceil(cores).max(64);
+        let parts: Vec<_> = std::thread::scope(|s| {
+            let parts: Vec<_> = pages.chunks(each).map(|part| s.spawn(|| search_pages(part, q, typos))).collect();
+            parts.into_iter().map(|p| p.join().expect("a search that ends")).collect()
+        });
+        for [t, w, d] in parts {
+            titles.extend(t);
+            writing.extend(w);
+            days.extend(d);
+        }
+        // Being recent or chosen before settles it between matches that are about as good.
+        let order = |h: &Hit| (search::class(h.quality).min(2), h.picked, search::class(h.quality), h.whole);
+        titles.sort_by(|a, b| order(b).cmp(&order(a)).then(b.score.total_cmp(&a.score)));
+        let tier = |h: &Hit| if h.quality >= 1.0 + search::PHRASE_BONUS { 2 } else { i32::from(h.quality >= search::PREFIX) };
+        writing.sort_by(|a, b| (tier(b), b.picked).cmp(&(tier(a), a.picked)).then(b.quality.total_cmp(&a.quality)).then(b.score.total_cmp(&a.score)));
+        writing.truncate(MOST);
+        for h in &mut writing {
+            if let Some((i, span)) = &h.block {
+                let text = match &h.page {
+                    Page::Day(d) => &self.days[d],
+                    Page::Note(p) | Page::File(p) => &self.notes[p].text,
+                };
+                (h.label, h.marks) = search::snippet(q, &text.blocks[*i], span, typos);
+            }
+        }
+        [titles, writing, days]
+    }
+}
+
+/// When it was picked, the page, what it's called, what it says, and how many days old it is.
+type Searched<'a> = (i64, Page, String, &'a Day, f32);
+
+fn search_pages(pages: &[Searched], q: &Query, typos: bool) -> [Vec<Hit>; 3] {
+    let (mut titles, mut writing, mut days) = (vec![], vec![], vec![]);
+    for (picked, page, title, text, age) in pages {
+        let (picked, use_) = (*picked, search::recency(*age));
+        let hit = |block, label, marks, quality, strong, whole| Hit { page: page.clone(), block, label, marks, quality, strong, whole, picked, score: quality * use_ };
+        let field = search::Field::new(title);
+        let is_note = matches!(page, Page::Note(_));
+        let found = search::name(q, &field, &[], is_note, typos && is_note).filter(|m| is_note || (m.strong && q.has_letters()));
+        let named = found.is_some();
+        if let Some(m) = found {
+            let to = if is_note { &mut titles } else { &mut days };
+            to.push(hit(None, title.clone(), m.marks, m.quality, m.strong, m.whole));
+        }
+        let before = writing.len();
+        for (i, block) in text.blocks.iter().enumerate() {
+            // Most writing is ruled out here, without a closer look.
+            if !typos && !q.needed().all(|n| q.is_in(n, &text.folded[i])) {
+                continue;
+            }
+            if let Some(p) = search::passage(q, &search::Field::new(block), typos) {
+                writing.push(hit(Some((i, p.span)), String::new(), vec![], p.quality, p.quality >= search::PREFIX, false));
+            }
+        }
+        // Words spread over a page still find it, at the thought with the most of them.
+        if writing.len() == before && !named && !q.is_exact() && q.needed().count() > 1 {
+            let has = |n: usize, i: usize| q.is_in(n, &text.folded[i]) && search::has_word(q, n, &search::Field::new(&text.blocks[i]));
+            let mut held = vec![0; text.blocks.len()];
+            let all = q.needed().all(|n| {
+                let mut any = search::has_word(q, n, &field);
+                for (_, held) in held.iter_mut().enumerate().filter(|h| has(n, h.0)) {
+                    *held += 1;
+                    any = true;
+                }
+                any
+            });
+            let most = held.iter().copied().max().filter(|&m| all && m > 0);
+            if let Some(i) = most.and_then(|m| held.iter().position(|&h| h == m)) {
+                let block = &text.blocks[i];
+                let lit = search::marks(q, &search::Field::new(block), false);
+                let span = lit.first().cloned().unwrap_or(0..0);
+                writing.push(hit(Some((i, span)), String::new(), vec![], SPREAD, true, false));
+            }
+        }
+    }
+    [titles, writing, days]
+}
+
+/// As many passages as anyone would look through.
+const MOST: usize = 40;
+/// Words that are all on a page, but not in one thought.
+const SPREAD: f32 = 0.5;
+
+/// Something search found.
+pub struct Hit {
+    pub page: Page,
+    /// Which block of the page, and where in it the match is.
+    pub block: Option<(usize, std::ops::Range<usize>)>,
+    pub label: String,
+    /// What to light up in the label.
+    pub marks: Vec<std::ops::Range<usize>>,
+    pub quality: f32,
+    pub strong: bool,
+    whole: bool,
+    picked: i64,
+    score: f32,
 }
 
 fn date_of(path: &Path) -> Option<Date> {
@@ -305,7 +449,7 @@ mod tests {
     fn stepping_between_days_skips_empty_ones_and_stops_at_today() {
         let now = today();
         let day = |n: i64| now.checked_sub(n.days()).unwrap();
-        let mut j = Journal { folder: PathBuf::new(), days: BTreeMap::new(), notes: BTreeMap::new() };
+        let mut j = Journal { folder: PathBuf::new(), days: BTreeMap::new(), notes: BTreeMap::new(), folders: BTreeSet::new() };
         for n in [3, 9] {
             j.days.insert(day(n), Day::of(&Tree::parse("x")));
         }

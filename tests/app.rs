@@ -77,9 +77,13 @@ impl Window {
         self.key(Key::Command(c), Mods { cmd: true, ctrl: true, ..Mods::default() });
     }
 
-    /// Types, with `\n` for Enter and `\t` for Tab.
+    /// Types, with `\n` for Enter, `\r` for Ctrl+Enter and `\t` for Tab.
     fn write(&mut self, words: &str) {
         for c in words.chars() {
+            if c == '\r' {
+                self.key(Key::Enter, Mods { cmd: true, ctrl: true, ..Mods::default() });
+                continue;
+            }
             self.press(match c {
                 '\n' => Key::Enter,
                 '\t' => Key::Tab,
@@ -119,14 +123,14 @@ fn read(path: &Path) -> String {
 fn one_point_sets_off_three_thoughts() {
     let mut w = Window::new("three", "");
     // Straight in, with no clicks, then back out to carry on with the entry.
-    w.write("Walked to work.\tI think better moving\nIt was quiet\nThe bakery has gone\n\nThen it rained.");
+    w.write("Walked to work.\tI think better moving\rIt was quiet\rThe bakery has gone\r\rThen it rained.");
     w.reads("Walked to work.\n\n- I think better moving\n- It was quiet\n- The bakery has gone\n\nThen it rained.\n");
 }
 
 #[test]
 fn deeper_and_back_out() {
     let mut w = Window::new("deeper", "");
-    w.write("a\tb\tc\tc2\n\n\nd\n\ne");
+    w.write("a\tb\tc\tc2\r\r\rd\r\re");
     w.reads("a\n\n- b\n  - c\n    - c2\n- d\n\ne\n");
 }
 
@@ -169,7 +173,7 @@ fn undo_takes_back_anything() {
     w.click("toast-undo");
     w.reads(&start);
     assert_eq!(w.here(), "a");
-    w.alt(Key::Down);
+    w.key(Key::Down, Mods { alt: true, shift: true, ..Mods::default() });
     w.reads("One.\n\n- c\n- a\n  - b\n");
     w.write("\"x");
     w.reads("One.\n\n- c\n- a”x\n  - b\n");
@@ -214,14 +218,26 @@ fn enter_splits_and_backspace_joins() {
     for _ in 0..4 {
         w.press(Key::Right);
     }
+    // Inside a box it's a line of the same paragraph.
     w.press(Key::Enter);
-    w.reads("One \n\n- a b\n\ntwo.\n");
+    w.reads("One \\\ntwo.\n\n- a b\n");
     w.press(Key::Backspace);
     w.reads("One two.\n\n- a b\n");
+    // And in plain writing, the next paragraph.
+    let mut w = Window::new("splits-plain", "One two.\n");
+    w.click(&field_key(w.id("One")));
+    w.press(Key::Home);
+    for _ in 0..4 {
+        w.press(Key::Right);
+    }
+    w.press(Key::Enter);
+    w.reads("One \n\ntwo.\n");
+    w.press(Key::Backspace);
+    w.reads("One two.\n");
     w.press(Key::Home);
     w.press(Key::Enter);
     w.write("Zero.");
-    w.reads("Zero.\n\nOne two.\n\n- a b\n");
+    w.reads("Zero.\n\nOne two.\n");
 }
 
 #[test]
@@ -245,7 +261,7 @@ fn clicking_a_thought_opens_it_under_the_pointer() {
 fn a_dash_starts_a_list() {
     let mut w = Window::new("dash", "");
     // Tab nests an item before it has words, and branches after.
-    w.write("One\n- a\n\tb\tthought\n\n");
+    w.write("One\n- a\n\tb\tthought\r\r");
     w.reads("One\n\n* a\n  * b\n\n- thought\n");
     w.write("- c\n\td\n\ne\n\nTwo");
     w.reads("One\n\n* a\n  * b\n\n- thought\n\n* c\n  * d\n* e\n\nTwo\n");
@@ -273,7 +289,7 @@ fn backspace_on_a_first_item_keeps_the_caret() {
     w.press(Key::Home);
     w.press(Key::Backspace);
     w.write("y");
-    w.reads("ya\n\n* b\n");
+    w.reads("ya\n* b\n");
 }
 
 #[test]
@@ -394,7 +410,7 @@ fn an_essay_is_one_centred_column_until_it_branches() {
     let at = |w: &Window, starts: &str| w.rt.presented(&block_key(w.id(starts))).unwrap().0;
     let [x, _, width, _] = at(&w, "One.");
     // The page starts after the sidebar, and leaves room for a scroll bar.
-    assert_eq!((x - 248.0, width), (1400.0 - 12.0 - x - width, 748.0));
+    assert_eq!((x - 264.0, width), (1400.0 - 12.0 - x - width, 748.0));
     w.write("\ta");
     w.settle();
     let (one, a) = (at(&w, "One."), at(&w, "a"));
@@ -504,4 +520,280 @@ fn a_deleted_note_can_be_brought_back() {
     w.click("toast-undo");
     assert_eq!((read(&there).as_str(), gone.exists()), ("# Bread\n\nFlour\n", false));
     w.reads("Flour\n");
+}
+
+#[test]
+fn enter_is_a_new_line_in_a_thought() {
+    let mut w = Window::new("lines", "");
+    w.write("One\ta\nb\n- x\n\ty\n\n\nafter\r1. n\nm\r\rTwo");
+    w.settle();
+    let source = "One\n\n- a\\\n  b\n\n  * x\n    * y\n\n  after\n- 1. n\n  2. m\n\nTwo\n";
+    w.reads(source);
+    assert_eq!(read(&w.file()), source);
+    assert_eq!(whorl::tree::Tree::parse(source).source(), source);
+}
+
+#[test]
+fn a_paragraph_that_branched_keeps_its_lines_and_its_list() {
+    let mut w = Window::new("boxed", "One\n\n- a\n");
+    w.click(&field_key(w.id("One")));
+    w.press(Key::End);
+    w.write("\n- x\ny");
+    let source = "One\n* x\n* y\n\n- a\n";
+    w.reads(source);
+    assert_eq!(whorl::tree::Tree::parse(source).source(), source);
+    for _ in 0..4 {
+        w.ctrl('z');
+    }
+    w.reads("One\n\n- a\n");
+}
+
+#[test]
+fn alt_and_an_arrow_goes_from_thought_to_thought() {
+    let mut w = Window::new("hop", "One two.\n\n- a b\n  - c\n- d\n\nThree.\n");
+    w.press(Key::Escape);
+    for (key, to) in [(Key::Right, "One two."), (Key::Right, "a b"), (Key::Right, "c"), (Key::Right, "c"), (Key::Left, "a b"), (Key::Down, "d"), (Key::Up, "a b"), (Key::Left, "One two."), (Key::Down, "Three."), (Key::Down, "Three.")] {
+        w.alt(key);
+        assert_eq!(w.here(), to);
+    }
+    w.write("!");
+    w.reads("One two.\n\n- a b\n  - c\n- d\n\nThree.!\n");
+}
+
+/// The page slides along to a new column, and back when it goes, rather than jumping.
+#[test]
+fn the_page_slides_along() {
+    let mut w = Window::new("slides", "One.\n\n- a\n  - b\n");
+    w.click(&field_key(w.id("b")));
+    let steps = |w: &mut Window| -> Vec<f32> {
+        let mut last = w.rt.state.seen.get().1;
+        (0..60).map(|_| {
+            w.rt.frame(1.0 / 60.0);
+            let x = w.rt.state.seen.get().1;
+            x - std::mem::replace(&mut last, x)
+        }).collect()
+    };
+    let start = w.rt.state.seen.get().1;
+    assert_eq!(start, 0.0);
+    w.rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    let on = steps(&mut w);
+    assert!(on.iter().all(|s| (0.0..60.0).contains(s)) && on.iter().sum::<f32>() > 200.0, "{on:?}");
+    w.rt.key(KeyEvent { key: Key::Backspace, mods: Mods::default() });
+    let back = steps(&mut w);
+    assert!(back.iter().all(|s| (-60.0..=0.0).contains(s)), "{back:?}");
+    w.settle();
+    assert!(w.rt.state.seen.get().1 < 1.0, "{}", w.rt.state.seen.get().1);
+}
+
+impl Window {
+    fn note(&mut self, title: &str) -> String {
+        self.ctrl('n');
+        self.settle();
+        self.write(title);
+        self.settle();
+        format!("note-{}", self.folder.join(format!("Notes/{title}.whorl")).display())
+    }
+
+    fn right_click(&mut self, key: &str) {
+        let (x, y) = self.rt.find(key).unwrap_or_else(|| panic!("nothing on the page is called {key}"));
+        self.rt.pointer_move(x, y);
+        self.rt.secondary_down(x, y);
+        self.rt.secondary_up(x, y);
+        self.settle();
+    }
+}
+
+#[test]
+fn a_note_in_the_sidebar_has_a_menu() {
+    let mut w = Window::new("menu", "Now.\n");
+    let (bread, soup) = (w.note("Bread"), w.note("Soup"));
+    // Deleting a note that isn't open leaves you where you are, and so does bringing it back.
+    w.right_click(&bread);
+    w.click("menu-delete");
+    let gone = w.folder.join("Deleted/Bread.whorl");
+    assert!(gone.exists() && w.rt.find(&bread).is_none());
+    assert_eq!(w.rt.state.name(), "Soup");
+    w.click("toast-undo");
+    assert!(!gone.exists() && w.rt.find(&bread).is_some());
+    assert_eq!(w.rt.state.name(), "Soup");
+    // Renaming opens it with the old name ready to type over, from the keyboard as well.
+    w.right_click(&bread);
+    w.press(Key::Down);
+    w.press(Key::Enter);
+    w.settle();
+    w.write("Toast");
+    w.settle();
+    assert!(w.folder.join("Notes/Toast.whorl").exists() && !w.folder.join("Notes/Bread.whorl").exists());
+    // Right-clicking another moves the menu to it, and Escape puts it away.
+    w.right_click(&soup);
+    let toast = format!("note-{}", w.folder.join("Notes/Toast.whorl").display());
+    w.right_click(&toast);
+    assert!(w.rt.state.menu.as_ref().is_some_and(|m| m.on == whorl::app::On::Page(w.rt.state.page.clone())));
+    w.press(Key::Escape);
+    w.settle();
+    assert!(w.rt.state.menu.is_none());
+    w.write("!");
+    assert_eq!(w.rt.state.name(), "Toast!");
+    w.right_click(&format!("day-{}", today()));
+    assert!(w.rt.find("menu-copy").is_some() && w.rt.find("menu-delete").is_none());
+}
+
+#[test]
+fn the_menu_opens_at_the_pointer_at_any_size() {
+    let mut w = Window::new("menu-zoom", "Now.\n");
+    let bread = w.note("Bread");
+    w.rt.update(|s, _| s.set_zoom(1.3));
+    w.settle();
+    w.right_click(&bread);
+    let (x, y) = w.rt.find(&bread).unwrap();
+    let at = w.rt.presented("menu").unwrap().0;
+    assert!((at[0] - x).abs() < 2.0 && (at[1] - y).abs() < 2.0, "{at:?} {x} {y}");
+}
+
+#[test]
+fn search_forgives_and_remembers() {
+    let mut w = Window::new("forgives", "We don’t go to the café.\n\n- Ice cream by the river\n\nThe bakery has gone.\n\nGoing home.\n");
+    let first = |w: &mut Window, query: &str| {
+        w.ctrl('k');
+        w.write(query);
+        let found = w.rt.state.palette.as_ref().unwrap().offers.first().map(|o| o.label.clone()).unwrap_or_default();
+        w.press(Key::Escape);
+        w.settle();
+        found
+    };
+    for (query, found) in [
+        ("don't", "We don’t go to the café."), ("cafe", "We don’t go to the café."), ("bakrey", "The bakery has gone."), ("icecream", "Ice cream by the river"), ("go", "We don’t go to the café."),
+        ("\"has gone\"", "The bakery has gone."), ("\"gone has\"", ""), ("river bakery", "Ice cream by the river"), ("theme", "Switch between light and dark"), ("new note", "New note"), ("zzz", ""),
+    ] {
+        assert_eq!(first(&mut w, query), found, "{query}");
+    }
+    let (soup, _) = (w.note("Soup one"), w.note("Soup two"));
+    assert_eq!(first(&mut w, "soup"), "Soup two");
+    w.ctrl('k');
+    w.write("soup");
+    w.press(Key::Down);
+    w.press(Key::Enter);
+    w.settle();
+    assert_eq!(w.rt.state.name(), "Soup one");
+    assert_eq!(first(&mut w, "soup"), "Soup one");
+    assert!(w.rt.find(&soup).is_some());
+}
+
+#[test]
+fn notes_go_in_folders() {
+    let mut w = Window::new("folders", "Now.\n");
+    let notes = w.folder.join("Notes");
+    let bread = w.note("Bread");
+    let soup = w.note("Soup");
+    // From a note's menu, into a new folder.
+    w.right_click(&soup);
+    w.click("menu-move");
+    w.click("menu-new-folder");
+    w.write("Food\n");
+    w.settle();
+    assert!(notes.join("Food/Soup.whorl").exists() && !notes.join("Soup.whorl").exists());
+    assert_eq!(w.rt.state.page, Page::Note(notes.join("Food/Soup.whorl")));
+    // Dragged on to it.
+    let folder = format!("folder-{}", notes.join("Food").display());
+    let ((x, y), (tx, ty)) = (w.rt.find(&bread).unwrap(), w.rt.find(&folder).unwrap());
+    w.rt.pointer_move(x, y);
+    w.rt.pointer_down(x, y);
+    for n in 1..=10 {
+        let t = n as f32 / 10.0;
+        w.rt.pointer_move(x + (tx - x) * t, y + (ty - y) * t);
+        w.rt.frame(1.0 / 60.0);
+    }
+    w.rt.pointer_up(tx, ty);
+    w.settle();
+    assert!(notes.join("Food/Bread.whorl").exists() && w.rt.state.over.is_none());
+    // A new title keeps the open note in its folder, and a new note joins it there.
+    w.click("title-field");
+    w.press(Key::End);
+    w.write("s");
+    w.settle();
+    assert!(notes.join("Food/Soups.whorl").exists());
+    w.ctrl('n');
+    w.settle();
+    w.write("Cake");
+    w.settle();
+    assert!(notes.join("Food/Cake.whorl").exists());
+    // Renaming the folder takes the open note with it.
+    w.right_click(&folder);
+    w.click("menu-rename");
+    w.write("Kitchen\n");
+    w.settle();
+    assert_eq!(w.rt.state.page, Page::Note(notes.join("Kitchen/Cake.whorl")));
+    w.click("title-field");
+    w.press(Key::End);
+    w.write("\nFlour");
+    w.settle();
+    assert_eq!(read(&notes.join("Kitchen/Cake.whorl")), "# Cake\n\nFlour\n");
+    // Deleting it keeps everything, and Undo puts it back.
+    let folder = format!("folder-{}", notes.join("Kitchen").display());
+    w.right_click(&folder);
+    w.click("menu-delete");
+    assert!(w.folder.join("Deleted/Kitchen/Cake.whorl").exists() && !notes.join("Kitchen").exists());
+    assert_eq!(w.rt.state.page, Page::Day(today()));
+    w.click("toast-undo");
+    assert!(notes.join("Kitchen/Cake.whorl").exists());
+    assert_eq!(w.rt.state.journal.notes.len(), 3);
+    // Closed, its notes are out of the way.
+    let cake = format!("note-{}", notes.join("Kitchen/Cake.whorl").display());
+    assert!(w.rt.find(&cake).is_some());
+    w.click(&folder);
+    assert!(w.rt.find(&cake).is_none());
+    // Escape gives up on a new one.
+    w.click("new-folder");
+    w.write("No");
+    w.press(Key::Escape);
+    w.settle();
+    assert!(!notes.join("No").exists() && w.rt.state.naming.is_none());
+}
+
+#[test]
+fn vaults_are_kept_apart() {
+    let mut w = Window::new("vaults", "Home.\n");
+    let home = w.folder.clone();
+    let work = home.join("Work vault");
+    std::fs::create_dir_all(&work).unwrap();
+    w.write("More");
+    let to = work.clone();
+    w.rt.update(move |s, tx| s.open_vault(to, tx));
+    w.settle();
+    assert_eq!(read(&home.join(format!("{}.whorl", today()))), "Home.\n\nMore\n");
+    w.write("Work.");
+    w.settle();
+    assert_eq!(read(&work.join(format!("{}.whorl", today()))), "Work.\n");
+    w.click("vault");
+    w.click(&format!("menu-vault-{}", home.file_name().unwrap().to_str().unwrap()));
+    w.reads("Home.\n\nMore\n");
+    assert_eq!(w.rt.state.vaults().len(), 2);
+    // Off the list, but still on the disk.
+    w.click("vault");
+    w.click("menu-forget");
+    assert_eq!((w.rt.state.journal.folder.clone(), w.rt.state.vaults().len()), (work, 1));
+    assert!(home.join(format!("{}.whorl", today())).exists());
+}
+
+#[test]
+fn thoughts_can_be_hidden() {
+    let source = "One.\n\n- a\n  - b\n    - c\n\nTwo.\n";
+    let mut w = Window::new("alone", source);
+    let (one, c) = (w.id("One."), w.id("c"));
+    w.rt.update(move |s, tx| s.focus(c, Some(0), tx));
+    w.settle();
+    w.click("alone");
+    assert!(w.rt.find(&block_key(c)).is_none());
+    assert_eq!((w.here(), w.rt.state.seen.get().1), ("One.", 0.0));
+    assert_eq!(w.rt.presented(&block_key(one)).unwrap().0[2], 748.0);
+    // Nothing is lost, and Tab has somewhere to go, so they come back.
+    w.reads(source);
+    w.write("\tnew");
+    w.settle();
+    assert!(!w.rt.state.alone && w.rt.find(&block_key(c)).is_some());
+    w.reads("One.\n\n- a\n  - b\n    - c\n- new\n\nTwo.\n");
+    w.ctrl('e');
+    w.ctrl('e');
+    w.settle();
+    assert!(w.rt.find(&block_key(c)).is_some());
 }

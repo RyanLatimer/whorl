@@ -24,6 +24,7 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
     }
     let near = max(1.0 - distance(middle, u_rune.params[3].xy) / REACH, 0.0);
     let dot = mix(u_rune.params[1], u_rune.params[2], near * near * 0.55);
-    let lit = mix(u_rune.params[0], dot, ink);
+    // They come up out of nothing under the bar, so there's no edge there.
+    let lit = mix(u_rune.params[0], dot, ink * smoothstep(0.0, 56.0, middle.y));
     return rune_from_srgb(vec4<f32>(rune_linear_to_srgb(lit.rgb), 1.0));
 }

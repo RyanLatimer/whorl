@@ -80,7 +80,10 @@ fn block(edit: &mut TextEdit, typed: &str, line: &str, start: usize, at: usize, 
     };
     raw(edit);
     edit.break_history_group();
+    let n = edit.line_of_byte(at) as u32;
     edit.undo_group(|e| {
+        // It's no longer a line of the paragraph above, and the next isn't a line of it.
+        e.set_soft_breaks(e.soft_breaks().iter().copied().filter(|&l| l != n && l != n + 1).collect());
         e.set_selection(start, at);
         e.insert("");
         if block == Block::Rule { e.insert_rule() } else { e.set_block(block) }

@@ -15,6 +15,7 @@ The bakery on the corner has gone.
 
 - A paragraph is part of the entry.
 - A list with `* ` is a bullet list in the writing itself, and a list with `- ` is thoughts.
+- A `* ` or `1. ` list with no blank line above it belongs to the paragraph before it.
 - The `- ` list under a paragraph is the thoughts it set off.
 - The `- ` list nested under a thought is what that thought led to, as deep as you like.
 - A thought can have more paragraphs. They're indented under it.
