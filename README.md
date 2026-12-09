@@ -57,6 +57,7 @@ That folder is a vault. Click its name at the bottom of the sidebar to open anot
 | Ctrl+E | Hide or show thoughts, leaving just the entry |
 | Ctrl+. | Fold or unfold long thoughts |
 | Ctrl++, Ctrl+- or Ctrl and the wheel | Text size, with everything around it |
+| Paste or drop a picture | Copied into `Attachments` and put in after this block |
 | Ctrl+/ | All the shortcuts |
 
 Spell check runs as you write. Turn it off or on from Ctrl+K, or from the right-click menu in a field, and Whorl remembers.

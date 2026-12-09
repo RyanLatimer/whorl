@@ -34,9 +34,9 @@ impl Node {
         self.body.text.trim().is_empty() && !self.body.blocks().contains(&Block::Rule)
     }
 
-    /// What a folded thought shows.
+    /// What a folded thought shows. A picture shows its alt text, which is usually nothing.
     pub fn first_line(&self) -> &str {
-        self.body.text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("")
+        format::words(&self.body.text).lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("")
     }
 }
 
@@ -132,6 +132,11 @@ impl Tree {
             t[id].kids.iter().map(|&k| 1 + deepest(t, k)).max().unwrap_or(0)
         }
         deepest(self, ROOT)
+    }
+
+    /// The alt text and link of a block that is a picture.
+    pub fn picture(&self, id: Id) -> Option<(&str, &str)> {
+        format::picture(self[id].body.text.trim())
     }
 
     pub fn is_heading(&self, id: Id) -> bool {

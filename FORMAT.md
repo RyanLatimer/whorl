@@ -20,9 +20,12 @@ The bakery on the corner has gone.
 - The `- ` list nested under a thought is what that thought led to, as deep as you like.
 - A thought can have more paragraphs. They're indented under it.
 - `[ ]` or `[x]` at the start of a list item, or of a thought's first line, is a checkbox. Anything else in brackets is text.
+- A line that's only `![alt](path)` is a picture, not text: it's written back as it is, without escaping.
 
 Blocks can hold `**bold**`, `*italic*`, `~~strikethrough~~`, `<u>underline</u>`, `==highlight==`, `` `code` ``, links, `> ` quotes, `1. ` lists and fenced code. The entry can have `#` headings. A backslash at the end of a line breaks the line without ending the paragraph. A backslash on its own is an empty block that something came from. Anything else is kept as plain text.
 
 When Whorl saves a page it rewrites the whole file in this style. The language after a code fence isn't kept.
+
+A picture is `![](Attachments/2026-12-09-143210.png)` on a line of its own, in the entry or in a thought. Its alt text goes between the brackets, and is empty unless someone writes it. The pictures are in `Attachments`, a folder at the top of the vault, and the path is from the page's own folder: `../Attachments/…` for a note in `Notes`. Pictures are PNG, JPEG, GIF or WebP. A picture that's moved to a folder with its page still shows, and its link is put right the next time the page is saved. Nothing in the journal lists `Attachments`, because it holds no pages.
 
 Files from before version 0.2, with `~~ id` headers, open with their tangents as thoughts. They're never changed: anything you write goes to a copy beside them.

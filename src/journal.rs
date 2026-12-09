@@ -8,6 +8,7 @@ use std::time::SystemTime;
 use jiff::civil::Date;
 use jiff::{ToSpan, ZonedDateTime};
 
+use crate::format;
 use crate::search::{self, Query};
 use crate::tree::Tree;
 
@@ -34,7 +35,7 @@ pub struct Day {
 
 impl Day {
     pub fn of(t: &Tree) -> Day {
-        let blocks: Vec<String> = t.order().into_iter().map(|id| t[id].body.text.clone()).collect();
+        let blocks: Vec<String> = t.order().into_iter().map(|id| format::words(&t[id].body.text).to_owned()).collect();
         Day { title: t.title().to_owned(), folded: blocks.iter().map(|b| search::fold(b)).collect(), blocks }
     }
 }
