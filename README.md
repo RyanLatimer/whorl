@@ -52,6 +52,7 @@ That folder is a vault. Click its name at the bottom of the sidebar to open anot
 | Ctrl+E | Hide or show thoughts, leaving just the entry |
 | Ctrl+. | Fold or unfold long thoughts |
 | Ctrl++, Ctrl+- or Ctrl and the wheel | Text size, with everything around it |
+| Paste or drop a picture | Copied into `Attachments` and put in after this block |
 | Ctrl+/ | All the shortcuts |
 
 Drag the edge of the sidebar, or the line between notes and days, to resize them. Double-click to put them back.
