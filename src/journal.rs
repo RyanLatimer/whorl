@@ -1,13 +1,14 @@
 //! The journal on disk: a folder with one plain Markdown file for each day, and one inside it for
 //! notes, which are about a subject rather than a day.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use jiff::civil::Date;
 use jiff::{ToSpan, ZonedDateTime};
 
+use crate::format::{self, wiki_titles};
 use crate::search::{self, Query};
 use crate::tree::Tree;
 
@@ -33,6 +34,11 @@ pub struct Day {
 }
 
 impl Day {
+    /// The day's text in blocks, as search and links read it.
+    pub fn came_from(&self) -> Option<&str> {
+        came_from(&self.blocks)
+    }
+
     pub fn of(t: &Tree) -> Day {
         let blocks: Vec<String> = t.order().into_iter().map(|id| t[id].body.text.clone()).collect();
         Day { title: t.title().to_owned(), folded: blocks.iter().map(|b| search::fold(b)).collect(), blocks }
@@ -40,7 +46,7 @@ impl Day {
 }
 
 /// What's open: a day of the journal, a note, or a file from somewhere else.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Page {
     Day(Date),
     Note(PathBuf),
@@ -55,10 +61,24 @@ pub struct Note {
     pub changed: SystemTime,
 }
 
+/// The paragraph a thought turned into a note starts with, which links back to where it came from.
+pub const CAME_FROM: &str = "Came from ";
+
+/// The page a `[[link]]` in `blocks` says a note came from, as written.
+fn came_from(blocks: &[String]) -> Option<&str> {
+    let line = blocks.iter().find(|b| b.starts_with(CAME_FROM))?;
+    wiki_titles(line).first().copied()
+}
+
 impl Note {
     /// What to call it in a list.
     pub fn name(&self) -> &str {
         [self.title.as_str(), &self.text.title].into_iter().find(|s| !s.is_empty()).unwrap_or(UNTITLED)
+    }
+
+    /// The page this note was made from, as the link at its start says.
+    pub fn came_from(&self) -> Option<&str> {
+        came_from(&self.text.blocks)
     }
 
     fn read(path: &Path) -> Option<Note> {
@@ -197,6 +217,102 @@ impl Journal {
             let last = self.days.range(..date).next_back().map(|d| *d.0);
             if date > now { Some(last.map_or(now, |d| d.max(now))) } else { last }
         }
+    }
+
+    /// The page a `[[link]]` titled `name` goes to: a note by its name, or else a day by its date.
+    pub fn linked(&self, name: &str) -> Option<Page> {
+        let key = search::fold(name.trim());
+        if let Some((path, _)) = self.notes.iter().find(|(_, n)| search::fold(n.name()) == key) {
+            return Some(Page::Note(path.clone()));
+        }
+        name.trim().parse::<Date>().ok().map(Page::Day)
+    }
+
+    /// The note this one was made from, if that page is in the journal. Only a note that's
+    /// nested under its page is shown there, so a chain of them that loops is shown flat.
+    pub fn parent_of(&self, path: &Path) -> Option<Page> {
+        let note = self.notes.get(path)?;
+        let page = self.linked(note.came_from()?)?;
+        let there = match &page {
+            Page::Day(d) => self.days.contains_key(d),
+            Page::Note(p) => self.notes.contains_key(p),
+            Page::File(_) => false,
+        };
+        if !there {
+            return None;
+        }
+        let mut at = page.clone();
+        for _ in 0..64 {
+            match &at {
+                Page::Note(p) if p == path => return None,
+                Page::Note(p) => match self.notes.get(p).and_then(|n| n.came_from()).and_then(|t| self.linked(t)) {
+                    Some(next) => at = next,
+                    None => return Some(page),
+                },
+                _ => return Some(page),
+            }
+        }
+        None
+    }
+
+    /// Which notes are nested under which page, for the sidebar.
+    pub fn branches(&self) -> HashMap<Page, Vec<PathBuf>> {
+        let mut out: HashMap<Page, Vec<PathBuf>> = HashMap::new();
+        for path in self.notes.keys() {
+            if let Some(page) = self.parent_of(path) {
+                out.entry(page).or_default().push(path.clone());
+            }
+        }
+        out
+    }
+
+    /// Every day and note with a `[[link]]` to `page`, other than `page` itself, most recent first.
+    pub fn linking_to(&self, page: &Page) -> Vec<Backlink> {
+        let title = match page {
+            Page::Day(d) => d.to_string(),
+            Page::Note(p) => match self.notes.get(p) {
+                Some(n) => n.name().to_owned(),
+                None => return vec![],
+            },
+            Page::File(_) => return vec![],
+        };
+        let key = search::fold(&title);
+        let find = |blocks: &[String], from: Page, name: String| -> Option<Backlink> {
+            let line = blocks.iter().find(|b| b.contains("[[") && format::wiki_titles(b).iter().any(|t| search::fold(t) == key))?;
+            Some(Backlink { page: from, name, line: line.trim().to_owned() })
+        };
+        let days = self.days.iter().rev().filter(|(d, _)| Page::Day(**d) != *page).filter_map(|(d, day)| find(&day.blocks, Page::Day(*d), name(*d)));
+        let notes = self.recent_notes().into_iter().filter(|(p, _)| Page::Note((*p).clone()) != *page).filter_map(|(p, n)| find(&n.text.blocks, Page::Note(p.clone()), n.name().to_owned()));
+        days.chain(notes).collect()
+    }
+
+    /// Makes every `[[link]]` to the note called `from` a link to `to`, in the files that aren't
+    /// `except`, the page that's open. Days and notes are kept up to date as they are.
+    pub fn retitle(&mut self, from: &str, to: &str, except: &Page) -> std::io::Result<()> {
+        let key = search::fold(from);
+        let days: Vec<(Date, PathBuf)> = self.days.keys().map(|d| (*d, self.path(*d))).collect();
+        for (d, path) in days {
+            if *except == Page::Day(d) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            if let Some(source) = rewrite_links(&text, &key, to) {
+                write_whole(&path, &source)?;
+                self.days.insert(d, Day::of(&Tree::parse(&source)));
+            }
+        }
+        let paths: Vec<PathBuf> = self.notes.keys().cloned().collect();
+        for path in paths {
+            if *except == Page::Note(path.clone()) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            if let Some(source) = rewrite_links(&text, &key, to) {
+                write_whole(&path, &source)?;
+                self.read_note(&path);
+            }
+        }
+        Ok(())
     }
 
     /// How this page is remembered: the same wherever the folder is.
@@ -384,6 +500,46 @@ pub fn named(query: &str) -> Option<Date> {
     let this = Date::new(year.unwrap_or(now.year()), number, day).ok()?;
     // A bare date means the last one there was.
     Some(if year.is_none() && this > now { Date::new(now.year() - 1, number, day).unwrap_or(this) } else { this })
+}
+
+/// Something that links to a page: the page, its name, and the line with the link in it.
+pub struct Backlink {
+    pub page: Page,
+    pub name: String,
+    pub line: String,
+}
+
+/// `source` with each `[[link]]` whose folded title is `key` pointing at `to` instead, or `None`
+/// when there's no such link. A title that couldn't be a link is left for the writer to decide.
+fn rewrite_links(source: &str, key: &str, to: &str) -> Option<String> {
+    if format::wiki_len(&format!("[[{to}]]")).is_none() || !source.contains("[[") {
+        return None;
+    }
+    let mut out = String::new();
+    let mut at = 0;
+    let mut changed = false;
+    while let Some(i) = source[at..].find("[[") {
+        let start = at + i;
+        out.push_str(&source[at..start]);
+        match format::wiki_len(&source[start..]) {
+            Some(len) => {
+                let title = &source[start + 2..start + len - 2];
+                if search::fold(title) == key {
+                    out.push_str(&format!("[[{to}]]"));
+                    changed = true;
+                } else {
+                    out.push_str(&source[start..start + len]);
+                }
+                at = start + len;
+            }
+            None => {
+                out.push('[');
+                at = start + 1;
+            }
+        }
+    }
+    out.push_str(&source[at..]);
+    changed.then_some(out)
 }
 
 /// Writes beside the file and then swaps it in, so a crash never leaves half a day.

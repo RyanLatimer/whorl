@@ -9,9 +9,10 @@ use std::sync::atomic::Ordering;
 use rune::{Block, CloseResponse, Key, KeyEvent, Mark, Mods, TextEdit, Tx, prefs::Prefs};
 
 pub use crate::journal::Page;
-use crate::journal::{self, Day, Journal, Note};
+use crate::format;
+use crate::journal::{self, Backlink, CAME_FROM, Day, Journal, Note};
 use crate::search::{self, Query};
-use crate::tree::{Id, ROOT, Tree, blank};
+use crate::tree::{Id, ROOT, Tree, blank, slice};
 use crate::update::{self, News};
 use crate::{layout, theme, typing};
 
@@ -28,6 +29,13 @@ const PICKED: i64 = 21 * 24 * 60 * 60;
 /// How long the name of the day takes to settle, and how often it changes on the way.
 const NOISE: f64 = 0.6;
 const NOISE_STEP: f64 = 0.055;
+
+/// Text with its `[[links]]` marked, as typing would leave it.
+fn wiki_text(text: &str) -> TextEdit {
+    let mut edit = TextEdit::new(text).rich();
+    format::link_wikis(&mut edit);
+    edit
+}
 
 /// The writing as it stood, and where the caret was.
 #[derive(Clone)]
@@ -68,6 +76,8 @@ pub struct Palette {
     pub query: TextEdit,
     pub at: usize,
     pub offers: Vec<Offer>,
+    /// Opened by `[[`: the block, and where the caret was after the brackets, so a pick can link.
+    pub link: Option<(Id, usize)>,
 }
 
 /// One line of the palette.
@@ -170,15 +180,22 @@ pub enum Command {
     /// Looking for new versions, on or off.
     Updates,
     Restart,
+    /// The thought the caret is in, with what it led to, becomes a note of its own.
+    MakeNote,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Go {
     Open(Page),
+    /// A `[[link]]` to a name, from a picker opened by typing `[[`.
+    Link(String),
     /// A block of a page, and where in it to put the caret.
     Block(Page, usize, usize),
     Run(Command),
 }
+
+/// The backlinks of a page, keyed by the journal's version and the page.
+type Backs = Option<((u64, Page), Rc<Vec<Backlink>>)>;
 
 pub struct App {
     pub journal: Journal,
@@ -231,6 +248,8 @@ pub struct App {
     pub caret: Rc<Cell<Option<f32>>>,
     /// Counts the pages opened, so each is drawn as its own.
     pub turned: u64,
+    /// What links to the open page, kept until a save changes the journal.
+    backs: RefCell<Backs>,
     /// Where each paragraph ends on the page.
     pub tops: Rc<RefCell<Vec<(Id, f32)>>>,
     pub thumb: rune::Live<[f32; 2]>,
@@ -301,6 +320,7 @@ impl App {
             seen: Rc::new(Cell::new((1000.0, 0.0))),
             caret: Rc::default(),
             turned: 0,
+            backs: RefCell::default(),
             tops: Rc::default(),
             thumb: rune::Live::new([0.0, 0.0]),
             across: rune::Live::new([0.0, 0.0]),
@@ -539,11 +559,18 @@ impl App {
 
     /// Letters went into `id`. A run of them undoes together.
     pub fn typed(&mut self, id: Id, tx: &mut Tx) {
+        if let Some(body) = self.tree.body(id) {
+            format::link_wikis(body);
+        }
+        let opened = self.opened_link(id).filter(|_| self.palette.is_none() && self.tree.has(id));
         if let Some(last) = self.tree.has(id).then(|| self.tree.settle(id)).flatten() {
             self.step(tx);
             return self.focus(last, None, tx);
         }
         self.letters(id, tx);
+        if let Some(at) = opened {
+            self.open_link(id, at, tx);
+        }
     }
 
     fn letters(&mut self, id: Id, tx: &mut Tx) {
@@ -933,6 +960,129 @@ impl App {
         true
     }
 
+    // ---- links ----
+
+    /// Whether the thought the caret is in can become a note: a thought with words in it, on a day
+    /// or a titled note.
+    pub fn can_make_note(&self) -> bool {
+        let Some(me) = self.me.filter(|&me| self.tree.has(me)) else { return false };
+        let on = match &self.page {
+            Page::Day(_) => true,
+            Page::Note(_) => !self.head.text.trim().is_empty(),
+            Page::File(_) => false,
+        };
+        on && !self.tree.is_paragraph(me) && !self.tree[me].is_blank()
+    }
+
+    /// Turns the thought the caret is in, with what it led to, into a note of its own. The thought
+    /// stays where it was, as a link to the note, and the note starts with a link back to here.
+    pub fn make_note(&mut self, tx: &mut Tx) {
+        let Some(id) = self.me.filter(|_| self.can_make_note()) else { return };
+        let origin = match &self.page {
+            Page::Day(d) => d.to_string(),
+            _ => self.head.text.trim().to_owned(),
+        };
+        // Brackets can't be in a link's title, so they're left out of both.
+        let title: String = self.tree[id].first_line().chars().filter(|c| !"[]".contains(*c)).collect::<String>().trim().to_owned();
+        if title.is_empty() || format::wiki_len(&format!("[[{origin}]]")).is_none() {
+            return self.say("That can’t be a note: it has no words to call it by.".into());
+        }
+        if !self.save() {
+            return;
+        }
+        let folder = match &self.page {
+            Page::Note(p) => p.parent().map_or(self.journal.notes_folder(), Path::to_owned),
+            _ => self.journal.notes_folder(),
+        };
+        // Whatever the thought says after its first line stays at the top of the note.
+        let body = &self.tree[id].body;
+        let rest = body.text.find('\n').filter(|&i| !body.text[i..].trim().is_empty()).map(|i| slice(body, i + 1..body.text.len()));
+        let mut left = self.tree.clone();
+        let lead = wiki_text(&format!("{CAME_FROM}[[{origin}]]."));
+        let lifted = left.lift(id, rest, lead);
+        let path = journal::free(&folder, &title, None);
+        let source = format!("# {title}\n\n{}", lifted.source());
+        if let Err(e) = journal::write_whole(&path, &source) {
+            return self.say(format!("Couldn’t make a note of it: {e}."));
+        }
+        if let Some(body) = left.body(id) {
+            *body = wiki_text(&format!("[[{title}]]"));
+        }
+        self.tree = left;
+        self.journal.read_note(&path);
+        self.listed += 1;
+        self.me = Some(id);
+        self.step(tx);
+        self.save();
+        self.focus(id, Some(usize::MAX), tx);
+        self.toast = Some(Toast { text: format!("Made “{title}” a note."), act: None, until: None });
+    }
+
+    /// Opens the palette for a link typed after `[[`, which the pick finishes.
+    fn open_link(&mut self, id: Id, at: usize, tx: &mut Tx) {
+        self.open_palette(tx);
+        if let Some(p) = &mut self.palette {
+            p.link = Some((id, at));
+        }
+        self.look();
+    }
+
+    /// The `[[` the palette was opened after becomes a link to `name`.
+    fn insert_link(&mut self, link: Option<(Id, usize)>, name: &str, tx: &mut Tx) {
+        let Some((id, at)) = link.filter(|&(id, at)| self.tree.has(id) && at >= 2) else { return };
+        let body = self.field(id);
+        if body.text.get(at - 2..at) != Some("[[") {
+            return;
+        }
+        body.set_selection(at - 2, at);
+        body.insert(&format!("[[{name}]]"));
+        let end = body.focus;
+        format::link_wikis(body);
+        self.step(tx);
+        self.focus(id, Some(end), tx);
+    }
+
+    /// Whether the letter just typed in `id` finished a `[[`, and where the caret is after it.
+    fn opened_link(&self, id: Id) -> Option<usize> {
+        let (before, now) = (self.last.tree.has(id).then(|| self.last.tree[id].body.text.len()), self.tree[id].body.text.len());
+        let body = &self.tree[id].body;
+        let at = body.focus;
+        let ok = before.is_some_and(|b| b < now)
+            && body.anchor == at
+            && at >= 2
+            && body.text[..at].ends_with("[[")
+            && !body.text[..at - 2].ends_with('[');
+        ok.then_some(at)
+    }
+
+    /// Opens the page a `[[link]]` titled `name` goes to. A name with no page yet makes a note.
+    pub fn open_name(&mut self, name: &str, tx: &mut Tx) {
+        if let Some(page) = self.journal.linked(name) {
+            return self.go(page, tx);
+        }
+        let page = Page::Note(journal::free(&self.journal.notes_folder(), name, None));
+        self.go(page.clone(), tx);
+        if self.page == page {
+            self.head = TextEdit::new(name.trim());
+            self.touched(tx);
+            self.carry_on(tx);
+        }
+    }
+
+    /// What links to the open page. It's looked for again only once the journal has changed.
+    pub fn linking(&self) -> Rc<Vec<Backlink>> {
+        let key = (self.listed, self.page.clone());
+        let mut cache = self.backs.borrow_mut();
+        if let Some((k, v)) = &*cache
+            && *k == key
+        {
+            return v.clone();
+        }
+        let found = Rc::new(self.journal.linking_to(&self.page));
+        *cache = Some((key, found.clone()));
+        found
+    }
+
     // ---- pages and files ----
 
     fn page_of(&self, path: &Path) -> Page {
@@ -1085,6 +1235,7 @@ impl App {
         let folder = from.parent().map_or(self.journal.notes_folder(), Path::to_owned);
         let to = journal::free(&folder, &self.head.text, Some(from));
         if to != *from {
+            let old = self.journal.notes.get(from).map(|n| n.name().to_owned());
             if from.exists() {
                 std::fs::rename(from, &to)?;
             }
@@ -1093,6 +1244,13 @@ impl App {
             }
             self.page = Page::Note(to);
             self.listed += 1;
+            // Links to it by its old name follow it.
+            let new = self.head.text.trim().to_owned();
+            if let Some(old) = old.filter(|o| o != journal::UNTITLED && !o.is_empty() && !new.is_empty() && *o != new)
+                && let Err(e) = self.journal.retitle(&old, &new, &self.page)
+            {
+                self.say(format!("Couldn’t update the links to “{new}”: {e}."));
+            }
         }
         self.retitled = false;
         Ok(())
@@ -1252,7 +1410,7 @@ impl App {
     pub fn open_palette(&mut self, tx: &mut Tx) {
         self.save();
         self.keys = false;
-        self.palette = Some(Palette { query: TextEdit::default(), at: 0, offers: vec![] });
+        self.palette = Some(Palette { query: TextEdit::default(), at: 0, offers: vec![], link: None });
         self.look();
         tx.focus_when_shown("query", false);
     }
@@ -1266,12 +1424,18 @@ impl App {
 
     /// What the palette offers for what's typed in it.
     fn offers(&self, typed: &str) -> Vec<Offer> {
+        if self.palette.as_ref().is_some_and(|p| p.link.is_some()) {
+            return self.link_offers(typed);
+        }
         let mut commands = vec![Command::New, Command::Today, Command::NewFolder, Command::Folder, Command::Alone, Command::Fold, Command::Sidebar, Command::Dark, Command::Bigger, Command::Smaller, Command::Keys, Command::Reveal, Command::Updates];
         if self.update.is_some() {
             commands.insert(0, Command::Restart);
         }
         if matches!(self.page, Page::Note(_)) {
             commands.push(Command::Delete);
+        }
+        if self.can_make_note() {
+            commands.push(Command::MakeNote);
         }
         let Some(q) = Query::new(typed) else {
             let notes = self.journal.recent_notes().into_iter().map(|n| Page::Note(n.0.clone())).filter(|p| *p != self.page).take(3);
@@ -1322,6 +1486,32 @@ impl App {
         out
     }
 
+    /// The pages a `[[link]]` can go to: what's typed, found as the palette would find it, or else
+    /// the latest notes and days. A name with no page yet makes a note when it's followed.
+    fn link_offers(&self, typed: &str) -> Vec<Offer> {
+        let typed = typed.trim();
+        let Some(q) = Query::new(typed) else {
+            let notes = self.journal.recent_notes().into_iter().take(5).map(|(_, n)| Offer { go: Go::Link(n.name().to_owned()), label: n.name().to_owned(), marks: vec![] });
+            let days = self.journal.days.keys().rev().take(3).map(|d| Offer { go: Go::Link(d.to_string()), label: journal::long(*d), marks: vec![] });
+            return notes.chain(days).collect();
+        };
+        let [titles, _, days] = self.journal.search(&q, false, &|_| 0);
+        let mut out = vec![];
+        let exact = |t: &str| search::fold(t) == search::fold(typed);
+        for hit in titles.iter().filter(|h| !h.label.is_empty()) {
+            out.push(Offer { go: Go::Link(hit.label.clone()), label: hit.label.clone(), marks: hit.marks.clone() });
+        }
+        for hit in days.iter().take(3) {
+            if let Page::Day(d) = hit.page {
+                out.push(Offer { go: Go::Link(d.to_string()), label: journal::long(d), marks: hit.marks.clone() });
+            }
+        }
+        if !out.iter().any(|o| matches!(&o.go, Go::Link(t) if exact(t))) {
+            out.push(Offer { go: Go::Link(typed.to_owned()), label: format!("New note “{typed}”"), marks: vec![] });
+        }
+        out
+    }
+
     /// Looks again, after the query changed.
     pub fn look(&mut self) {
         if let Some(p) = &self.palette {
@@ -1361,8 +1551,10 @@ impl App {
         if let Go::Open(page) | Go::Block(page, ..) = &go {
             self.pick(page);
         }
+        let link = self.palette.as_ref().and_then(|p| p.link);
         self.palette = None;
         match go {
+            Go::Link(name) => self.insert_link(link, &name, tx),
             Go::Open(page) => self.go(page, tx),
             Go::Block(page, i, at) => {
                 self.go(page.clone(), tx);
@@ -1690,6 +1882,7 @@ impl App {
                 let on = !update::ON.fetch_xor(true, Ordering::Relaxed);
                 let _ = self.prefs.set("updates", &on);
             }
+            Command::MakeNote => self.make_note(tx),
             Command::Restart => {
                 self.settle_on(None);
                 if let Some(program) = self.update.clone().filter(|_| self.save())
@@ -1771,6 +1964,7 @@ impl Command {
             Command::Updates if update::ON.load(Ordering::Relaxed) => "Turn off automatic updates",
             Command::Updates => "Turn on automatic updates",
             Command::Restart => "Restart to update",
+            Command::MakeNote => "Turn this thought into a note",
         }
     }
 
@@ -1788,6 +1982,7 @@ impl Command {
             Command::Keys => &["help", "hotkeys"],
             Command::Bigger | Command::Smaller => &["zoom", "size", "font size", "scale", "make everything"],
             Command::Updates => &["upgrade", "version"],
+            Command::MakeNote => &["note", "page", "split out", "extract", "link"],
             Command::Today | Command::Sidebar | Command::Restart => &[],
         }
     }

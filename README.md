@@ -47,6 +47,7 @@ That folder is a vault. Click its name at the bottom of the sidebar to open anot
 | Ctrl+B, Ctrl+I, Ctrl+U | Bold, italic, underline |
 | Ctrl+N | New note |
 | Ctrl+K | Search, go to a day, or run a command |
+| [[ | Link to a note or day. Ctrl+click a link to open it |
 | Ctrl+[ and Ctrl+] | Earlier or later day |
 | Ctrl+T | Today |
 | Ctrl+E | Hide or show thoughts, leaving just the entry |
@@ -57,6 +58,8 @@ That folder is a vault. Click its name at the bottom of the sidebar to open anot
 Drag the edge of the sidebar, or the line between notes and days, to resize them. Double-click to put them back.
 
 On a Mac it's Cmd and Option instead of Ctrl and Alt. Right-click a page in the sidebar to rename, copy, find or delete it.
+
+Type `[[` and a title to link to a note or a day, and a page lists what links to it at the foot of its entry. Ctrl+K has “Turn this thought into a note”, which moves a thought and what it led to into a note of its own, indented under the page it came from.
 
 Search ignores case, accents and curly quotes, and forgives a typo when nothing else matches. Put quotes round words to find exactly those. It remembers what you chose for a search, for three weeks, in Whorl's own settings.
 
