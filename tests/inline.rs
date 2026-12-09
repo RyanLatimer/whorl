@@ -102,7 +102,8 @@ impl Window {
         let t = &self.rt.state.tree;
         t.order().into_iter().find(|&id| {
             let text = &t[id].body.text;
-            whorl::task::split(text).map_or(text.as_str(), |(_, rest)| rest).trim_start().starts_with(starts)
+            let text = whorl::task::split(text).map_or(text.as_str(), |(_, rest)| rest);
+            text.trim_start_matches(['\u{2610}', '\u{2611}']).trim_start().starts_with(starts)
         }).unwrap_or_else(|| panic!("no block starts with {starts}"))
     }
 

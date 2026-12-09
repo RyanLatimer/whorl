@@ -41,6 +41,7 @@ Files from before version 0.2, with `~~ id` headers, open with their tangents as
 The earlier versions of a day or note are in `.history`, a hidden folder at the top of the vault. Each page has a folder there at the same path as the page: `.history/2026-12-07.whorl/` for a day, `.history/Notes/Bread.whorl/` for a note. Each version is a whole `.whorl` file, named for when it was kept, such as `2026-12-07 14.03.22.whorl`. Two kept in the same second get a number, as in `2026-12-07 14.03.22 2.whorl`.
 
 Nothing in `.history` is read as a day or a note. A deleted note's versions go with it to `.history/Deleted/`, and renaming or moving a page or folder moves its versions too.
+
 ## Encrypted vaults
 
 A vault can be sealed with a passphrase. Then the files are binary, and only Whorl can read them. Names of folders and files are left as they are, and so are the dates in day names. Earlier versions in `.history` are sealed like the pages they came from. Pictures in `Attachments` are not sealed.

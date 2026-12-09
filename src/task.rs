@@ -26,6 +26,11 @@ pub fn text(done: bool) -> &'static str {
     if done { "[x]" } else { "[ ]" }
 }
 
+/// How the box is drawn: a box, ticked or not.
+pub fn shown(done: bool) -> &'static str {
+    if done { "\u{2611}" } else { "\u{2610}" }
+}
+
 /// The number for a new box, past every box already in the block with the ids given.
 pub fn next<'a>(ids: impl Iterator<Item = &'a str>) -> usize {
     ids.filter_map(|id| id.rsplit('-').next()?.parse::<usize>().ok()).max().map_or(0, |n| n + 1)
@@ -41,7 +46,11 @@ pub fn split(md: &str) -> Option<(bool, &str)> {
 
 /// Whether a line is nothing but a box, and whatever space comes with it.
 pub fn is_box_only(line: &str) -> bool {
-    split(line.trim()).is_some_and(|(_, rest)| rest.trim().is_empty())
+    let line = line.trim();
+    if let Some((done, rest)) = split(line) {
+        return rest.trim().is_empty() || rest.trim() == shown(done);
+    }
+    [shown(false), shown(true)].contains(&line)
 }
 
 /// Ticks or unticks the box `id` in `edit`: its brackets change and its id flips. It's one change,
@@ -53,7 +62,7 @@ pub fn toggle(edit: &mut TextEdit, id: &str) {
     let flipped = self::id(!done, n.parse().unwrap_or(0));
     edit.undo_group(|e| {
         e.set_selection(range.start, range.end);
-        e.insert_pill(flipped, text(!done));
+        e.insert_pill(flipped, shown(!done));
     });
 }
 

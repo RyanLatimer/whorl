@@ -989,7 +989,8 @@ fn field(s: &App, t: &Theme, id: Id, w: f32, notes: &Notes) -> El {
     })
 }
 
-/// A box is its brackets, in the ink of the words, with no chip round it.
+/// A box is its box, in the ink of the words, with no chip round it. A ticked one is quieter,
+/// since its words are struck through too.
 fn box_style(pill: &str, ink: Color, muted: Color) -> PillStyle {
     let style = PillStyle::new().bg(Color::TRANSPARENT).radius(0.0).pad_x(0.0).margin_x(0.0);
     match task::done(pill) {

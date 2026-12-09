@@ -10,17 +10,11 @@ It starts as a plain page: one centred column, and Markdown that formats as you 
 
 A thought's line runs right, to whatever it led to, so three thoughts from one point are three blocks on the same line. Long thoughts fold, but only when there isn't room for them. Click one and it opens, with the chain it came from and what it led to lit up.
 
-There's a page for every day, and notes for anything that isn't about a day. The sidebar has both.
+There's a page for every day, and notes for anything that isn't about a day. Notes link to one another with `[[wikilinks]]`, pictures sit in the writing, and a map shows where it all leads. The sidebar has both.
 
 Download it from [ryanlatimer.dev/whorl](https://ryanlatimer.dev/whorl). The downloads aren't signed, so the first time you open one your system will ask.
 
 Whorl updates itself. It looks for a new version when it opens and every few hours, and the next launch is the new one. Ctrl+K can turn that off.
-
-### Encryption
-
-Ctrl+K has *Encrypt the vault*, which seals every page with a passphrase. Ctrl+L locks it, and it locks itself after ten minutes without a key or the pointer. Search and the sidebar work as normal once it's open.
-
-**A lost passphrase can't be recovered, and then nothing in the vault can be read.** Keep a copy somewhere safe. The format is in [FORMAT.md](FORMAT.md).
 
 ## Build it
 
@@ -76,12 +70,25 @@ Right-click the writing, or use Ctrl+K, to export the page as a PDF or as an HTM
 | Paste or drop a picture | Copied into `Attachments` and put in after this block |
 | Ctrl+/ | All the shortcuts |
 
-Spell check runs as you write. Turn it off or on from Ctrl+K, or from the right-click menu in a field, and Whorl remembers.
-Statistics (Ctrl+K, or the button at the foot of the sidebar) counts words and days, shows your current and longest streaks, and a year of days on a grid, each shaded by its words. Press a square to open that day.
+### Writing
 
-Drag the edge of the sidebar, or the line between notes and days, to resize them. Double-click to put them back.
+Spell check runs as you write. Turn it off or on from Ctrl+K, or from the right-click menu in a field, and Whorl remembers. `==highlights==` and `[ ]` boxes are typed as you write, and a box ticks when it's clicked.
 
-On a Mac it's Cmd and Option instead of Ctrl and Alt. Right-click a page in the sidebar to rename, copy, find, see its history or delete it.
+A `[[wikilink]]` goes to a note or a day, and a page lists what links to it at the foot of its entry. Ctrl+K has “Turn this thought into a note”, which moves a thought and what it led to into a note of its own, indented under the page it came from.
+
+Paste or drop a picture and it's kept in `Attachments`, at the top of the vault, and drawn in the page where it was put.
+
+Ctrl+K also inserts a table or a footnote. Tables, footnotes and `$maths$` are drawn as they read when the caret is elsewhere, and written as they're typed when it isn't: see [FORMAT.md](FORMAT.md).
+
+### Finding
+
+Ctrl+F finds in the page, and Ctrl+H finds and replaces, through the entry and every thought. Every match is lit, and replacing can be undone. Ctrl+K searches the vault, ignoring case, accents and curly quotes, and forgiving a typo when nothing else matches. Put quotes round words to find exactly those. It remembers what you chose for a search, for three weeks, in Whorl's own settings.
+
+### Looking back
+
+The map draws a page as its entry and the thoughts that branch from it, left to right, and the vault as its pages, joined by their `[[wikilinks]]`. Where nothing links a page, it's joined to the day or the note before it. Click anything on it to go there.
+
+Statistics, from Ctrl+K or the button at the foot of the sidebar, count words and days and show your current and longest streaks, with a year of days on a grid, each shaded by its words. Press a square to open that day.
 
 Pages keep their earlier versions, in a hidden `.history` folder in the vault. A version is kept as you save, at most one every few minutes, and each time a page is opened. Ctrl+K and type "history" to look back through them. The list shows what bringing one back would add and take out, and it can be undone like any other change. Older versions are thinned out over time: all of the last two days, then one a day for a month, then one a month.
 
@@ -89,14 +96,11 @@ Pages keep their earlier versions, in a hidden `.history` folder in the vault. A
 
 Whorl looks at the folder every couple of seconds, so a file changed by sync or another editor shows up without a restart. A page with nothing unsaved is read again, and the caret stays where it was. If you have writing there that isn't saved, Whorl asks which version to keep. The other one is saved as a note in `Notes`, so nothing is lost. A page deleted outside stays on screen until you write again.
 
-Type `[[` and a title to link to a note or a day, and a page lists what links to it at the foot of its entry. Ctrl+K has “Turn this thought into a note”, which moves a thought and what it led to into a note of its own, indented under the page it came from.
+### Encryption
 
-Ctrl+K also inserts a table or a footnote. Tables, footnotes and `$maths$` are drawn as they read when the caret is elsewhere, and written as they're typed when it isn't: see [FORMAT.md](FORMAT.md).
+Ctrl+K has *Encrypt the vault*, which seals every page with a passphrase. Ctrl+L locks it, and it locks itself after ten minutes without a key or the pointer. Search and the sidebar work as normal once it's open.
 
-Search ignores case, accents and curly quotes, and forgives a typo when nothing else matches. Put quotes round words to find exactly those. It remembers what you chose for a search, for three weeks, in Whorl's own settings.
-
-The map draws a page as its entry and the thoughts that branch from it, left to right, and the vault as its pages, joined by their `[[wikilinks]]`. Where nothing links a page, it's joined to the day or the note before it. Click anything on it to go there.
-Find in this page works the same way, and lights up every match in the entry and the thoughts. Enter steps between them, and replacing can be undone.
+**A lost passphrase can't be recovered, and then nothing in the vault can be read.** Keep a copy somewhere safe. The format is in [FORMAT.md](FORMAT.md).
 
 The files are Markdown: see [FORMAT.md](FORMAT.md).
 

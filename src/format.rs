@@ -373,7 +373,7 @@ fn parse_words(md: &str, boxed: bool, text: &mut String, marks: &mut Vec<MarkRan
     match task::split(md).filter(|_| boxed) {
         Some((done, rest)) => {
             let at = text.len();
-            text.push_str(task::text(done));
+            text.push_str(task::shown(done));
             let n = task::next(marks.iter().filter_map(|m| m.mark.pill_id()));
             marks.push(MarkRange::new(at..text.len(), Mark::Pill(task::id(done, n))));
             parse_inline(rest, text, marks);

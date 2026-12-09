@@ -6,7 +6,7 @@ mod shot;
 #[test]
 #[ignore]
 fn checkboxes() {
-    let src = "Groceries before Sunday.\n\n* [x] Oat milk\n* [ ] Eggs, the brown ones\n* [x] Bin bags\n* [ ] Stamps\n\nThe list is shorter than I thought.\n";
+    let src = "Groceries before Sunday, and the shops shut at four.\n\n* [x] Oat milk\n* [x] Bin bags, the heavy ones\n* [ ] Eggs, the brown ones, from the market\n* [ ] Stamps, for the two letters\n* [ ] Bread for the morning\n\nThe list is shorter than I thought it would be.\n\n- Take the rucksack, ==not a single carrier bag==\n  - [ ] And the list itself, so nothing gets forgotten\n";
     let mut s = shot::Shot::new("checkboxes", &[("TODAY.whorl", src)], false);
     s.save("checkboxes");
 }

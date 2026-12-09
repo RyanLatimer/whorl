@@ -86,7 +86,7 @@ fn task(edit: &mut TextEdit, line: &str, start: usize, at: usize, raw: &mut dyn 
     let id = task::id(done, task::next(edit.pills().map(|(_, id)| id)));
     edit.undo_group(|e| {
         e.set_selection(start, at);
-        e.insert_pill(id, task::text(done));
+        e.insert_pill(id, task::shown(done));
         e.insert_user(" ");
     });
     true
