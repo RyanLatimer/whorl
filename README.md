@@ -27,7 +27,7 @@ It opens on today, ready to type. Everything saves itself as plain text in `~/Do
 
 ### Vaults and folders
 
-That folder is a vault. Click its name at the bottom of the sidebar to open another or make a new one, say for work, each with its own days and notes. Notes can go in folders, which are ordinary folders inside `Notes`. Drag a note on to one, or right-click it.
+That folder is a vault. Click its name at the bottom of the sidebar to open another or make a new one, say for work, each with its own days and notes. Notes can go in folders, which are ordinary folders inside `Notes`. Drag a note on to one, or right-click it. The button beside Notes sorts them by name, or with the last one edited first.
 
 ### Pins, export and print
 

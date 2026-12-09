@@ -12,7 +12,7 @@ use rune::{
 use crate::app::{AGAIN, Act, App, Command, FIND, Go, Item, LISTS, NAMING, Naming, On, PASS, Page, REPLACE, TITLE, UNLOCK, Updates, VaultDialog, block_key, field_key, here_key, vault_name};
 use crate::history::{self, Change};
 use crate::journal::Backlink;
-use crate::{format, icons, journal, map, map_view, stats, task, update};
+use crate::{format, icons, journal, map, map_view, search, stats, task, update};
 use crate::format::Notes;
 use rune_kit::markdown::{Markdown, MarkdownStyle};
 use crate::layout::{self, ENTRY_PAD, GAP_X, MID, RAIL, SIDE, THOUGHT_PAD, Widths};
@@ -274,7 +274,7 @@ fn sidebar(s: &App, t: &Theme, w: f32, h: f32) -> El {
     let now = journal::today();
     let menu = s.menu.as_ref().map(|m| format!("{:?}", m.on));
     let naming = s.naming.as_ref().map(|n| &n.name);
-    let version = ((s.listed, s.split, w.to_bits()), t.dark, h.to_bits(), s.turned, s.path(), now.to_string(), menu, naming, s.over.clone());
+    let version = ((s.listed, s.split, s.by_name, w.to_bits()), t.dark, h.to_bits(), s.turned, s.path(), now.to_string(), menu, naming, s.over.clone());
     rune::memo("sidebar-list", version, || {
         let branches = s.journal.branches();
         // Once it's still, a list that stopped between two rows moves on to the nearer one.
@@ -294,14 +294,18 @@ fn sidebar(s: &App, t: &Theme, w: f32, h: f32) -> El {
         let room = h - pinned_h;
         let pinned = if pins.is_empty() { el() } else { pinned_list(s, t, &pins, pin_rows) };
         let (notes, many) = notes(s, t, &branches);
-        // Half each, unless the line between them has been dragged. There are always some days.
+        // As many notes as there are, until the days are down to a few rows, unless the line between
+        // them has been dragged. There are always some days.
         let most = fit(room - 40.0 - 40.0 - 9.0 - 48.0 - 3.0 * ROW_H);
-        let many = many.min(s.split.unwrap_or(fit(room * 0.5)).clamp(1, most));
+        let many = many.min(s.split.unwrap_or(most).clamp(1, most));
         // What's left under the notes, less search, the two bars and the line.
         let left = fit(room - 40.0 - 40.0 - many as f32 * ROW_H - 9.0 - 48.0);
         let add = |key: &str, label: &str, keys: String, i: &'static Icon, f: fn(&mut App, &mut Tx)| press(key, label, t, f).size(28.0, 28.0).help(format!("{label}{keys}")).child(icon(i, 16.0).color(t.muted));
         let home = s.journal.notes_folder();
+        let sort_y = BAR_H + 40.0 + pinned_h + 36.0;
         let buttons = row().items_center().gap(2.0)
+            .child(press("sort", "Sort notes", t, move |s, tx| s.open_menu(On::Sort, w - 256.0, sort_y, tx)).size(28.0, 28.0)
+                .help(if s.by_name { "Sorted by name" } else { "Sorted by last edited" }).child(icon(&icons::SORT, 16.0).color(t.muted)))
             .child(add("new-folder", "New folder", String::new(), &icons::NEW_FOLDER, |s, tx| s.run(Command::NewFolder, tx)))
             .child(add("new-note", "New note", format!("   {MOD}N"), &icons::PLUS, |s, tx| s.new_note(&s.journal.notes_folder(), tx)));
         let top = section(t, "Notes", buttons);
@@ -389,6 +393,9 @@ fn entry_name(name: &str, faint: bool, open: bool, t: &Theme) -> El {
 /// many rows that is. A note made from a page is under that page instead.
 fn notes(s: &App, t: &Theme, branches: &Branches) -> (El, usize) {
     let mut all: Vec<_> = s.journal.recent_notes().into_iter().map(|(path, note)| (path.clone(), note.name().to_owned())).collect();
+    if s.by_name {
+        all.sort_by_cached_key(|n| (search::fold(&n.1), n.0.clone()));
+    }
     // One you've just started is there before there's anything in it.
     if let Page::Note(p) = &s.page
         && !s.journal.notes.contains_key(p)
@@ -459,10 +466,22 @@ fn note_rows(s: &App, t: &Theme, branches: &Branches, path: &Path, name: &str, i
     if inset >= MOST_STEPS {
         return;
     }
-    for child in branches.get(&Page::Note(path.to_owned())).into_iter().flatten() {
+    for child in ordered(s, branches.get(&Page::Note(path.to_owned()))) {
         let name = s.journal.notes.get(child).map_or(journal::UNTITLED, |n| n.name());
         note_rows(s, t, branches, child, name, inset + STEP, out);
     }
+}
+
+/// The notes made from a page, in the order the sidebar is sorted by.
+fn ordered<'a>(s: &App, notes: Option<&'a Vec<PathBuf>>) -> Vec<&'a PathBuf> {
+    let mut notes: Vec<&PathBuf> = notes.into_iter().flatten().collect();
+    let note = |p: &PathBuf| s.journal.notes.get(p);
+    if s.by_name {
+        notes.sort_by_cached_key(|p| (search::fold(note(p).map_or(journal::UNTITLED, |n| n.name())), (*p).clone()));
+    } else {
+        notes.sort_by_key(|p| std::cmp::Reverse(note(p).map(|n| n.changed)));
+    }
+    notes
 }
 
 fn note_entry(path: &Path, name: &str, inset: f32, s: &App, t: &Theme) -> El {
@@ -506,7 +525,7 @@ fn days(s: &App, t: &Theme, branches: &Branches) -> El {
                 .child(when).child(entry_name(if title.is_empty() { "Nothing yet" } else { &title }, title.is_empty(), is_open, t)));
             // Notes made from this day sit under it.
             let mut under = vec![];
-            for child in branches.get(&Page::Day(d)).into_iter().flatten() {
+            for child in ordered(s, branches.get(&Page::Day(d))) {
                 let name = s.journal.notes.get(child).map_or(journal::UNTITLED, |n| n.name());
                 note_rows(s, t, branches, child, name, STEP, &mut under);
             }
@@ -531,6 +550,7 @@ fn menu(s: &App, t: &Theme, w: f32, h: f32) -> Option<El> {
         On::Page(page) => s.called(page),
         On::Folder(folder) => s.journal.folder_name(folder),
         On::Vaults => "Vaults".into(),
+        On::Sort => "Sort notes".into(),
         On::Writing => s.name(),
     };
     let mut list = col().w_full().padding(4.0);
@@ -549,6 +569,8 @@ fn menu(s: &App, t: &Theme, w: f32, h: f32) -> Option<El> {
             Item::Print => ("print".into(), &icons::PRINT),
             Item::ExportPdf => ("export-pdf".into(), &icons::EXPORT),
             Item::ExportHtml => ("export-html".into(), &icons::EXPORT),
+            Item::ByName(true) => ("by-name".into(), &icons::NAME),
+            Item::ByName(false) => ("by-date".into(), &icons::HISTORY),
             Item::Delete => ("delete".into(), &icons::TRASH),
             Item::Vault(folder) => (format!("vault-{}", vault_name(folder)), &icons::VAULT),
             Item::OpenVault => ("open-vault".into(), &icons::PLUS),
@@ -566,7 +588,7 @@ fn menu(s: &App, t: &Theme, w: f32, h: f32) -> Option<El> {
             })
             .on_press_tx(move |s: &mut App, tx| s.pick_item(pick.clone(), tx))
             .child(icon(face, 16.0).color(t.muted)).child(text(label).font(theme::LABEL).color(t.ink).truncate().grow(1.0).min_w(0.0));
-        if matches!(item, Item::Vault(v) if *v == s.journal.folder) {
+        if matches!(item, Item::Vault(v) if *v == s.journal.folder) || *item == Item::ByName(s.by_name) {
             r = r.child(icon(&icons::CHECK, 16.0).color(t.ink));
         }
         list = list.child(if m.at == Some(n) { r.fill(t.on) } else { r });
@@ -1298,6 +1320,7 @@ fn settings(s: &App, t: &Theme, w: f32, h: f32) -> El {
     let appearance = group("Appearance", vec![
         setting("Theme", None, look, t),
         setting("Text size", None, size, t),
+        setting("Sort notes", None, choice("sort-notes", "Sort notes", &[("Last edited", !s.by_name), ("Name", s.by_name)], t, |s, n, _| s.sort_by_name(n == 1)), t),
         setting("Fold long thoughts", None, switch("fold-setting", "Fold long thoughts", s.fold, t, |s, tx| s.run(Command::Fold, tx)), t),
         setting("Spell check", None, switch("spelling-setting", "Spell check", s.spelling, t, |s, tx| s.run(Command::Spelling, tx)), t),
     ]);

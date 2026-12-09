@@ -144,6 +144,8 @@ pub enum On {
     Folder(PathBuf),
     Vaults,
     Writing,
+    /// How the notes are ordered.
+    Sort,
 }
 
 pub struct Menu {
@@ -177,6 +179,8 @@ pub enum Item {
     Print,
     ExportPdf,
     ExportHtml,
+    /// Notes ordered by name, or with the last one written in first.
+    ByName(bool),
 }
 
 impl Item {
@@ -201,6 +205,8 @@ impl Item {
             Item::Print => "Print…".into(),
             Item::ExportPdf => "Export PDF…".into(),
             Item::ExportHtml => "Export HTML…".into(),
+            Item::ByName(true) => "Name".into(),
+            Item::ByName(false) => "Last edited".into(),
         }
     }
 
@@ -220,7 +226,7 @@ fn on_page(on: &On, open: &Page) -> Option<Page> {
     match on {
         On::Page(page) => Some(page.clone()),
         On::Writing => Some(open.clone()),
-        On::Folder(_) | On::Vaults => None,
+        On::Folder(_) | On::Vaults | On::Sort => None,
     }
 }
 
@@ -332,6 +338,8 @@ pub struct App {
     pub dark: Option<bool>,
     /// Whether the writing is checked for spelling.
     pub spelling: bool,
+    /// Notes in the sidebar go by name, not the last one written in first.
+    pub by_name: bool,
     pub zoom: f32,
     pinch: f32,
     pub palette: Option<Palette>,
@@ -442,6 +450,7 @@ impl App {
             split: prefs.get("split"),
             dark: prefs.get("dark"),
             spelling: prefs.get("spellcheck").unwrap_or(true),
+            by_name: prefs.get("sort_by_name").unwrap_or(false),
             zoom: prefs.get("zoom").unwrap_or(1.0),
             pinch: 0.0,
             palette: None,
@@ -2880,6 +2889,7 @@ impl App {
                 let items = vaults.into_iter().map(Item::Vault).chain([Item::OpenVault, Item::Reveal]);
                 items.chain(many.then_some(Item::Forget)).collect()
             }
+            On::Sort => vec![Item::ByName(false), Item::ByName(true)],
         };
         let back = tx.focused().map(str::to_owned);
         self.menu = Some(Menu { on, x, y, items, at: None, back });
@@ -2947,6 +2957,7 @@ impl App {
             (Item::Delete, On::Folder(folder)) => self.delete_folder(&folder, tx),
             (Item::NewNote, On::Folder(folder)) => self.new_note(&folder, tx),
             (Item::Vault(folder), _) => self.open_vault(folder, tx),
+            (Item::ByName(on), _) => self.sort_by_name(on),
             (Item::OpenVault, _) => self.run(Command::Folder, tx),
             (Item::Forget, _) => {
                 let gone = self.journal.folder.clone();
@@ -3297,6 +3308,12 @@ impl App {
     pub fn set_zoom(&mut self, zoom: f32) {
         self.zoom = (zoom.clamp(0.7, 3.0) * 10.0).round() / 10.0;
         let _ = self.prefs.set("zoom", &self.zoom);
+    }
+
+    pub fn sort_by_name(&mut self, on: bool) {
+        self.by_name = on;
+        self.listed += 1;
+        let _ = self.prefs.set("sort_by_name", &on);
     }
 
     /// From the palette or the field's menu, and remembered.

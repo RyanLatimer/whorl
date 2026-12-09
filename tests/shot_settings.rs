@@ -15,3 +15,17 @@ fn settings() {
         s.save(if dark { "sidebar-dark" } else { "sidebar" });
     }
 }
+
+#[test]
+#[ignore]
+fn sorting() {
+    let names = ["Reading", "bread", "Garden plan", "Trip to the coast", "Christmas list", "Allotment", "Recipes", "Work ideas", "Letters", "Books to read", "Questions"];
+    let files: Vec<(String, String)> = names.iter().map(|n| (format!("Notes/{n}.whorl"), format!("{n}\n\nSomething.\n"))).collect();
+    let mut refs: Vec<(&str, &str)> = files.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+    refs.push(("TODAY.whorl", "Walked to work.\n"));
+    let mut s = shot::Shot::new("sorting", &refs, false);
+    s.click("sort");
+    s.click("menu-by-name");
+    s.click("sort");
+    s.save("sort-menu");
+}

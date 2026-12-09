@@ -805,3 +805,32 @@ fn settings_change_what_they_say() {
     w.click("settings-close");
     assert!(!w.rt.state.settings);
 }
+
+#[test]
+fn notes_sort_by_name_or_last_edited() {
+    let mut w = Window::day("sort", "Now.\n");
+    let (b, a, c) = (w.note("Bread"), w.note("apples"), w.note("Cheese"));
+    let order = |w: &Window| {
+        let mut at: Vec<(f32, &str)> = [&a, &b, &c].iter().map(|k| (w.rt.presented(k).unwrap().0[1], k.as_str())).collect();
+        at.sort_by(|x, y| x.0.total_cmp(&y.0));
+        at.into_iter().map(|(_, k)| k.to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(order(&w), [c.clone(), a.clone(), b.clone()]);
+    w.click("sort");
+    w.click("menu-by-name");
+    assert!(w.rt.state.by_name);
+    assert_eq!(order(&w), [a.clone(), b.clone(), c.clone()]);
+    w.click("sort");
+    w.click("menu-by-date");
+    assert_eq!(order(&w), [c, a, b]);
+}
+
+#[test]
+fn the_notes_grow_before_they_scroll() {
+    let mut w = Window::day("grow", "Now.\n");
+    for n in 0..14 {
+        w.note(&format!("Note {n}"));
+    }
+    // More than half the sidebar, all of them in view.
+    assert_eq!(w.rt.presented("notes").unwrap().0[3], 14.0 * 32.0);
+}
