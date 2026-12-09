@@ -145,8 +145,10 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - uses: android-actions/setup-android@v3
-      - run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
+      # The runner's own SDK has sdkmanager; setup-android asks for a tools package that no longer exists.
+      - run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0"
       - name: Build
         working-directory: android
         run: ./gradlew :app:assembleRelease
