@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod export;
 pub mod format;
 pub mod icons;
 pub mod journal;
@@ -9,6 +10,7 @@ pub mod layout;
 pub mod map;
 pub mod map_view;
 pub mod picture;
+pub mod pdf;
 pub mod search;
 pub mod task;
 pub mod theme;

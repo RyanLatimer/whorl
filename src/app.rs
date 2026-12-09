@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -11,6 +11,7 @@ use std::sync::atomic::Ordering;
 use rune::{Block, ClipboardContent, CloseResponse, ImageCache, Key, KeyEvent, Mark, Mods, TextEdit, Tx, prefs::Prefs};
 
 pub use crate::journal::Page;
+use crate::export::{self, Format};
 use crate::journal::{self, Day, Journal, Note};
 use crate::search::{self, Query};
 use crate::tree::{Id, ROOT, Tree, blank};
@@ -58,6 +59,8 @@ pub enum Act {
     Download,
     /// The file changed on disk: keep what's here, or take what's there.
     Conflict,
+    /// A file was exported: show it.
+    Show(PathBuf),
 }
 
 pub struct Toast {
@@ -80,12 +83,13 @@ pub struct Offer {
     pub marks: Vec<std::ops::Range<usize>>,
 }
 
-/// What a menu in the sidebar is for.
+/// What a menu is for: a page or folder in the sidebar, the vaults, or the writing on the page.
 #[derive(Clone, Debug, PartialEq)]
 pub enum On {
     Page(Page),
     Folder(PathBuf),
     Vaults,
+    Writing,
 }
 
 pub struct Menu {
@@ -113,6 +117,11 @@ pub enum Item {
     OpenVault,
     /// Takes the open vault off the list. Its files stay where they are.
     Forget,
+    /// Pins the page to the top of the sidebar, or unpins it.
+    Pin,
+    Print,
+    ExportPdf,
+    ExportHtml,
 }
 
 impl Item {
@@ -125,18 +134,37 @@ impl Item {
             Item::To(folder) if *folder == s.journal.notes_folder() => "No folder".into(),
             Item::To(folder) => s.journal.folder_name(folder),
             Item::NewFolder => "New folder…".into(),
-            Item::Reveal if s.menu.as_ref().is_some_and(|m| matches!(m.on, On::Page(_))) => "Show file".into(),
+            Item::Reveal if s.menu.as_ref().is_some_and(|m| matches!(m.on, On::Page(_) | On::Writing)) => "Show file".into(),
             Item::Reveal => "Show in files".into(),
             Item::Delete => "Delete".into(),
             Item::Vault(folder) => vault_name(folder),
             Item::OpenVault => "Open or create a vault…".into(),
             Item::Forget => "Take off this list".into(),
+            Item::Pin if s.menu_page().is_some_and(|p| s.is_pinned(&p)) => "Unpin".into(),
+            Item::Pin => "Pin".into(),
+            Item::Print => "Print…".into(),
+            Item::ExportPdf => "Export as PDF…".into(),
+            Item::ExportHtml => "Export as HTML…".into(),
         }
     }
 
     /// Comes after a line, away from what's above it.
     pub fn is_apart(&self) -> bool {
-        matches!(self, Item::Delete | Item::OpenVault | Item::NewFolder)
+        matches!(self, Item::Delete | Item::OpenVault | Item::NewFolder | Item::Print)
+    }
+}
+
+/// Whether a page can be pinned. A file from elsewhere has no place in the sidebar to be pinned to.
+fn pinnable(page: &Page) -> bool {
+    matches!(page, Page::Day(_) | Page::Note(_))
+}
+
+/// The page a menu is about: the one it was opened on, or the page open for the writing.
+fn on_page(on: &On, open: &Page) -> Option<Page> {
+    match on {
+        On::Page(page) => Some(page.clone()),
+        On::Writing => Some(open.clone()),
+        On::Folder(_) | On::Vaults => None,
     }
 }
 
@@ -190,6 +218,11 @@ pub enum Command {
     Restart,
     /// Checking spelling in the writing, on or off.
     Spelling,
+    /// Pins the page open, to the top of the sidebar, or unpins it.
+    Pin,
+    ExportPdf,
+    ExportHtml,
+    Print,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1306,12 +1339,14 @@ impl App {
         let folder = from.parent().map_or(self.journal.notes_folder(), Path::to_owned);
         let to = journal::free(&folder, &self.head.text, Some(from));
         if to != *from {
+            let old = from.clone();
             if from.exists() {
                 std::fs::rename(from, &to)?;
             }
             if let Some(note) = self.journal.notes.remove(from) {
                 self.journal.notes.insert(to.clone(), note);
             }
+            self.repin(&old, &to);
             self.page = Page::Note(to);
             self.listed += 1;
         }
@@ -1358,6 +1393,7 @@ impl App {
             toast = Some(Toast { text: format!("Moved “{name}” to the Deleted folder."), act: Some(Act::Restore { from: to, to: from.clone(), open }), until: None });
         }
         self.journal.notes.remove(&from);
+        self.unpin(&from);
         self.listed += 1;
         // Deleting some other note leaves you where you were.
         if open {
@@ -1439,6 +1475,7 @@ impl App {
             Some(Act::Restore { from, to, open }) => self.restore(&from, &to, open, tx),
             Some(Act::Restart) => self.run(Command::Restart, tx),
             Some(Act::Download) => drop(tx.open_url(update::PAGE)),
+            Some(Act::Show(path)) => self.reveal(&path, tx),
             Some(Act::Conflict) if keep => {
                 self.disk = std::fs::read_to_string(self.path()).ok();
                 self.save();
@@ -1495,6 +1532,12 @@ impl App {
         }
         if matches!(self.page, Page::Note(_)) {
             commands.push(Command::Delete);
+        }
+        if pinnable(&self.page) {
+            commands.push(Command::Pin);
+        }
+        if !self.tree.is_blank() {
+            commands.extend([Command::ExportPdf, Command::ExportHtml, Command::Print]);
         }
         let Some(q) = Query::new(typed) else {
             let notes = self.journal.recent_notes().into_iter().map(|n| Page::Note(n.0.clone())).filter(|p| *p != self.page).take(3);
@@ -1797,6 +1840,143 @@ impl App {
         f.hits.iter().enumerate().filter(|(_, (k, _))| *k == id).map(|(i, (_, r))| (r.clone(), f.at == Some(i))).collect()
     }
 
+    // ---- pins ----
+
+    fn vault_key(&self) -> String {
+        self.journal.folder.to_string_lossy().into_owned()
+    }
+
+    /// Where a path is kept in the pins: from the vault's folder, the way a page's id is.
+    fn relative(&self, path: &Path) -> PathBuf {
+        path.strip_prefix(&self.journal.folder).unwrap_or(path).to_path_buf()
+    }
+
+    /// The ids of the pages pinned in this vault, in the order they were pinned.
+    fn pin_ids(&self) -> Vec<String> {
+        let all: BTreeMap<String, Vec<String>> = self.prefs.get("pins").unwrap_or_default();
+        all.get(&self.vault_key()).cloned().unwrap_or_default()
+    }
+
+    fn set_pins(&mut self, mut all: BTreeMap<String, Vec<String>>) {
+        all.retain(|_, ids| !ids.is_empty());
+        let _ = self.prefs.set("pins", &all);
+        self.listed += 1;
+    }
+
+    /// The pinned pages that are still there, in the order they were pinned.
+    pub fn pinned(&self) -> Vec<Page> {
+        self.pin_ids().iter().filter_map(|id| self.page_of_id(id)).collect()
+    }
+
+    fn page_of_id(&self, id: &str) -> Option<Page> {
+        if let Ok(date) = id.parse() {
+            return Some(Page::Day(date));
+        }
+        let path = self.journal.folder.join(id);
+        self.journal.notes.contains_key(&path).then_some(Page::Note(path))
+    }
+
+    pub fn is_pinned(&self, page: &Page) -> bool {
+        let id = self.journal.id(page);
+        self.pin_ids().contains(&id)
+    }
+
+    /// The page the open menu is about, if it's about one.
+    pub fn menu_page(&self) -> Option<Page> {
+        on_page(&self.menu.as_ref()?.on, &self.page)
+    }
+
+    /// Pins the page to the top of the sidebar, or takes it off again.
+    pub fn toggle_pin(&mut self, page: &Page) {
+        if !pinnable(page) {
+            return;
+        }
+        let id = self.journal.id(page);
+        let mut all: BTreeMap<String, Vec<String>> = self.prefs.get("pins").unwrap_or_default();
+        let mine = all.entry(self.vault_key()).or_default();
+        match mine.iter().position(|p| *p == id) {
+            Some(at) => drop(mine.remove(at)),
+            None => mine.push(id),
+        }
+        self.set_pins(all);
+    }
+
+    /// A note or folder has moved, so what was pinned in it is pinned where it is now.
+    fn repin(&mut self, from: &Path, to: &Path) {
+        let (from, to) = (self.relative(from), self.relative(to));
+        let mut all: BTreeMap<String, Vec<String>> = self.prefs.get("pins").unwrap_or_default();
+        let Some(ids) = all.get_mut(&self.vault_key()) else { return };
+        for id in ids.iter_mut() {
+            if let Ok(rest) = Path::new(id.as_str()).strip_prefix(&from) {
+                *id = if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) }.to_string_lossy().into_owned();
+            }
+        }
+        self.set_pins(all);
+    }
+
+    /// A note or folder has gone, and nothing in it stays pinned.
+    fn unpin(&mut self, gone: &Path) {
+        let gone = self.relative(gone);
+        let mut all: BTreeMap<String, Vec<String>> = self.prefs.get("pins").unwrap_or_default();
+        if let Some(ids) = all.get_mut(&self.vault_key()) {
+            ids.retain(|id| !Path::new(id).starts_with(&gone));
+        }
+        self.set_pins(all);
+    }
+
+    // ---- export and print ----
+
+    /// The page's title, and the small line over it, as a file has them.
+    fn heading(&self) -> (String, &'static str) {
+        match &self.page {
+            Page::Day(d) => (journal::long(*d), "Journal"),
+            Page::Note(_) => (self.name(), "Note"),
+            Page::File(_) => (self.name(), ""),
+        }
+    }
+
+    /// Asks where to put the page, as a file of `format`, and writes it there.
+    fn export_page(&mut self, format: Format, tx: &mut Tx) {
+        let (title, kicker) = self.heading();
+        let bytes = export::render(format, &title, kicker, &self.tree);
+        let stem = match &self.page {
+            Page::Day(d) => d.to_string(),
+            _ => journal::safe(&title),
+        };
+        let mut options = rune::FileDialogOptions::new();
+        options.title = format!("Export as {}", format.name());
+        options.file_name = Some(format!("{stem}.{}", format.ext()));
+        options.directory = self.prefs.get::<PathBuf>("exported").filter(|d| d.is_dir());
+        let options = options.filter(format.name(), &[format.ext()]);
+        tx.save_file(options, move |s: &mut App, answer, _| match answer {
+            Ok(Some(path)) => s.exported(&path, &bytes),
+            Ok(None) => {}
+            Err(e) => s.say(format!("Couldn’t show the save dialog: {e}.")),
+        });
+    }
+
+    fn exported(&mut self, path: &Path, bytes: &[u8]) {
+        if let Err(e) = std::fs::write(path, bytes) {
+            return self.say(format!("Couldn’t export to {}: {e}.", path.display()));
+        }
+        if let Some(dir) = path.parent() {
+            let _ = self.prefs.set("exported", &dir);
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        self.toast = Some(Toast { text: format!("Exported “{name}”."), act: Some(Act::Show(path.to_owned())), until: None });
+    }
+
+    /// Sends the page to the system's print dialog, as a PDF.
+    fn print_page(&mut self) {
+        let (title, kicker) = self.heading();
+        let bytes = export::render(Format::Pdf, &title, kicker, &self.tree);
+        match rune::PrintJob::pdf(bytes).job_name(title.clone()).print() {
+            Ok(rune::PrintOutcome::Unsupported) => self.say("Printing isn’t set up here. Export a PDF and print that.".into()),
+            Ok(_) => {}
+            Err(e) => self.say(format!("Couldn’t print “{title}”: {e}.")),
+        }
+    }
+
     // ---- the sidebar ----
 
     pub fn open_menu(&mut self, on: On, x: f32, y: f32, tx: &mut Tx) {
@@ -1805,13 +1985,41 @@ impl App {
         self.save();
         let on = if here { On::Page(self.page.clone()) } else { on };
         let items = match &on {
-            On::Page(page) => match (page, self.file(page).exists()) {
-                (Page::Note(_), true) => vec![Item::Rename, Item::Move, Item::Copy, Item::Reveal, Item::Delete],
-                (Page::Note(_), false) => vec![Item::Rename, Item::Delete],
-                (_, true) => vec![Item::Copy, Item::Reveal],
+            On::Page(page) => {
+                let exists = self.file(page).exists();
+                let mut items = match (page, exists) {
+                    (Page::Note(_), true) => vec![Item::Rename, Item::Move, Item::Copy, Item::Reveal, Item::Delete],
+                    (Page::Note(_), false) => vec![Item::Rename, Item::Delete],
+                    (_, true) => vec![Item::Copy, Item::Reveal],
+                    _ => vec![],
+                };
+                // A day can be pinned before anything's written in it. A file from elsewhere can't.
+                if pinnable(page) {
+                    items.insert(usize::from(matches!(page, Page::Note(_)) && !items.is_empty()), Item::Pin);
+                }
                 // Nothing's been written, so there's nothing to do with it.
-                _ => return,
-            },
+                if items.is_empty() {
+                    return;
+                }
+                items
+            }
+            On::Writing => {
+                let mut items = vec![];
+                if pinnable(&self.page) {
+                    items.push(Item::Pin);
+                }
+                // Blank writing has nothing to print or export.
+                if !self.tree.is_blank() {
+                    items.extend([Item::Print, Item::ExportPdf, Item::ExportHtml, Item::Copy]);
+                }
+                if self.path().exists() {
+                    items.push(Item::Reveal);
+                }
+                if items.is_empty() {
+                    return;
+                }
+                items
+            }
             On::Folder(_) => vec![Item::NewNote, Item::Rename, Item::Reveal, Item::Delete],
             On::Vaults => {
                 let vaults = self.vaults();
@@ -1845,6 +2053,16 @@ impl App {
         let Some(on) = self.menu.as_ref().map(|m| m.on.clone()) else { return };
         self.close_menu(tx);
         match (item, on) {
+            (Item::Pin, on) => {
+                if let Some(page) = on_page(&on, &self.page) {
+                    self.toggle_pin(&page);
+                }
+            }
+            (Item::Print, _) => self.print_page(),
+            (Item::ExportPdf, _) => self.export_page(Format::Pdf, tx),
+            (Item::ExportHtml, _) => self.export_page(Format::Html, tx),
+            (Item::Copy, On::Writing) => tx.copy(self.source()),
+            (Item::Reveal, On::Writing) => self.reveal(&self.path(), tx),
             (Item::Rename, On::Page(page)) => {
                 self.go(page.clone(), tx);
                 if self.page == page {
@@ -1991,6 +2209,7 @@ impl App {
         if let Err(e) = std::fs::rename(&was, &to) {
             return self.say(format!("Couldn’t rename “{}”: {e}.", vault_name(&was)));
         }
+        self.repin(&was, &to);
         if let Page::Note(p) = &self.page
             && let Ok(rest) = p.strip_prefix(&was)
         {
@@ -2018,6 +2237,7 @@ impl App {
         if let Some(note) = self.journal.notes.remove(&from) {
             self.journal.notes.insert(to.clone(), note);
         }
+        self.repin(&from, &to);
         if open {
             self.page = Page::Note(to);
         }
@@ -2037,6 +2257,7 @@ impl App {
         if let Err(e) = std::fs::create_dir_all(&deleted).and_then(|()| std::fs::rename(folder, &to)) {
             return self.say(format!("Couldn’t delete “{name}”: {e}."));
         }
+        self.unpin(folder);
         self.journal.read_notes();
         self.listed += 1;
         if matches!(&self.page, Page::Note(p) if p.starts_with(folder)) {
@@ -2080,6 +2301,15 @@ impl App {
                 self.slide(at, tx);
             }
             Command::Delete => return self.delete_note(self.page.clone(), tx),
+            Command::Pin => {
+                let page = self.page.clone();
+                if pinnable(&page) {
+                    self.toggle_pin(&page);
+                }
+            }
+            Command::ExportPdf => return self.export_page(Format::Pdf, tx),
+            Command::ExportHtml => return self.export_page(Format::Html, tx),
+            Command::Print => return self.print_page(),
             Command::Fold => {
                 // Whatever you were looking at stays where it is.
                 let top = self.tops.borrow().iter().find(|p| p.1 > self.scroll.get() + 24.0).map(|p| p.0);
@@ -2218,6 +2448,11 @@ impl Command {
             Command::Updates if update::ON.load(Ordering::Relaxed) => "Turn off automatic updates",
             Command::Updates => "Turn on automatic updates",
             Command::Restart => "Restart to update",
+            Command::Pin if s.is_pinned(&s.page) => "Unpin this page",
+            Command::Pin => "Pin this page",
+            Command::ExportPdf => "Export as PDF…",
+            Command::ExportHtml => "Export as HTML…",
+            Command::Print => "Print…",
         }
     }
 
@@ -2239,6 +2474,10 @@ impl Command {
             Command::Bigger | Command::Smaller => &["zoom", "size", "font size", "scale", "make everything"],
             Command::Updates => &["upgrade", "version"],
             Command::Spelling => &["spelling", "typos", "misspelt", "dictionary"],
+            Command::Pin => &["unpin", "bookmark", "top", "favourite"],
+            Command::ExportPdf => &["save", "pdf file", "share"],
+            Command::ExportHtml => &["web", "save", "html file", "share"],
+            Command::Print => &["printer", "pdf", "paper"],
             Command::Today | Command::Sidebar | Command::Restart => &[],
         }
     }
