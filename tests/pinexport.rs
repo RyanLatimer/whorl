@@ -60,19 +60,18 @@ fn pdf_words(bytes: &[u8]) -> String {
     let mut out = String::new();
     let mut at = 0;
     while at < bytes.len() {
-        if bytes[at] == b'<' {
-            if let Some((hex, end)) = token(at)
-                && hex.len() % 4 == 0
-                && bytes.get(end..end + 3) == Some(b" Tj")
-            {
-                for chunk in hex.chunks(4) {
-                    if let Some(g) = number(chunk) && let Some(c) = glyphs.get(&g) {
-                        out.push(*c);
-                    }
+        if bytes[at] == b'<'
+            && let Some((hex, end)) = token(at)
+            && hex.len() % 4 == 0
+            && bytes.get(end..end + 3) == Some(b" Tj")
+        {
+            for chunk in hex.chunks(4) {
+                if let Some(g) = number(chunk) && let Some(c) = glyphs.get(&g) {
+                    out.push(*c);
                 }
-                at = end;
-                continue;
             }
+            at = end;
+            continue;
         }
         at += 1;
     }
