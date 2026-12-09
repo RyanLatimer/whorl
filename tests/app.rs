@@ -797,3 +797,31 @@ fn thoughts_can_be_hidden() {
     w.settle();
     assert!(w.rt.find(&block_key(c)).is_some());
 }
+
+/// However tall the window and wherever it's scrolled to, a list shows whole rows.
+#[test]
+fn the_sidebar_never_cuts_a_name_in_two() {
+    for tall in [420.0, 613.0, 860.0] {
+        let mut w = Window::sized("rows", "Now.\n", (1280.0, tall));
+        for n in 0..20 {
+            std::fs::create_dir_all(w.folder.join("Notes")).unwrap();
+            std::fs::write(w.folder.join(format!("Notes/{n}.whorl")), "x\n").unwrap();
+            let day = today().checked_sub(jiff::ToSpan::days(n * 9 + 1)).unwrap();
+            std::fs::write(w.folder.join(format!("{day}.whorl")), "x\n").unwrap();
+        }
+        let f = w.folder.clone();
+        w.rt.update(move |s, _| {
+            s.journal = whorl::journal::Journal::open(f);
+            s.listed += 1;
+        });
+        w.settle();
+        for (n, key) in whorl::app::LISTS.into_iter().enumerate() {
+            let [_, y, _, h] = w.rt.presented(key).unwrap().0;
+            assert!(h >= 32.0 && h % 32.0 == 0.0 && y + h <= tall - 48.0, "{tall} {key} {y} {h}");
+            w.rt.update(move |_, tx| tx.scroll_to_instant(key, 0.0, 45.0));
+            w.settle();
+            w.settle();
+            assert!((w.rt.state.lists[n].get() - 32.0).abs() < 0.6, "{tall} {key} {}", w.rt.state.lists[n].get());
+        }
+    }
+}

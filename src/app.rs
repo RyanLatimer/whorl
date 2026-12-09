@@ -219,6 +219,9 @@ pub struct App {
     pub across: rune::Live<[f32; 2]>,
     /// Moves the dots behind everything along with the page.
     pub lift: rune::Live<[f32; 2]>,
+    /// How far down each of `LISTS` is, kept by the view, and when to line them up.
+    pub lists: [Rc<Cell<f32>>; 2],
+    line_up: Option<f64>,
     /// How much the scroll bars show. They fade once the page is still.
     pub bars: rune::Live<f32>,
     /// The pointer moved since the last letter. The round buttons keep out of the way of typing.
@@ -279,6 +282,8 @@ impl App {
             thumb: rune::Live::new([0.0, 0.0]),
             across: rune::Live::new([0.0, 0.0]),
             lift: rune::Live::new([0.0, 0.0]),
+            lists: Default::default(),
+            line_up: None,
             bars: rune::Live::new(0.0),
             hands: true,
             later: true,
@@ -1455,6 +1460,12 @@ impl App {
         self.arrive(tx);
     }
 
+    pub fn list_moved(&mut self, tx: &mut Tx) {
+        let at = tx.clock() + STILL;
+        self.line_up = Some(at);
+        tx.wake_at(at);
+    }
+
     pub fn is_closed(&self, folder: &Path) -> bool {
         self.closed.iter().any(|c| c == folder)
     }
@@ -1733,6 +1744,11 @@ pub fn here_key(id: Id) -> String {
     format!("here-{id}")
 }
 
+/// The lists in the sidebar.
+pub const LISTS: [&str; 2] = ["notes", "days"];
+/// How long a list has to be still before it lines up with its rows.
+const STILL: f64 = 0.15;
+
 /// The name of a folder while it's being typed.
 pub const NAMING: &str = "naming-field";
 
@@ -1766,6 +1782,15 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
             tx.animated();
         } else {
             tx.wake_at(until);
+        }
+    }
+    if s.line_up.is_some_and(|t| t <= now) {
+        s.line_up = None;
+        for (key, at) in LISTS.iter().zip(&s.lists) {
+            let to = (at.get() / crate::view::ROW_H).round() * crate::view::ROW_H;
+            if (to - at.get()).abs() > 0.5 {
+                tx.scroll_to_with(*key, 0.0, to, theme::FADE.enter);
+            }
         }
     }
     if s.slid_at.is_some_and(|t| t <= now) {

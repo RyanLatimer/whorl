@@ -5,7 +5,7 @@ use rune::{
     Block, CaretStyle, Color, Cursor, Cx, Edge, El, HelpLook, Icon, RichStyle, ScrollSpec, Span, Spring, Transition, Tx, col, edit_access, el, icon, row, text, text_input,
 };
 
-use crate::app::{Act, App, Command, Go, Item, NAMING, Naming, On, Page, TITLE, block_key, field_key, here_key, vault_name};
+use crate::app::{Act, App, Command, Go, Item, LISTS, NAMING, Naming, On, Page, TITLE, block_key, field_key, here_key, vault_name};
 use crate::{icons, journal};
 use crate::layout::{self, ENTRY_PAD, GAP_X, MID, RAIL, SIDE, THOUGHT_PAD, Widths};
 use crate::theme::{self, Theme};
@@ -19,6 +19,9 @@ pub const FONTS: &[&[u8]] = &[
 ];
 
 pub const BAR_H: f32 = 48.0;
+/// Everything in the sidebar's lists is this tall, and so a list never ends part of the way
+/// through a name.
+pub const ROW_H: f32 = 32.0;
 const SIDE_W: f32 = 264.0;
 /// Below this the sidebar would leave too little room to write beside it.
 const SIDE_MIN: f32 = 900.0;
@@ -183,7 +186,20 @@ fn sidebar(s: &App, t: &Theme, h: f32) -> El {
     let naming = s.naming.as_ref().map(|n| &n.name);
     let version = (s.listed, t.dark, h.to_bits(), s.turned, s.path(), now.to_string(), menu, naming, s.over.clone());
     rune::memo("sidebar-list", version, || {
-        let list = |key: &str, inner: El| col().key(key.to_owned()).w_full().min_h(0.0).shrink().scroll(ScrollSpec { stick_bottom: false }).scroll_margin(32.0).child(inner);
+        // Once it's still, a list that stopped between two rows moves on to the nearer one.
+        let list = |n: usize, inner: El, rows: usize| {
+            let at = s.lists[n].clone();
+            col().key(LISTS[n]).w_full().h(rows as f32 * ROW_H).scroll(ScrollSpec { stick_bottom: false }).scroll_margin(ROW_H).on_scroll_offset(move |p| at.set(p.offset[1]))
+                .child(inner.on_layout_tx(|s: &mut App, _, tx| {
+                    s.list_moved(tx);
+                    tx.live_only();
+                }))
+        };
+        let fit = |room: f32| (room / ROW_H).floor().max(1.0) as usize;
+        let (notes, many) = notes(s, t);
+        let many = many.min(fit(h * 0.5));
+        // What's left under the notes, less the two bars and the line.
+        let left = fit(h - 40.0 - many as f32 * ROW_H - 9.0 - 48.0);
         let add = |key: &str, label: &str, keys: String, i: &'static Icon, f: fn(&mut App, &mut Tx)| press(key, label, t, f).size(28.0, 28.0).help(format!("{label}{keys}")).child(icon(i, 16.0).color(t.muted));
         let home = s.journal.notes_folder();
         let top = row().w_full().h(40.0).pl(16.0).pr(8.0).items_center().child(text("Notes").font(theme::GROUP).color(t.muted).grow(1.0))
@@ -195,9 +211,10 @@ fn sidebar(s: &App, t: &Theme, h: f32) -> El {
         col().role("navigation").label("Notes and days").w(SIDE_W).h_full().fill(t.side).border_sides([0.0, 1.0, 0.0, 0.0], t.line)
             .transition(Transition::move_edge(Edge::Leading).fade_last(0.01).springs(theme::MOVES))
             .child(drop_in(top, home, s, t))
-            .child(list("notes", notes(s, t)).max_h(h * 0.5))
-            .child(el().w_full().px(16.0).pt(4.0).child(el().w_full().h(1.0).fill(t.line)))
-            .child(list("days", days(s, t)).grow(1.0))
+            .child(list(0, notes, many))
+            .child(el().w_full().px(16.0).pt(8.0).child(el().w_full().h(1.0).fill(t.line)))
+            .child(list(1, days(s, t), left))
+            .child(el().grow(1.0))
             .child(el().w_full().padding(8.0).child(vault))
     })
 }
@@ -232,8 +249,9 @@ fn entry_name(name: &str, faint: bool, open: bool, t: &Theme) -> El {
     text(name.to_owned()).font(if open { theme::HERE } else { theme::ROW }).color(color).truncate().grow(1.0).min_w(0.0)
 }
 
-/// Folders, then the notes that aren't in one, each with the last one written in first.
-fn notes(s: &App, t: &Theme) -> El {
+/// Folders, then the notes that aren't in one, each with the last one written in first. And how
+/// many rows that is.
+fn notes(s: &App, t: &Theme) -> (El, usize) {
     let mut all: Vec<_> = s.journal.recent_notes().into_iter().map(|(path, note)| (path.clone(), note.name().to_owned())).collect();
     // One you've just started is there before there's anything in it.
     if let Page::Note(p) = &s.page
@@ -256,14 +274,17 @@ fn notes(s: &App, t: &Theme) -> El {
                     }
                 }))
     };
-    let mut list = col().w_full().px(8.0).pb(8.0);
+    let (mut list, mut rows) = (col().w_full().px(8.0), 0);
     if all.is_empty() && s.journal.folders.is_empty() && s.naming.is_none() {
-        list = list.child(text("For anything that isn’t about a day.").font(theme::LABEL).color(t.muted).wrap().px(8.0).pb(4.0));
+        list = list.child(row().w_full().h(ROW_H).px(8.0).items_center().child(text("For anything that isn’t about a day.").font(theme::LABEL).color(t.muted).truncate()));
+        rows += 1;
     }
     if let Some(n) = s.naming.as_ref().filter(|n| n.folder.is_none()) {
+        rows += 1;
         list = list.child(field(n));
     }
     for folder in &s.journal.folders {
+        rows += 1;
         if let Some(n) = s.naming.as_ref().filter(|n| n.folder.as_ref() == Some(folder)) {
             list = list.child(field(n));
             continue;
@@ -282,11 +303,16 @@ fn notes(s: &App, t: &Theme) -> El {
             .child(text(inside.len().to_string()).font(theme::DATE).color(t.muted));
         list = list.child(drop_in(r, folder.clone(), s, t));
         if !closed {
+            rows += inside.len();
             list = inside.into_iter().fold(list, |list, (path, name)| list.child(note(path, name, 24.0)));
         }
     }
     let home = s.journal.notes_folder();
-    all.iter().filter(|n| n.0.parent() == Some(&home)).fold(list, |list, (path, name)| list.child(note(path, name, 0.0)))
+    for (path, name) in all.iter().filter(|n| n.0.parent() == Some(&home)) {
+        rows += 1;
+        list = list.child(note(path, name, 0.0));
+    }
+    (list, rows)
 }
 
 fn days(s: &App, t: &Theme) -> El {
@@ -302,12 +328,12 @@ fn days(s: &App, t: &Theme) -> El {
             dates.insert(at, d);
         }
     }
-    let mut list = col().w_full().px(8.0).pb(24.0);
+    let mut list = col().w_full().px(8.0);
     for month in dates.chunk_by(|a, b| (a.year(), a.month()) == (b.year(), b.month())) {
         let form = if month[0].year() == now.year() { "%B" } else { "%B %Y" };
         // It stays at the top while its days scroll under it.
-        let name = row().w_full().h(40.0).px(8.0).pt(4.0).items_center().fill(t.side).sticky_top(0.0).child(text(month[0].strftime(form).to_string()).font(theme::GROUP).color(t.muted));
-        let mut group = col().w_full().pb(4.0).child(name);
+        let name = row().w_full().h(ROW_H).px(8.0).pt(6.0).items_center().fill(t.side).sticky_top(0.0).child(text(month[0].strftime(form).to_string()).font(theme::GROUP).color(t.muted));
+        let mut group = col().w_full().child(name);
         for &d in month {
             let title = s.journal.days.get(&d).map_or("", |day| day.title.as_str());
             let is_open = open == Some(d);
