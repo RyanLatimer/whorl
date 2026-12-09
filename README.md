@@ -54,6 +54,8 @@ That folder is a vault. Click its name at the bottom of the sidebar to open anot
 | Ctrl++, Ctrl+- or Ctrl and the wheel | Text size, with everything around it |
 | Ctrl+/ | All the shortcuts |
 
+Statistics (Ctrl+K, or the button at the foot of the sidebar) counts words and days, shows your current and longest streaks, and a year of days on a grid, each shaded by its words. Press a square to open that day.
+
 Drag the edge of the sidebar, or the line between notes and days, to resize them. Double-click to put them back.
 
 On a Mac it's Cmd and Option instead of Ctrl and Alt. Right-click a page in the sidebar to rename, copy, find or delete it.
