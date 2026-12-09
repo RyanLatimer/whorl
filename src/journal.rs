@@ -9,6 +9,7 @@ use jiff::civil::Date;
 use jiff::{ToSpan, ZonedDateTime};
 
 use crate::search::{self, Query};
+use crate::seal::{self, Key, Lock, LOCK_FILE};
 use crate::tree::Tree;
 
 /// A day runs until four in the morning, so a late night still belongs to the day it was.
@@ -61,9 +62,11 @@ impl Note {
         [self.title.as_str(), &self.text.title].into_iter().find(|s| !s.is_empty()).unwrap_or(UNTITLED)
     }
 
-    fn read(path: &Path) -> Option<Note> {
-        let source = std::fs::read_to_string(path).ok().filter(|s| !s.trim().is_empty())?;
-        let (title, body) = titled(&source, path);
+    fn of(path: &Path, source: &str) -> Option<Note> {
+        if source.trim().is_empty() {
+            return None;
+        }
+        let (title, body) = titled(source, path);
         let changed = std::fs::metadata(path).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
         Some(Note { title, text: Day::of(&Tree::parse(body)), changed })
     }
@@ -117,23 +120,62 @@ pub struct Journal {
     pub notes: BTreeMap<PathBuf, Note>,
     /// The folders notes are kept in, which are folders inside the notes folder.
     pub folders: BTreeSet<PathBuf>,
+    seal: Seal,
 }
+
+/// Whether a vault's pages are sealed, and if so whether they can be read.
+enum Seal {
+    /// Plain Markdown, as ever.
+    Plain,
+    /// Sealed, and not open yet. Nothing in it is read.
+    Locked(Lock),
+    /// Sealed, and open. The lock is kept so it can be locked again.
+    Open(Lock, Key),
+    /// Its lock file can't be read, so nothing is read or written.
+    Damaged,
+}
+
+/// The end of the name of a page's new copy, while the vault is being sealed or unsealed.
+const CONVERTING: &str = ".converting";
 
 impl Journal {
     pub fn open(folder: PathBuf) -> Journal {
-        let mut days = BTreeMap::new();
-        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if let Some(date) = date_of(&path)
-                && let Ok(source) = std::fs::read_to_string(&path)
-                && !source.trim().is_empty()
-            {
-                days.insert(date, Day::of(&Tree::parse(&source)));
-            }
-        }
-        let mut journal = Journal { folder, days, notes: BTreeMap::new(), folders: BTreeSet::new() };
+        let seal = match std::fs::read(folder.join(LOCK_FILE)) {
+            Ok(bytes) => Lock::from_bytes(&bytes).map_or(Seal::Damaged, Seal::Locked),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Seal::Plain,
+            Err(_) => Seal::Damaged,
+        };
+        let mut journal = Journal { folder, days: BTreeMap::new(), notes: BTreeMap::new(), folders: BTreeSet::new(), seal };
+        journal.read_days();
         journal.read_notes();
         journal
+    }
+
+    /// Whether the pages are sealed, locked or not.
+    pub fn is_encrypted(&self) -> bool {
+        !matches!(self.seal, Seal::Plain)
+    }
+
+    /// Whether the pages are sealed and can't be read until the passphrase is given.
+    pub fn is_locked(&self) -> bool {
+        matches!(self.seal, Seal::Locked(_) | Seal::Damaged)
+    }
+
+    /// Reads every day again. A locked vault has none in memory.
+    fn read_days(&mut self) {
+        self.days.clear();
+        if self.is_locked() {
+            return;
+        }
+        for entry in std::fs::read_dir(&self.folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if let Some(date) = date_of(&path)
+                && let Ok(source) = self.read_page(&path)
+                && !source.trim().is_empty()
+            {
+                self.days.insert(date, Day::of(&Tree::parse(&source)));
+            }
+        }
     }
 
     /// Reads every note again, after a folder of them has moved.
@@ -155,6 +197,153 @@ impl Journal {
         }
     }
 
+    /// What a page says. A sealed page is opened with the vault's key, and a plain one is read as
+    /// it is, so a copy that came in unsealed still opens.
+    pub fn read_page(&self, path: &Path) -> std::io::Result<String> {
+        use std::io::{Error, ErrorKind};
+        let bytes = std::fs::read(path)?;
+        if !seal::is_sealed(&bytes) {
+            return String::from_utf8(bytes).map_err(|e| Error::new(ErrorKind::InvalidData, e));
+        }
+        match &self.seal {
+            Seal::Open(_, key) => key.open(&bytes).ok_or_else(|| Error::new(ErrorKind::InvalidData, "it doesn’t open with this passphrase")),
+            _ => Err(Error::other("it’s sealed, and the vault is locked")),
+        }
+    }
+
+    /// Saves a page's text, sealed if the vault is. Nothing is written while it's locked.
+    pub fn write_page(&self, path: &Path, text: &str) -> std::io::Result<()> {
+        if self.is_locked() {
+            return Err(std::io::Error::other("the vault is locked"));
+        }
+        write_whole(path, &form(self.key(), text))
+    }
+
+    fn key(&self) -> Option<&Key> {
+        match &self.seal {
+            Seal::Plain => None,
+            Seal::Open(_, key) => Some(key),
+            Seal::Locked(_) | Seal::Damaged => None,
+        }
+    }
+
+    /// Takes the vault's pages out of memory, until its passphrase is given again.
+    pub fn lock(&mut self) {
+        self.seal = match std::mem::replace(&mut self.seal, Seal::Damaged) {
+            Seal::Open(lock, _) => Seal::Locked(lock),
+            other => other,
+        };
+        self.days.clear();
+        self.notes.clear();
+        self.folders.clear();
+    }
+
+    /// Opens a locked vault with its passphrase, and reads it. False if the passphrase is wrong.
+    pub fn unlock(&mut self, passphrase: &str) -> bool {
+        let Seal::Locked(lock) = &self.seal else { return false };
+        let Some(key) = lock.unlock(passphrase) else { return false };
+        let Seal::Locked(lock) = std::mem::replace(&mut self.seal, Seal::Damaged) else { unreachable!("checked above") };
+        self.seal = Seal::Open(lock, key);
+        // A page that came in plain while it was locked is sealed now.
+        self.seal_plain();
+        self.read_days();
+        self.read_notes();
+        true
+    }
+
+    fn seal_plain(&self) {
+        let Some(key) = self.key() else { return };
+        for path in pages_in(&self.folder) {
+            if let Ok(bytes) = std::fs::read(&path)
+                && !seal::is_sealed(&bytes)
+                && let Ok(text) = String::from_utf8(bytes)
+            {
+                let _ = write_whole(&path, &key.seal(&text));
+            }
+        }
+    }
+
+    /// Seals every page in the vault with `passphrase`, and says so in its lock file. Nothing is
+    /// changed if it can't be done.
+    pub fn encrypt(&mut self, passphrase: &str) -> Result<(), String> {
+        if self.is_encrypted() {
+            return Err("This vault is already encrypted.".into());
+        }
+        let (lock, key) = Lock::new(passphrase);
+        self.convert(Some((lock, key)))
+    }
+
+    /// Writes every page back as plain Markdown, and takes the lock file away.
+    pub fn decrypt(&mut self) -> Result<(), String> {
+        if !matches!(self.seal, Seal::Open(..)) {
+            return Err("This vault isn’t open, so it can’t be made plain.".into());
+        }
+        self.convert(None)
+    }
+
+    /// Writes every page in the form `to` asks for, and the lock file with it. Each new page is
+    /// written beside the one it replaces, and only once they all are is each swapped in, so an
+    /// error leaves the vault as it was. A swap that fails part way is put back.
+    fn convert(&mut self, to: Option<(Lock, Key)>) -> Result<(), String> {
+        if self.is_locked() {
+            return Err("This vault is locked.".into());
+        }
+        // Read first, so a page that won't read stops it before anything is touched.
+        let mut pages = vec![];
+        for path in pages_in(&self.folder) {
+            let text = self.read_page(&path).map_err(|e| format!("Couldn’t read {}: {e}.", path.display()))?;
+            pages.push((path, text));
+        }
+        let lock_path = self.folder.join(LOCK_FILE);
+        let was = self.key();
+        let now = to.as_ref().map(|(_, key)| key);
+        // Each new page goes beside the old one, and the lock beside where it will be.
+        let mut temps = vec![];
+        let staged = pages
+            .iter()
+            .map(|(path, text)| (path, form(now, text)))
+            .chain(to.as_ref().map(|(lock, _)| (&lock_path, lock.to_bytes())))
+            .try_for_each(|(path, bytes)| {
+                let temp = stage(path, CONVERTING, &bytes).map_err(|e| format!("Couldn’t write {}: {e}.", path.display()))?;
+                temps.push(temp);
+                Ok::<(), String>(())
+            });
+        if let Err(e) = staged {
+            discard(&temps);
+            return Err(e);
+        }
+        // Turning on, the lock goes in first, so a sealed page always has one beside it. Turning
+        // off, it comes out last, so it's there for as long as any page is still sealed.
+        let turning_on = to.is_some();
+        let mut swapped = 0;
+        let swap = (|| -> std::io::Result<()> {
+            if turning_on {
+                std::fs::rename(&temps[pages.len()], &lock_path)?;
+            }
+            for (i, (path, _)) in pages.iter().enumerate() {
+                std::fs::rename(&temps[i], path)?;
+                swapped = i + 1;
+            }
+            if !turning_on {
+                std::fs::remove_file(&lock_path)?;
+            }
+            Ok(())
+        })();
+        let Err(e) = swap else {
+            self.seal = match to {
+                Some((lock, key)) => Seal::Open(lock, key),
+                None => Seal::Plain,
+            };
+            return Ok(());
+        };
+        // Put back what was swapped, and take the new lock away again.
+        discard(&temps);
+        let lock_gone = !turning_on || std::fs::remove_file(&lock_path).is_ok() || !lock_path.exists();
+        let pages_back = pages[..swapped].iter().all(|(path, text)| write_whole(path, &form(was, text)).is_ok());
+        let undone = if lock_gone && pages_back { "Nothing was changed." } else { "Some of it couldn’t be put back, so check the vault." };
+        Err(format!("Couldn’t change the vault: {e}. {undone}"))
+    }
+
     /// What to call a folder of notes: its name, after any folders it's in.
     pub fn folder_name(&self, folder: &Path) -> String {
         let inside = folder.strip_prefix(self.notes_folder()).unwrap_or(folder);
@@ -171,7 +360,12 @@ impl Journal {
     }
 
     pub fn read_note(&mut self, path: &Path) {
-        if let Some(note) = Note::read(path) {
+        if self.is_locked() {
+            return;
+        }
+        if let Ok(source) = self.read_page(path)
+            && let Some(note) = Note::of(path, &source)
+        {
             self.notes.insert(path.to_owned(), note);
         }
     }
@@ -387,25 +581,71 @@ pub fn named(query: &str) -> Option<Date> {
 }
 
 /// Writes beside the file and then swaps it in, so a crash never leaves half a day.
-pub fn write_whole(path: &Path, source: &str) -> std::io::Result<()> {
+fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     // Through a symlink to the file itself, so the swap doesn't replace the link.
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder)?;
     }
+    let part = stage(&path, ".saving", bytes)?;
+    std::fs::rename(&part, &path)
+}
+
+/// Writes `bytes` to a file beside `path`, with `ext` after its name, and the same permissions.
+fn stage(path: &Path, ext: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
     let mut name = path.file_name().unwrap_or_default().to_owned();
-    name.push(".saving");
+    name.push(ext);
     let part = path.with_file_name(name);
-    {
+    let written = (|| -> std::io::Result<()> {
         use std::io::Write;
         let mut file = std::fs::File::create(&part)?;
-        file.write_all(source.as_bytes())?;
+        file.write_all(bytes)?;
         file.sync_all()?;
+        if let Ok(meta) = std::fs::metadata(path) {
+            std::fs::set_permissions(&part, meta.permissions())?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
     }
-    if let Ok(meta) = std::fs::metadata(&path) {
-        std::fs::set_permissions(&part, meta.permissions())?;
+    Ok(part)
+}
+
+/// Throws away files that were written for a change that didn't happen.
+fn discard(temps: &[PathBuf]) {
+    for temp in temps {
+        let _ = std::fs::remove_file(temp);
     }
-    std::fs::rename(&part, &path)
+}
+
+/// `text` as it's kept: sealed under `key`, or as it is.
+fn form(key: Option<&Key>, text: &str) -> Vec<u8> {
+    match key {
+        Some(key) => key.seal(text),
+        None => text.as_bytes().to_vec(),
+    }
+}
+
+/// Every page in the vault, in any folder of it, with links followed to their files.
+fn pages_in(folder: &Path) -> Vec<PathBuf> {
+    let mut found = vec![];
+    let mut left = vec![folder.to_owned()];
+    while let Some(dir) = left.pop() {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            // A folder reached through a link is not searched, as it could go round in circles.
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                left.push(path);
+            } else if path.extension().is_some_and(|e| e == "whorl") && path.is_file() {
+                found.push(path.canonicalize().unwrap_or(path));
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
 }
 
 #[cfg(test)]
@@ -449,7 +689,7 @@ mod tests {
     fn stepping_between_days_skips_empty_ones_and_stops_at_today() {
         let now = today();
         let day = |n: i64| now.checked_sub(n.days()).unwrap();
-        let mut j = Journal { folder: PathBuf::new(), days: BTreeMap::new(), notes: BTreeMap::new(), folders: BTreeSet::new() };
+        let mut j = Journal { folder: PathBuf::new(), days: BTreeMap::new(), notes: BTreeMap::new(), folders: BTreeSet::new(), seal: Seal::Plain };
         for n in [3, 9] {
             j.days.insert(day(n), Day::of(&Tree::parse("x")));
         }

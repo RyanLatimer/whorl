@@ -2,10 +2,10 @@
 
 use jiff::civil::Date;
 use rune::{
-    Block, CaretStyle, Color, Cursor, Cx, Edge, El, HelpLook, Icon, RichStyle, ScrollSpec, Span, Spring, Transition, Tx, col, edit_access, el, icon, row, text, text_input,
+    Block, CaretStyle, Color, Cursor, Cx, Edge, El, HelpLook, Icon, RichStyle, ScrollSpec, Span, Spring, TextEdit, Transition, Tx, col, edit_access, el, icon, row, text, text_input,
 };
 
-use crate::app::{Act, App, Command, Go, Item, LISTS, NAMING, Naming, On, Page, TITLE, block_key, field_key, here_key, vault_name};
+use crate::app::{AGAIN, Act, App, Command, Go, Item, LISTS, NAMING, Naming, On, PASS, Page, TITLE, UNLOCK, VaultDialog, block_key, field_key, here_key, vault_name};
 use crate::{icons, journal};
 use crate::layout::{self, ENTRY_PAD, GAP_X, MID, RAIL, SIDE, THOUGHT_PAD, Widths};
 use crate::theme::{self, Theme};
@@ -57,6 +57,10 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     cx.focus_ring(2.0, 2.0, t.ink);
     cx.help_look(HelpLook::system(t.dark).fill(t.raised).ink(t.ink).ring(1.0, t.line).radius(6.0).font(theme::SMALL));
     let (w, h) = cx.window_size();
+    // Until the passphrase is given, nothing of the vault is drawn.
+    if s.journal.is_locked() {
+        return lock_screen(s, &t, w, h);
+    }
     let side = s.sidebar && w >= SIDE_MIN;
 
     let mut body = row().key("body").w_full().grow(1.0).min_h(0.0).motion(theme::MOVE);
@@ -81,7 +85,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     if let Some(toast) = toast(s, &t, w) {
         root = root.child(toast);
     }
-    if s.palette.is_some() || s.keys {
+    if s.palette.is_some() || s.keys || s.vault.is_some() {
         root = root.child(shade());
     }
     if s.palette.is_some() {
@@ -89,6 +93,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if s.keys {
         root = root.child(keys(&t, w, h));
+    }
+    if s.vault.is_some() {
+        root = root.child(vault_dialog(s, &t, w, h));
     }
     if let Some(was) = s.sizing {
         root = root.child(sizes(s, &t, zoom, was / s.zoom));
@@ -99,6 +106,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let bars = s.bars.clone();
     root.on_pointer_move_local(move |s: &mut App, at, tx| {
         bars.pulse(1.0, 0.0, LINGER);
+        s.touched = tx.clock();
         // The dots near it light up.
         let y = at.y + s.scroll.get();
         s.pointer.set(if y < FIELD + 110.0 && !s.still.get() { [at.x, y] } else { AWAY });
@@ -250,7 +258,9 @@ fn sidebar(s: &App, t: &Theme, w: f32, h: f32) -> El {
             .child(icon(&icons::SEARCH, 16.0).color(t.muted)).child(text("Search").font(theme::LABEL).color(t.muted).grow(1.0)).child(text(format!("{MOD}K")).font(theme::SMALL).color(t.muted));
         let vault = row().key("vault").role("button").label(format!("Vault: {}", vault_name(&s.journal.folder))).w_full().h(32.0).px(8.0).gap(8.0).items_center().radius(4.0).motion(Spring::NONE).hover(t.hover).press(t.on).focusable(true)
             .preserve_focus_on_press(true).cursor(Cursor::Pointer).help(s.journal.folder.display().to_string()).on_press_tx(move |s: &mut App, tx| s.open_menu(On::Vaults, 8.0, BAR_H + h - 48.0, tx))
-            .child(icon(&icons::VAULT, 16.0).color(t.muted)).child(text(vault_name(&s.journal.folder)).font(theme::LABEL).color(t.soft).truncate().grow(1.0).min_w(0.0)).child(icon(&icons::CHOOSE, 12.0).color(t.muted));
+            .child(icon(&icons::VAULT, 16.0).color(t.muted)).child(text(vault_name(&s.journal.folder)).font(theme::LABEL).color(t.soft).truncate().grow(1.0).min_w(0.0))
+            .child(if s.journal.is_encrypted() { icon(&icons::LOCK, 12.0).color(t.muted).help("Encrypted") } else { el() })
+            .child(icon(&icons::CHOOSE, 12.0).color(t.muted));
         col().role("navigation").label("Notes and days").w(w).h_full().fill(t.side).border_sides([0.0, 1.0, 0.0, 0.0], t.line)
             .transition(Transition::move_edge(Edge::Leading).fade_last(0.01).springs(theme::MOVES))
             .child(el().w_full().px(8.0).pb(8.0).child(search))
@@ -863,6 +873,7 @@ fn shortcut(c: Command) -> String {
         Command::Keys => format!("{MOD}/"),
         Command::Bigger => format!("{MOD}+"),
         Command::Smaller => format!("{MOD}−"),
+        Command::Lock => format!("{MOD}L"),
         _ => String::new(),
     }
 }
@@ -889,12 +900,74 @@ fn sizes(s: &App, t: &Theme, zoom: f32, from: f32) -> El {
             .child(step("bigger", "Bigger text", &icons::PLUS, 0.1, s.zoom < 3.0)))
 }
 
+/// The lock screen: the vault's name, and where its passphrase goes. Nothing else of it is shown.
+fn lock_screen(s: &App, t: &Theme, w: f32, h: f32) -> El {
+    let wrong = s.unlock_wrong;
+    let said = if wrong { "That isn’t the passphrase for this vault.".to_owned() } else { s.locked_why.unwrap_or_default().to_owned() };
+    let field = row().w_full().h(40.0).px(12.0).items_center().radius(4.0).border(1.0, if wrong { t.ink } else { t.line }).child(
+        text_input(&s.unlock, theme::TITLE).key(UNLOCK).label("Passphrase").single_line().secure().grow(1.0).min_w(0.0).color(t.ink).caret_color(t.ink).caret_style(caret())
+            .selection_color(t.selection).placeholder("Passphrase", t.muted).no_focus_ring().on_edit(|s: &mut App| &mut s.unlock)
+            .on_submit(|s: &mut App, tx| s.unlock_now(tx)),
+    );
+    let go = press("unlock", "Unlock", t, |s, tx| s.unlock_now(tx)).w_full().h(40.0).fill(t.ink).child(text("Unlock").font(theme::TITLE).color(t.page));
+    let mark = el().size(40.0, 40.0).radius(8.0).border(1.0, t.line).center().child(icon(&icons::LOCK, 18.0).color(t.ink));
+    let name = col().w_full().gap(4.0).child(text(vault_name(&s.journal.folder)).font(theme::HEADING).color(t.ink).truncate().w_full()).child(text("LOCKED").font(theme::HEAD).color(t.muted));
+    let card = col().w(320.0).gap(16.0).role("dialog").label("Lock screen").child(mark).child(name).child(field)
+        .child(text(said).font(theme::LABEL).color(if wrong { t.ink } else { t.muted }).wrap().w_full().min_h(20.0))
+        .child(go)
+        .child(text("Without the passphrase, the pages in this vault can’t be read.").font(theme::SMALL).color(t.muted).wrap().w_full());
+    col().key("lock-screen").w_full().h_full().fill(t.page).items_center().justify_center().child(dots(s, t, w)).child(card.pb(h * 0.08))
+}
+
+/// The dialog for choosing a passphrase, or for taking the encryption off.
+fn vault_dialog(s: &App, t: &Theme, w: f32, h: f32) -> El {
+    let dw = 440.0f32.min(w - 32.0);
+    let (title, body, go): (&str, El, El) = match s.vault.as_ref() {
+        Some(VaultDialog::Encrypt { pass, again, say }) => {
+            let field = |key: &'static str, edit: &TextEdit, label: &'static str, hint: &'static str, access: fn(&mut App) -> &mut TextEdit| {
+                col().w_full().gap(6.0).child(text(label).font(theme::GROUP).color(t.muted)).child(
+                    row().w_full().h(36.0).px(10.0).items_center().radius(4.0).border(1.0, t.line).child(
+                        text_input(edit, theme::LABEL).key(key).label(label).single_line().secure().grow(1.0).min_w(0.0).color(t.ink).caret_color(t.ink).caret_style(caret())
+                            .selection_color(t.selection).placeholder(hint, t.muted).no_focus_ring().on_edit(access).on_submit(move |s: &mut App, tx| {
+                                if key == PASS { tx.focus_when_shown(AGAIN, false) } else { s.encrypt_now(tx) }
+                            }),
+                    ),
+                )
+            };
+            let note = match say {
+                Some(problem) => text(problem.clone()).font(theme::LABEL).color(t.ink),
+                None => text("At least eight characters. Pick one you’ll remember, and keep a copy somewhere safe.").font(theme::LABEL).color(t.muted),
+            };
+            let body = col().w_full().gap(14.0)
+                .child(text("Each page is sealed with a key made from this passphrase, so the files on disk are no longer plain text. File and folder names stay as they are.").font(theme::LABEL).color(t.ink).wrap().w_full())
+                .child(text("If you lose this passphrase, nothing in the vault can be read again, and Whorl can’t reset it.").font(theme::TITLE).color(t.ink).wrap().w_full())
+                .child(field(PASS, pass, "Passphrase", "At least eight characters", App::pass_field))
+                .child(field(AGAIN, again, "Again", "The same again", App::again_field))
+                .child(note.wrap().w_full().min_h(20.0));
+            let go = press("vault-go", "Encrypt", t, |s, tx| s.encrypt_now(tx)).px(14.0).fill(t.ink).child(text("Encrypt").font(theme::LABEL).color(t.page));
+            ("Encrypt this vault", body, go)
+        }
+        Some(VaultDialog::Decrypt) | None => {
+            let body = col().w_full().child(text("Every page is saved as plain text again, so anyone who can open the folder can read them.").font(theme::LABEL).color(t.ink).wrap().w_full());
+            let go = press("vault-go", "Turn off encryption", t, |s, tx| s.decrypt_now(tx)).px(14.0).fill(t.ink).child(text("Turn off encryption").font(theme::LABEL).color(t.page));
+            ("Turn off encryption", body, go)
+        }
+    };
+    let bottom = row().w_full().gap(8.0).justify_end().child(button("vault-cancel", "Cancel", t, |s, _| s.vault = None)).child(go);
+    floating(t).key("vault-dialog").role("dialog").label(title).w(dw).max_h(h - 32.0).absolute((w - dw) / 2.0, (h * 0.16).max(16.0))
+        .transition(Transition::scale(0.96).springs(theme::FADE)).modal(true, |s: &mut App| s.vault = None)
+        .child(row().w_full().h(52.0).pl(20.0).pr(10.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line)
+            .child(text(title).font(theme::TITLE).color(t.ink).grow(1.0))
+            .child(tool("vault-close", "Close", "Esc", &icons::CLOSE, false, t, |s, _| s.vault = None)))
+        .child(col().w_full().padding(20.0).gap(20.0).child(body).child(bottom))
+}
+
 fn keys(t: &Theme, w: f32, h: f32) -> El {
     let groups: [(&str, &[(&str, &str)]); 4] = [
         ("Writing", &[("Enter", "New line"), ("Tab", "A thought this led to"), ("{}Enter", "Another thought below this one, or the next paragraph"), ("{}Enter on an empty thought", "Step back out"), ("- and a space", "A list. Tab at the start of an item nests it")]),
         ("Getting around", &[("Arrow keys", "Through the page, as it looks"), (if cfg!(target_os = "macos") { "Option and an arrow" } else { "Alt and an arrow" }, "From thought to thought"), ("Shift Tab", "Back to what this came from"), ("Esc", "Let go, and see everything")]),
         ("Rearranging", &[(if cfg!(target_os = "macos") { "Option Shift and an arrow" } else { "Alt Shift and an arrow" }, "Move this, with everything it led to"), ("{}Shift Backspace", "Delete it"), ("{}Z", "Undo anything")]),
-        ("Journal", &[("{}N", "New note"), ("{}K", "Search, or go to a day"), ("{}[   {}]", "Earlier or later day"), ("{}T", "Today"), ("{}E", "Hide or show thoughts"), ("{}.", "Fold or unfold long thoughts"), ("{}+   {}−", "Text size")]),
+        ("Journal", &[("{}N", "New note"), ("{}K", "Search, or go to a day"), ("{}[   {}]", "Earlier or later day"), ("{}T", "Today"), ("{}E", "Hide or show thoughts"), ("{}.", "Fold or unfold long thoughts"), ("{}+   {}−", "Text size"), ("{}L", "Lock the vault")]),
     ];
     let mut body = col().w_full().padding(20.0).gap(20.0);
     for (name, rows) in groups {

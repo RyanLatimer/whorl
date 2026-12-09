@@ -7,13 +7,14 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
 use rune::{Block, CloseResponse, Key, KeyEvent, Mark, Mods, TextEdit, Tx, prefs::Prefs};
+use zeroize::Zeroize;
 
 pub use crate::journal::Page;
 use crate::journal::{self, Day, Journal, Note};
 use crate::search::{self, Query};
 use crate::tree::{Id, ROOT, Tree, blank};
 use crate::update::{self, News};
-use crate::{layout, theme, typing};
+use crate::{layout, seal, theme, typing};
 
 const AUTOSAVE: f64 = 0.6;
 const TOAST: f64 = 6.0;
@@ -28,6 +29,16 @@ const PICKED: i64 = 21 * 24 * 60 * 60;
 /// How long the name of the day takes to settle, and how often it changes on the way.
 const NOISE: f64 = 0.6;
 const NOISE_STEP: f64 = 0.055;
+/// How long an encrypted vault can go without a key or a pointer before it locks itself.
+const IDLE: f64 = 10.0 * 60.0;
+
+/// The dialogs for making a vault encrypted, or making it plain again.
+pub enum VaultDialog {
+    /// Choosing a passphrase, typed twice. `say` is what's wrong with it, if anything.
+    Encrypt { pass: Box<TextEdit>, again: Box<TextEdit>, say: Option<String> },
+    /// Taking the encryption off.
+    Decrypt,
+}
 
 /// The writing as it stood, and where the caret was.
 #[derive(Clone)]
@@ -170,6 +181,10 @@ pub enum Command {
     /// Looking for new versions, on or off.
     Updates,
     Restart,
+    /// Locks an encrypted vault until its passphrase is given.
+    Lock,
+    Encrypt,
+    Decrypt,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -213,6 +228,14 @@ pub struct App {
     /// Thoughts are hidden, and only the entry shows.
     pub alone: bool,
     pub keys: bool,
+    /// The dialog for encrypting the vault or taking it off, while it's open.
+    pub vault: Option<VaultDialog>,
+    /// The passphrase on the lock screen, and why the vault locked if it wasn't asked to.
+    pub unlock: TextEdit,
+    pub unlock_wrong: bool,
+    pub locked_why: Option<&'static str>,
+    /// When a key or the pointer last moved, for locking an encrypted vault that's been left.
+    pub touched: f64,
     pub toast: Option<Toast>,
     pub dirty: bool,
     last: Snap,
@@ -290,6 +313,11 @@ impl App {
             closed: prefs.get("closed").unwrap_or_default(),
             alone: false,
             keys: false,
+            vault: None,
+            unlock: TextEdit::default(),
+            unlock_wrong: false,
+            locked_why: None,
+            touched: 0.0,
             toast: None,
             dirty: false,
             history: History::default(),
@@ -959,8 +987,12 @@ impl App {
     }
 
     fn load(&mut self, page: Page) -> bool {
+        if self.journal.is_locked() {
+            self.page = page;
+            return false;
+        }
         let before = std::mem::replace(&mut self.page, page);
-        let source = match std::fs::read_to_string(self.path()) {
+        let source = match self.journal.read_page(&self.path()) {
             Ok(s) => Some(s),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
@@ -1003,6 +1035,9 @@ impl App {
 
     /// Opens a page. Today opens ready to carry on; any other day opens to be read.
     pub fn go(&mut self, page: Page, tx: &mut Tx) {
+        if self.journal.is_locked() {
+            return;
+        }
         if page == self.page && !self.dirty {
             return self.arrive(tx);
         }
@@ -1039,6 +1074,10 @@ impl App {
     }
 
     pub fn arrive(&mut self, tx: &mut Tx) {
+        if self.journal.is_locked() {
+            tx.set_title("Whorl");
+            return tx.focus_when_shown(UNLOCK, false);
+        }
         if matches!(self.page, Page::Note(_)) && self.source().is_empty() {
             self.focus_title(tx);
         } else if self.page == Page::Day(journal::today()) || self.tree.is_blank() {
@@ -1170,7 +1209,7 @@ impl App {
             return false;
         }
         let (path, source) = (self.path(), self.source());
-        let found = match std::fs::read_to_string(&path) {
+        let found = match self.journal.read_page(&path) {
             Ok(s) => Some(s),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
@@ -1188,7 +1227,7 @@ impl App {
             // Nothing written, so no file to clutter the folder.
             (true, None) => Ok(()),
             (true, Some(_)) if !matches!(self.page, Page::File(_)) => std::fs::remove_file(&path),
-            _ => journal::write_whole(&path, &source),
+            _ => self.journal.write_page(&path, &source),
         };
         if let Err(e) = done {
             self.say(format!("Couldn’t save {}: {e}.", path.display()));
@@ -1218,7 +1257,7 @@ impl App {
             Some(Act::Restart) => self.run(Command::Restart, tx),
             Some(Act::Download) => drop(tx.open_url(update::PAGE)),
             Some(Act::Conflict) if keep => {
-                self.disk = std::fs::read_to_string(self.path()).ok();
+                self.disk = self.journal.read_page(&self.path()).ok();
                 self.save();
             }
             Some(Act::Conflict) => {
@@ -1247,6 +1286,179 @@ impl App {
         self.toast = Some(Toast { text, act: None, until: None });
     }
 
+    // ---- the vault ----
+
+    /// Locks an encrypted vault. What's open is saved first, and taken out of memory after. False
+    /// if it can't be saved, which is said, and so it stays open.
+    pub fn lock(&mut self, why: Option<&'static str>, tx: &mut Tx) -> bool {
+        if !self.journal.is_encrypted() || self.journal.is_locked() {
+            return false;
+        }
+        self.settle_on(None);
+        if !self.save() {
+            return false;
+        }
+        self.journal.lock();
+        self.forget_writing();
+        (self.palette, self.menu, self.naming, self.vault, self.toast) = (None, None, None, None, None);
+        (self.keys, self.sizing, self.alone) = (false, None, false);
+        self.unlock = TextEdit::default();
+        self.unlock_wrong = false;
+        self.locked_why = why;
+        self.listed += 1;
+        tx.set_title("Whorl");
+        tx.focus_when_shown(UNLOCK, false);
+        true
+    }
+
+    /// Takes what was written out of memory, so none of it is kept while the vault is locked.
+    fn forget_writing(&mut self) {
+        self.tree = Tree::default();
+        self.me = None;
+        self.head = TextEdit::default();
+        self.retitled = false;
+        self.last = self.snap();
+        self.history = History::default();
+        self.disk = None;
+        (self.dirty, self.save_at) = (false, None);
+    }
+
+    /// The passphrase on the lock screen has been typed. If it's the vault's, the vault opens on
+    /// the page it was on.
+    pub fn unlock_now(&mut self, tx: &mut Tx) {
+        let pass = std::mem::take(&mut self.unlock);
+        if !self.journal.unlock(&pass.text) {
+            self.unlock_wrong = true;
+            return tx.focus_when_shown(UNLOCK, false);
+        }
+        self.unlock_wrong = false;
+        self.locked_why = None;
+        self.touched = tx.clock();
+        self.listed += 1;
+        self.turned += 1;
+        let page = self.page.clone();
+        self.load(page);
+        self.seen.set((self.seen.get().0, 0.0));
+        self.scroll.set(0.0);
+        self.named.set(0.0);
+        self.lift.set([0.0, 0.0]);
+        self.start_noise(tx);
+        self.arrive(tx);
+    }
+
+    /// Locks an encrypted vault that hasn't been touched for a while.
+    fn lock_when_idle(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let due = self.touched + IDLE;
+        if due > now {
+            tx.wake_at(due);
+            return false;
+        }
+        // If it couldn't be saved, it waits another spell before trying again.
+        if !self.lock(Some("Locked after ten minutes away."), tx) {
+            self.touched = now;
+            tx.wake_at(now + IDLE);
+        }
+        true
+    }
+
+    /// Opens the dialog to choose a passphrase and encrypt a plain vault.
+    pub fn open_encrypt(&mut self, tx: &mut Tx) {
+        if self.journal.is_encrypted() {
+            return self.say("This vault is already encrypted.".into());
+        }
+        self.palette = None;
+        self.menu = None;
+        self.keys = false;
+        self.vault = Some(VaultDialog::Encrypt { pass: Box::default(), again: Box::default(), say: None });
+        tx.focus_when_shown(PASS, false);
+    }
+
+    /// The first passphrase field of the encrypt dialog, which is nothing when it isn't open.
+    pub fn pass_field(&mut self) -> &mut TextEdit {
+        self.vault.as_mut().and_then(|d| match d {
+            VaultDialog::Encrypt { pass, .. } => Some(pass.as_mut()),
+            VaultDialog::Decrypt => None,
+        }).unwrap_or(&mut self.scratch)
+    }
+
+    /// The second one, typed again to be sure.
+    pub fn again_field(&mut self) -> &mut TextEdit {
+        self.vault.as_mut().and_then(|d| match d {
+            VaultDialog::Encrypt { again, .. } => Some(again.as_mut()),
+            VaultDialog::Decrypt => None,
+        }).unwrap_or(&mut self.scratch)
+    }
+
+    /// The passphrase has been typed twice. If it's a good one, the vault is encrypted with it.
+    pub fn encrypt_now(&mut self, tx: &mut Tx) {
+        let Some(VaultDialog::Encrypt { pass, again, .. }) = &self.vault else { return };
+        let (mut passphrase, typed) = (pass.text.clone(), again.text.clone());
+        let problem = if seal::too_short(&passphrase) {
+            Some(format!("Use at least {} characters.", seal::SHORTEST))
+        } else if passphrase != typed {
+            Some("Those don’t match.".into())
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            passphrase.zeroize();
+            return self.vault_say(problem);
+        }
+        self.settle_on(None);
+        if !self.save() {
+            passphrase.zeroize();
+            return;
+        }
+        let done = self.journal.encrypt(&passphrase);
+        passphrase.zeroize();
+        match done {
+            Ok(()) => {
+                self.vault = None;
+                self.touched = tx.clock();
+                self.say("Encrypted. Without the passphrase, nothing in this vault can be read again.".into());
+                if let Some(me) = self.me {
+                    tx.focus_when_shown(field_key(me), false);
+                }
+            }
+            Err(e) => self.vault_say(e),
+        }
+    }
+
+    /// Opens the dialog that asks before the encryption is taken off.
+    pub fn open_decrypt(&mut self, tx: &mut Tx) {
+        if !self.journal.is_encrypted() {
+            return self.say("This vault isn’t encrypted.".into());
+        }
+        self.palette = None;
+        self.menu = None;
+        self.keys = false;
+        self.vault = Some(VaultDialog::Decrypt);
+        tx.blur();
+    }
+
+    /// Writes every page back as plain text, and takes the encryption off.
+    pub fn decrypt_now(&mut self, tx: &mut Tx) {
+        self.settle_on(None);
+        if !self.save() {
+            return;
+        }
+        self.vault = None;
+        match self.journal.decrypt() {
+            Ok(()) => self.say("The encryption is off. Every page is plain text again.".into()),
+            Err(e) => self.say(e),
+        }
+        if let Some(me) = self.me {
+            tx.focus_when_shown(field_key(me), false);
+        }
+    }
+
+    /// Says what's wrong with the passphrase in the dialog, which stays open.
+    fn vault_say(&mut self, problem: String) {
+        if let Some(VaultDialog::Encrypt { say, .. }) = &mut self.vault {
+            *say = Some(problem);
+        }
+    }
+
     // ---- everything else ----
 
     pub fn open_palette(&mut self, tx: &mut Tx) {
@@ -1269,6 +1481,11 @@ impl App {
         let mut commands = vec![Command::New, Command::Today, Command::NewFolder, Command::Folder, Command::Alone, Command::Fold, Command::Sidebar, Command::Dark, Command::Bigger, Command::Smaller, Command::Keys, Command::Reveal, Command::Updates];
         if self.update.is_some() {
             commands.insert(0, Command::Restart);
+        }
+        if self.journal.is_encrypted() {
+            commands.extend([Command::Lock, Command::Decrypt]);
+        } else {
+            commands.push(Command::Encrypt);
         }
         if matches!(self.page, Page::Note(_)) {
             commands.push(Command::Delete);
@@ -1437,7 +1654,7 @@ impl App {
             (Item::NewFolder, On::Page(page)) => self.name_folder(None, Some(page), tx),
             (Item::To(folder), On::Page(page)) => self.move_note(page, &folder),
             (Item::Copy, On::Page(page)) if page == self.page => tx.copy(self.source()),
-            (Item::Copy, On::Page(page)) => match std::fs::read_to_string(self.file(&page)) {
+            (Item::Copy, On::Page(page)) => match self.journal.read_page(&self.file(&page)) {
                 Ok(source) => tx.copy(source),
                 Err(e) => self.say(format!("Couldn’t copy “{}”: {e}.", self.called(&page))),
             },
@@ -1492,6 +1709,9 @@ impl App {
         self.listed += 1;
         self.toast = None;
         self.naming = None;
+        self.vault = None;
+        self.forget_writing();
+        self.locked_why = None;
         // The same day in another vault is another page.
         self.turned += 1;
         self.load(Page::Day(journal::today()));
@@ -1690,6 +1910,15 @@ impl App {
                 let on = !update::ON.fetch_xor(true, Ordering::Relaxed);
                 let _ = self.prefs.set("updates", &on);
             }
+            Command::Lock => {
+                if !self.journal.is_encrypted() {
+                    return self.say("This vault isn’t encrypted.".into());
+                }
+                self.lock(None, tx);
+                return;
+            }
+            Command::Encrypt => return self.open_encrypt(tx),
+            Command::Decrypt => return self.open_decrypt(tx),
             Command::Restart => {
                 self.settle_on(None);
                 if let Some(program) = self.update.clone().filter(|_| self.save())
@@ -1771,6 +2000,9 @@ impl Command {
             Command::Updates if update::ON.load(Ordering::Relaxed) => "Turn off automatic updates",
             Command::Updates => "Turn on automatic updates",
             Command::Restart => "Restart to update",
+            Command::Lock => "Lock the vault",
+            Command::Encrypt => "Encrypt the vault…",
+            Command::Decrypt => "Turn off encryption…",
         }
     }
 
@@ -1788,6 +2020,9 @@ impl Command {
             Command::Keys => &["help", "hotkeys"],
             Command::Bigger | Command::Smaller => &["zoom", "size", "font size", "scale", "make everything"],
             Command::Updates => &["upgrade", "version"],
+            Command::Lock => &["passphrase", "password", "secure", "privacy"],
+            Command::Encrypt => &["passphrase", "password", "secure", "cipher"],
+            Command::Decrypt => &["remove encryption", "plain text", "unencrypt"],
             Command::Today | Command::Sidebar | Command::Restart => &[],
         }
     }
@@ -1840,6 +2075,10 @@ const STILL: f64 = 0.15;
 
 /// The name of a folder while it's being typed.
 pub const NAMING: &str = "naming-field";
+/// The passphrase on the lock screen, and the two typed for a new one.
+pub const UNLOCK: &str = "unlock-field";
+pub const PASS: &str = "pass-field";
+pub const AGAIN: &str = "again-field";
 
 /// The title of a note.
 pub const TITLE: &str = "title-field";
@@ -1882,6 +2121,9 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
             }
         }
     }
+    if s.journal.is_encrypted() && !s.journal.is_locked() && s.lock_when_idle(now, tx) {
+        changed = true;
+    }
     if s.slid_at.is_some_and(|t| t <= now) {
         s.slid_at = None;
         changed = true;
@@ -1903,7 +2145,10 @@ pub fn window_focus(s: &mut App, on: bool, tx: &mut Tx) {
         s.save();
         return;
     }
-    let now = std::fs::read_to_string(s.path()).ok();
+    if s.journal.is_locked() {
+        return;
+    }
+    let now = s.journal.read_page(&s.path()).ok();
     let old = s.disk.as_deref().is_some_and(crate::tree::is_strands);
     if !s.dirty && !old && now != s.disk && now.is_some() {
         s.load(s.page.clone());
@@ -1919,6 +2164,24 @@ pub fn close_request(s: &mut App, _: &mut Tx) -> CloseResponse {
 /// Shortcuts that work anywhere in the window.
 pub fn shortcut(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let m = ev.mods;
+    // The lock screen has only its passphrase field, which takes what's typed.
+    if s.journal.is_locked() {
+        return false;
+    }
+    s.touched = tx.clock();
+    if let Some(dialog) = &s.vault {
+        return match ev.key {
+            Key::Escape => {
+                s.vault = None;
+                true
+            }
+            Key::Enter if matches!(dialog, VaultDialog::Decrypt) => {
+                s.decrypt_now(tx);
+                true
+            }
+            _ => false,
+        };
+    }
     if s.menu.is_some() {
         return menu_key(s, ev, tx);
     }
@@ -1931,6 +2194,7 @@ pub fn shortcut(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 ('z', false) => s.undo(false, tx),
                 ('z', true) | ('y', false) => s.undo(true, tx),
                 ('k' | 'f' | 'p', false) => s.open_palette(tx),
+                ('l', false) => s.run(Command::Lock, tx),
                 ('s', false) => {
                     s.save();
                 }
