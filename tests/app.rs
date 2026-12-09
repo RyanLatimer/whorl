@@ -563,7 +563,7 @@ fn search_forgives_and_remembers() {
     };
     for (query, found) in [
         ("don't", "We don’t go to the café."), ("cafe", "We don’t go to the café."), ("bakrey", "The bakery has gone."), ("icecream", "Ice cream by the river"), ("go", "We don’t go to the café."),
-        ("\"has gone\"", "The bakery has gone."), ("\"gone has\"", ""), ("river bakery", "Ice cream by the river"), ("theme", "Dark mode"), ("new note", "New note"), ("zzz", ""),
+        ("\"has gone\"", "The bakery has gone."), ("\"gone has\"", ""), ("river bakery", "Ice cream by the river"), ("theme", "Light mode"), ("new note", "New note"), ("zzz", ""),
     ] {
         assert_eq!(first(&mut w, query), found, "{query}");
     }
@@ -756,21 +756,19 @@ fn the_sidebar_can_be_resized() {
 #[test]
 fn the_text_size_can_be_changed() {
     let mut w = Window::day("sizes", "Now.\n");
-    w.click("sizes");
-    let at = w.rt.presented("bigger").unwrap().0;
+    w.ctrl(',');
+    assert!(w.rt.state.settings);
     for _ in 0..4 {
         w.click("bigger");
     }
     assert_eq!(w.rt.state.zoom, 1.4);
-    // The sidebar is still there, and the button is where it was.
+    // The sidebar is still there.
     assert!(w.rt.find("days").is_some());
-    let now = w.rt.presented("bigger").unwrap().0;
-    assert!((0..4).all(|n| (at[n] - now[n] * 1.4).abs() < 0.5), "{at:?} {now:?}");
     w.click("size-reset");
     assert_eq!(w.rt.state.zoom, 1.0);
     w.press(Key::Escape);
     w.settle();
-    assert!(w.rt.state.sizing.is_none());
+    assert!(!w.rt.state.settings);
     // Ctrl and the wheel, over the writing.
     let (x, y) = w.rt.find("page").unwrap();
     w.rt.pointer_move(x, y);
@@ -779,4 +777,31 @@ fn the_text_size_can_be_changed() {
         w.rt.frame(1.0 / 60.0);
     }
     assert_eq!(w.rt.state.zoom, 1.3);
+}
+
+#[test]
+fn settings_change_what_they_say() {
+    let mut w = Window::day("settings", "Now.\n");
+    w.click("settings-open");
+    assert!(w.rt.state.settings);
+    w.click("theme-dark");
+    assert_eq!(w.rt.state.dark, Some(true));
+    w.click("theme-system");
+    assert_eq!(w.rt.state.dark, None);
+    let fold = w.rt.state.fold;
+    w.click("fold-setting");
+    assert_eq!(w.rt.state.fold, !fold);
+    let spelling = w.rt.state.spelling;
+    w.click("spelling-setting");
+    assert_eq!(w.rt.state.spelling, !spelling);
+    // A copy built here has nothing to look for, so asking changes nothing.
+    w.click("check-now");
+    assert_eq!(w.rt.state.updates, whorl::app::Updates::Unknown);
+    // What the look finds is said in the settings, not over the page.
+    w.rt.update(|s, _| s.updated(whorl::update::News::Out("9.9.9".into())));
+    w.settle();
+    assert!(w.rt.state.toast.is_none());
+    assert!(w.rt.find("download").is_some());
+    w.click("settings-close");
+    assert!(!w.rt.state.settings);
 }

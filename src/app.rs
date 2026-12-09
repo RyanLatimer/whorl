@@ -85,6 +85,19 @@ pub enum Act {
     Show(PathBuf),
 }
 
+/// What's known about a newer version, for the settings to say.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Updates {
+    Unknown,
+    Checking,
+    Current,
+    Failed,
+    /// In place for the next launch.
+    Ready(String),
+    /// Out, but to be fetched by hand.
+    Out(String),
+}
+
 pub struct Toast {
     pub text: String,
     pub act: Option<Act>,
@@ -258,9 +271,12 @@ pub enum Command {
     Keys,
     /// Words, days and streaks, with a year's days on a grid.
     Stats,
-    /// Looking for new versions, on or off.
+    /// Looking for new versions by itself, on or off.
     Updates,
+    /// Looking for a new version now.
+    Check,
     Restart,
+    Settings,
     /// Checking spelling in the writing, on or off.
     Spelling,
     /// Pins the page open, to the top of the sidebar, or unpins it.
@@ -318,8 +334,6 @@ pub struct App {
     pub spelling: bool,
     pub zoom: f32,
     pinch: f32,
-    /// The text size when the control for it was opened.
-    pub sizing: Option<f32>,
     pub palette: Option<Palette>,
     /// The `[[` picker, while it's open.
     pub link: Option<LinkPick>,
@@ -329,6 +343,7 @@ pub struct App {
     pub menu: Option<Menu>,
     /// Where the new version is, once there's one in place.
     update: Option<PathBuf>,
+    pub updates: Updates,
     pub naming: Option<Naming>,
     /// The folder a note is being dragged over.
     pub over: Option<PathBuf>,
@@ -337,6 +352,7 @@ pub struct App {
     /// Thoughts are hidden, and only the entry shows.
     pub alone: bool,
     pub keys: bool,
+    pub settings: bool,
     /// A picture of the page or the vault, in place of the page, when it's open.
     pub map: Option<map::Map>,
     /// The dialog for encrypting the vault or taking it off, while it's open.
@@ -428,18 +444,19 @@ impl App {
             spelling: prefs.get("spellcheck").unwrap_or(true),
             zoom: prefs.get("zoom").unwrap_or(1.0),
             pinch: 0.0,
-            sizing: None,
             palette: None,
             link: None,
             find: None,
             versions: None,
             menu: None,
             update: None,
+            updates: Updates::Unknown,
             naming: None,
             over: None,
             closed: prefs.get("closed").unwrap_or_default(),
             alone: false,
             keys: false,
+            settings: false,
             map: None,
             vault: None,
             unlock: TextEdit::default(),
@@ -1904,18 +1921,58 @@ impl App {
         }
     }
 
-    /// There's a new version. It's there at the next launch anyway, so nothing interrupts for it.
+    /// What a look for a new version found. A new one is there at the next launch anyway, so
+    /// nothing interrupts for it.
     pub fn updated(&mut self, news: News) {
-        let (text, act) = match news {
+        let said = match news {
             News::Ready(version, program) => {
                 self.update = Some(program);
-                (format!("Whorl {version} is ready."), Act::Restart)
+                self.updates = Updates::Ready(version.clone());
+                Some((format!("Whorl {version} is ready."), Act::Restart))
             }
-            News::Out(version) => (format!("Whorl {version} is out."), Act::Download),
+            News::Out(version) => {
+                self.updates = Updates::Out(version.clone());
+                Some((format!("Whorl {version} is out."), Act::Download))
+            }
+            News::Current => {
+                self.updates = Updates::Current;
+                None
+            }
+            News::Failed => {
+                self.updates = Updates::Failed;
+                None
+            }
         };
-        if self.toast.is_none() {
+        // With the settings open, they say it where it was asked for.
+        if let Some((text, act)) = said
+            && self.toast.is_none()
+            && !self.settings
+        {
             self.toast = Some(Toast { text, act: Some(act), until: None });
         }
+    }
+
+    /// Looks for a new version now, unless one's been found or it's already looking.
+    pub fn check_updates(&mut self) {
+        if update::can() && matches!(self.updates, Updates::Unknown | Updates::Current | Updates::Failed) {
+            self.updates = Updates::Checking;
+            update::look_now();
+        }
+    }
+
+    /// `None` follows the system.
+    pub fn set_theme(&mut self, dark: Option<bool>, tx: &mut Tx) {
+        self.dark = dark;
+        tx.color_motion(theme::MOVE);
+        tx.set_color_scheme(match dark {
+            Some(true) => rune::ColorScheme::Dark,
+            Some(false) => rune::ColorScheme::Light,
+            None => rune::ColorScheme::System,
+        });
+        let _ = match dark {
+            Some(dark) => self.prefs.set("dark", &dark),
+            None => self.prefs.remove("dark"),
+        };
     }
 
     /// Keeps `text` as a version of `path`, if it's a day or a note.
@@ -2041,7 +2098,7 @@ impl App {
         self.journal.lock();
         self.forget_writing();
         (self.palette, self.menu, self.naming, self.vault, self.toast) = (None, None, None, None, None);
-        (self.keys, self.sizing, self.alone) = (false, None, false);
+        (self.keys, self.settings, self.stats, self.alone) = (false, false, None, false);
         self.unlock = TextEdit::default();
         self.unlock_wrong = false;
         self.locked_why = why;
@@ -2277,7 +2334,10 @@ impl App {
 
     /// What the palette offers for what's typed in it.
     fn offers(&self, typed: &str) -> Vec<Offer> {
-        let mut commands = vec![Command::New, Command::Today, Command::NewFolder, Command::Folder, Command::Alone, Command::Fold, Command::Map, Command::VaultMap, Command::Sidebar, Command::Dark, Command::Spelling, Command::Bigger, Command::Smaller, Command::Find, Command::Stats, Command::Keys, Command::Reveal, Command::Updates];
+        let mut commands = vec![Command::New, Command::Today, Command::NewFolder, Command::Folder, Command::Alone, Command::Fold, Command::Map, Command::VaultMap, Command::Sidebar, Command::Dark, Command::Spelling, Command::Bigger, Command::Smaller, Command::Find, Command::Stats, Command::Keys, Command::Settings, Command::Reveal, Command::Updates];
+        if update::can() && self.update.is_none() {
+            commands.push(Command::Check);
+        }
         if self.update.is_some() {
             commands.insert(0, Command::Restart);
         }
@@ -3073,7 +3133,7 @@ impl App {
         self.toast = Some(Toast { text: format!("Moved “{name}” and its notes to Deleted folder."), act: Some(Act::Restore { from: to, to: folder.to_owned(), open: false }), until: None });
     }
 
-    fn reveal(&mut self, path: &Path, tx: &mut Tx) {
+    pub fn reveal(&mut self, path: &Path, tx: &mut Tx) {
         let path = if path.exists() { path } else { &self.journal.folder };
         if tx.reveal_path(path).is_err() {
             self.say(format!("Journal: {}", self.journal.folder.display()));
@@ -3133,14 +3193,19 @@ impl App {
             }
             Command::Dark => {
                 let dark = !self.drawn_dark.get();
-                self.dark = Some(dark);
-                tx.color_motion(theme::MOVE);
-                tx.set_color_scheme(if dark { rune::ColorScheme::Dark } else { rune::ColorScheme::Light });
-                let _ = self.prefs.set("dark", &dark);
+                self.set_theme(Some(dark), tx);
             }
             Command::Keys => {
                 self.keys = !self.keys;
                 return;
+            }
+            Command::Settings => {
+                self.settings = !self.settings;
+                return;
+            }
+            Command::Check => {
+                self.settings = true;
+                return self.check_updates();
             }
             Command::Map => return self.open_map(map::Scope::Page, tx),
             Command::VaultMap => return self.open_map(map::Scope::Vault, tx),
@@ -3260,6 +3325,7 @@ impl Command {
             Command::Delete => "Delete note",
             Command::Sidebar if s.sidebar => "Hide sidebar",
             Command::Sidebar => "Show sidebar",
+            Command::Dark if s.drawn_dark.get() => "Light mode",
             Command::Dark => "Dark mode",
             Command::Folder => "Switch vault…",
             Command::NewFolder => "New folder…",
@@ -3275,8 +3341,10 @@ impl Command {
             Command::Smaller => "Smaller text",
             Command::Spelling if s.spelling => "Turn off spell check",
             Command::Spelling => "Turn on spell check",
-            Command::Updates if update::ON.load(Ordering::Relaxed) => "Turn off updates",
-            Command::Updates => "Turn on updates",
+            Command::Updates if update::ON.load(Ordering::Relaxed) => "Turn off automatic updates",
+            Command::Updates => "Turn on automatic updates",
+            Command::Check => "Check for updates",
+            Command::Settings => "Settings",
             Command::Restart => "Restart to update",
             Command::Pin if s.is_pinned(&s.page) => "Unpin this page",
             Command::Pin => "Pin this page",
@@ -3311,6 +3379,8 @@ impl Command {
             Command::Stats => &["streaks", "words", "heatmap", "count", "numbers"],
             Command::Bigger | Command::Smaller => &["zoom", "size", "font size", "scale", "make everything"],
             Command::Updates => &["upgrade", "version", "automatic updates"],
+            Command::Check => &["upgrade", "version", "new version", "update now"],
+            Command::Settings => &["preferences", "options", "config", "theme", "text size"],
             Command::Spelling => &["spelling", "typos", "misspelt", "dictionary"],
             Command::Pin => &["unpin", "bookmark", "top", "favourite"],
             Command::ExportPdf => &["save", "pdf file", "share", "export as pdf"],
@@ -3541,6 +3611,7 @@ pub fn shortcut(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 ('e', false) => s.run(Command::Alone, tx),
                 ('\\', false) => s.run(Command::Sidebar, tx),
                 ('/' | '?', _) => s.run(Command::Keys, tx),
+                (',', false) => s.run(Command::Settings, tx),
                 ('[', false) => s.turn(false, tx),
                 (']', false) => s.turn(true, tx),
                 ('=' | '+', _) => s.set_zoom(s.zoom + 0.1),
@@ -3560,8 +3631,8 @@ pub fn shortcut(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             tx.blur();
             true
         }
-        Key::Escape if s.sizing.is_some() => {
-            s.sizing = None;
+        Key::Escape if s.settings => {
+            s.settings = false;
             true
         }
         Key::Escape if s.keys => {
@@ -3589,7 +3660,7 @@ pub fn shortcut(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.hop(&ev.key, tx);
             true
         }
-        _ if m.cmd || m.alt || m.ctrl || m.logo || s.keys || s.map.is_some() || s.stats.is_some() || tx.focused().is_some() => false,
+        _ if m.cmd || m.alt || m.ctrl || m.logo || s.keys || s.settings || s.map.is_some() || s.stats.is_some() || tx.focused().is_some() => false,
         // With the caret nowhere, start writing and the words land at the end of the entry.
         Key::Enter => {
             s.carry_on(tx);

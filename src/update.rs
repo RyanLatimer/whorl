@@ -11,6 +11,7 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
@@ -34,35 +35,74 @@ const SYSTEM: Option<&str> = if cfg!(all(target_os = "macos", target_arch = "aar
     None
 };
 
-/// Whether to look for updates at all.
+/// Whether to look for updates by itself.
 pub static ON: AtomicBool = AtomicBool::new(true);
+/// A new version has been found, so there's nothing more to look for.
+static FOUND: AtomicBool = AtomicBool::new(false);
 
 pub enum News {
     /// It's in place, at this path, for the next launch.
     Ready(String, PathBuf),
     /// There's a new version, but this one can't be replaced where it is.
     Out(String),
+    /// Asked for, and this is the newest.
+    Current,
+    /// Asked for, and it couldn't be found out.
+    Failed,
 }
 
-/// Looks now and every few hours, and tells `tell` once there's a new version.
-pub fn start(tell: impl FnOnce(News) + Send + 'static) {
+/// This copy, once it's known to be one that can update itself.
+struct Here {
+    system: &'static str,
+    target: PathBuf,
+    tell: Box<dyn Fn(News) + Send + Sync>,
+}
+
+static HERE: OnceLock<Here> = OnceLock::new();
+
+/// Looks now and every few hours, and tells `tell` once there's a new version. `tell` also hears
+/// what `look_now` finds.
+pub fn start(tell: impl Fn(News) + Send + Sync + 'static) {
     // Read now: once it's been replaced, Linux no longer says where it was.
     let (Some(system), Ok(exe)) = (SYSTEM.filter(|_| !cfg!(debug_assertions)), std::env::current_exe()) else { return };
     // Something built here is replaced by building it again.
     if exe.ancestors().any(|p| p.file_name() == Some(OsStr::new("target"))) {
         return;
     }
-    let _ = std::thread::Builder::new().name("update".into()).spawn(move || {
-        let target = replaces(&exe);
-        clear(&staging(&target));
-        loop {
+    if HERE.set(Here { system, target: replaces(&exe), tell: Box::new(tell) }).is_err() {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("update".into()).spawn(|| {
+        let Some(here) = HERE.get() else { return };
+        clear(&staging(&here.target));
+        while !FOUND.load(Ordering::Relaxed) {
             if ON.load(Ordering::Relaxed)
-                && let Ok(Some(news)) = look(system, &target)
+                && let Ok(Some(news)) = look(here.system, &here.target)
             {
-                return tell(news);
+                return (here.tell)(news);
             }
             std::thread::sleep(EVERY);
         }
+    });
+}
+
+/// Whether this copy can look for updates: not one built here, or for a system with no download.
+pub fn can() -> bool {
+    HERE.get().is_some()
+}
+
+/// Looks once, now, whether or not it looks by itself, and tells what it found either way.
+pub fn look_now() {
+    let Some(here) = HERE.get() else { return };
+    let _ = std::thread::Builder::new().name("update-check".into()).spawn(|| {
+        let news = match look(here.system, &here.target) {
+            Ok(Some(news)) => news,
+            Ok(None) => News::Current,
+            // The other look is putting it in place, and will say so.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return,
+            Err(_) => News::Failed,
+        };
+        (here.tell)(news);
     });
 }
 
@@ -90,21 +130,25 @@ fn look(system: &str, target: &Path) -> io::Result<Option<News>> {
     let Some(new) = newer(&list, &signature, KEY, system, env!("CARGO_PKG_VERSION"))? else { return Ok(None) };
     let staging = staging(target);
     clear(&staging);
+    let found = |news| {
+        FOUND.store(true, Ordering::Relaxed);
+        Ok(Some(news))
+    };
     match std::fs::create_dir(&staging) {
         Ok(()) => {}
         // Another window is already doing it.
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
-        Err(_) => return Ok(Some(News::Out(new.version))),
+        Err(_) => return found(News::Out(new.version)),
     }
     let archive = staging.join(&new.file);
     let got = get(&new.file, Some(&archive)).and_then(|_| check(&archive, &new.sha256));
     let done = got.map(|()| install(&archive, &staging, target));
     // On Windows the old program is in there, still running. It goes at a later launch.
     let _ = std::fs::remove_dir_all(&staging);
-    Ok(Some(match done? {
+    found(match done? {
         Ok(()) => News::Ready(new.version, target.to_owned()),
         Err(_) => News::Out(new.version),
-    }))
+    })
 }
 
 #[derive(Debug, PartialEq)]

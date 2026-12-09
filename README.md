@@ -14,7 +14,7 @@ There's a page for every day, and notes for anything that isn't about a day. Not
 
 Download it from [ryanlatimer.dev/whorl](https://ryanlatimer.dev/whorl). The downloads aren't signed, so the first time you open one your system will ask.
 
-Whorl updates itself. It looks for a new version when it opens and every few hours, and the next launch is the new one. Ctrl+K can turn that off.
+Whorl updates itself. It looks for a new version when it opens and every few hours, and the next launch is the new one. Settings (Ctrl+,) can look right away, or turn that off.
 
 ## Build it
 
@@ -57,6 +57,7 @@ Right-click the writing, or use Ctrl+K, to export the page as a PDF or as an HTM
 | Ctrl+Shift+H | Highlight |
 | Ctrl+N | New note |
 | Ctrl+K | Search, go to a day, or run a command |
+| Ctrl+, | Settings: theme, text size, spell check, the vault and updates |
 | Map button, or Ctrl+K then Map | A picture of where thoughts lead, for this page or the whole vault. Esc goes back |
 | Ctrl+F | Find in this page |
 | Ctrl+H | Find and replace |

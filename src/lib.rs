@@ -59,6 +59,6 @@ pub fn program(init: fn() -> App) -> rune::App<App> {
                 s.arrive(tx);
             });
             let handle = handle.clone();
-            update::start(move |news| handle.update(|s, _| s.updated(news)));
+            update::start(move |news| handle.update(move |s, _| s.updated(news)));
         })
 }
