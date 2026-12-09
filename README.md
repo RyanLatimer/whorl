@@ -58,6 +58,10 @@ Drag the edge of the sidebar, or the line between notes and days, to resize them
 
 On a Mac it's Cmd and Option instead of Ctrl and Alt. Right-click a page in the sidebar to rename, copy, find or delete it.
 
+### Changes from outside
+
+Whorl looks at the folder every couple of seconds, so a file changed by sync or another editor shows up without a restart. A page with nothing unsaved is read again, and the caret stays where it was. If you have writing there that isn't saved, Whorl asks which version to keep. The other one is saved as a note in `Notes`, so nothing is lost. A page deleted outside stays on screen until you write again.
+
 Search ignores case, accents and curly quotes, and forgives a typo when nothing else matches. Put quotes round words to find exactly those. It remembers what you chose for a search, for three weeks, in Whorl's own settings.
 
 The files are Markdown: see [FORMAT.md](FORMAT.md).

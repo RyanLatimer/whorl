@@ -111,46 +111,100 @@ pub fn safe(title: &str) -> String {
     stem.to_owned()
 }
 
+/// When a file was last changed, and how big it was, as the journal last read it.
+type Stamp = (SystemTime, u64);
+
 pub struct Journal {
     pub folder: PathBuf,
     pub days: BTreeMap<Date, Day>,
     pub notes: BTreeMap<PathBuf, Note>,
     /// The folders notes are kept in, which are folders inside the notes folder.
     pub folders: BTreeSet<PathBuf>,
+    /// The day and note files the lists were read from, so a refresh reads only what's changed.
+    stamps: BTreeMap<PathBuf, Stamp>,
 }
 
 impl Journal {
     pub fn open(folder: PathBuf) -> Journal {
-        let mut days = BTreeMap::new();
-        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if let Some(date) = date_of(&path)
-                && let Ok(source) = std::fs::read_to_string(&path)
-                && !source.trim().is_empty()
-            {
-                days.insert(date, Day::of(&Tree::parse(&source)));
-            }
-        }
-        let mut journal = Journal { folder, days, notes: BTreeMap::new(), folders: BTreeSet::new() };
-        journal.read_notes();
+        let mut journal = Journal { folder, days: BTreeMap::new(), notes: BTreeMap::new(), folders: BTreeSet::new(), stamps: BTreeMap::new() };
+        journal.refresh();
         journal
     }
 
-    /// Reads every note again, after a folder of them has moved.
-    pub fn read_notes(&mut self) {
-        self.notes.clear();
-        self.folders.clear();
+    /// Brings the days, notes and folders into step with the folder, reading again only what's new
+    /// or has changed since. True when anything in the lists changed.
+    pub fn refresh(&mut self) -> bool {
+        let (found, folders) = self.scan();
+        let mut changed = folders != self.folders;
+        self.folders = folders;
+        let gone: Vec<PathBuf> = self.stamps.keys().filter(|p| !found.contains_key(*p)).cloned().collect();
+        for path in gone {
+            self.stamps.remove(&path);
+            changed |= self.read_path(&path);
+        }
+        for (path, stamp) in found {
+            // A file the lists don't hold is read again even when it's unchanged: it may have
+            // been taken out here, and brought back by an undo.
+            if self.stamps.get(&path) != Some(&stamp) || !self.is_listed(&path) {
+                changed |= self.read_path(&path);
+                self.stamps.insert(path, stamp);
+            }
+        }
+        changed
+    }
+
+    /// Every day and note file in the folder, with its stamp, and every folder of notes.
+    fn scan(&self) -> (BTreeMap<PathBuf, Stamp>, BTreeSet<PathBuf>) {
+        let (mut files, mut folders) = (BTreeMap::new(), BTreeSet::new());
+        for entry in std::fs::read_dir(&self.folder).into_iter().flatten().flatten() {
+            if date_of(&entry.path()).is_some() {
+                files.insert(entry.path(), stamp(&entry));
+            }
+        }
         let mut left = vec![self.notes_folder()];
         while let Some(folder) = left.pop() {
             for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
                 let path = entry.path();
                 // Not through links, which could go round in circles.
                 if entry.file_type().is_ok_and(|t| t.is_dir()) && !entry.file_name().to_string_lossy().starts_with('.') {
-                    self.folders.insert(path.clone());
+                    folders.insert(path.clone());
                     left.push(path);
                 } else if path.extension().is_some_and(|e| e == "whorl") {
-                    self.read_note(&path);
+                    files.insert(path.clone(), stamp(&entry));
                 }
+            }
+        }
+        (files, folders)
+    }
+
+    fn is_listed(&self, path: &Path) -> bool {
+        match date_of(path).filter(|_| path.parent() == Some(&self.folder)) {
+            Some(date) => self.days.contains_key(&date),
+            None => self.notes.contains_key(path),
+        }
+    }
+
+    /// Reads one day or note file again, or drops it from the lists when it's gone or empty. True
+    /// when the lists changed.
+    fn read_path(&mut self, path: &Path) -> bool {
+        match date_of(path).filter(|_| path.parent() == Some(&self.folder)) {
+            Some(date) => {
+                let was = self.days.remove(&date).is_some();
+                let now = std::fs::read_to_string(path).ok().filter(|s| !s.trim().is_empty());
+                let is = now.is_some();
+                if let Some(source) = now {
+                    self.days.insert(date, Day::of(&Tree::parse(&source)));
+                }
+                was || is
+            }
+            None => {
+                let was = self.notes.remove(path).is_some();
+                let note = Note::read(path);
+                let is = note.is_some();
+                if let Some(note) = note {
+                    self.notes.insert(path.to_owned(), note);
+                }
+                was || is
             }
         }
     }
@@ -168,12 +222,6 @@ impl Journal {
     /// Where notes go when they're deleted.
     pub fn deleted_folder(&self) -> PathBuf {
         self.folder.join("Deleted")
-    }
-
-    pub fn read_note(&mut self, path: &Path) {
-        if let Some(note) = Note::read(path) {
-            self.notes.insert(path.to_owned(), note);
-        }
     }
 
     /// Every note, the last one written in first.
@@ -322,6 +370,11 @@ pub struct Hit {
     score: f32,
 }
 
+fn stamp(entry: &std::fs::DirEntry) -> Stamp {
+    let meta = entry.metadata().ok();
+    (meta.as_ref().and_then(|m| m.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH), meta.map_or(0, |m| m.len()))
+}
+
 fn date_of(path: &Path) -> Option<Date> {
     (path.extension()? == "whorl").then(|| path.file_stem()?.to_str()?.parse().ok()).flatten()
 }
@@ -449,7 +502,7 @@ mod tests {
     fn stepping_between_days_skips_empty_ones_and_stops_at_today() {
         let now = today();
         let day = |n: i64| now.checked_sub(n.days()).unwrap();
-        let mut j = Journal { folder: PathBuf::new(), days: BTreeMap::new(), notes: BTreeMap::new(), folders: BTreeSet::new() };
+        let mut j = Journal { folder: PathBuf::new(), days: BTreeMap::new(), notes: BTreeMap::new(), folders: BTreeSet::new(), stamps: BTreeMap::new() };
         for n in [3, 9] {
             j.days.insert(day(n), Day::of(&Tree::parse("x")));
         }
