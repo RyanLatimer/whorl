@@ -744,6 +744,8 @@ fn toast(s: &App, t: &Theme, w: f32) -> Option<El> {
     let line = match toast.act {
         Some(Act::Undo | Act::Restore { .. }) => line.child(button("toast-undo", "Undo", t, |s, tx| s.act(true, tx))),
         Some(Act::Conflict) => line.child(button("toast-theirs", "Use theirs", t, |s, tx| s.act(false, tx))).child(button("toast-mine", "Keep mine", t, |s, tx| s.act(true, tx))),
+        Some(Act::Restart) => line.child(button("toast-restart", "Restart", t, |s, tx| s.act(true, tx))),
+        Some(Act::Download) => line.child(button("toast-download", "Download", t, |s, tx| s.act(true, tx))),
         None => line,
     };
     let line = if matches!(toast.act, Some(Act::Conflict)) { line } else { line.child(tool("toast-close", "Dismiss", "", &icons::CLOSE, false, t, |s, _| s.toast = None)) };

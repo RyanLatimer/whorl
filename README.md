@@ -14,6 +14,8 @@ There's a page for every day, and notes for anything that isn't about a day. The
 
 Download it from [ryanlatimer.dev/whorl](https://ryanlatimer.dev/whorl). The downloads aren't signed, so the first time you open one your system will ask.
 
+Whorl updates itself. It looks for a new version when it opens and every few hours, and the next launch is the new one. Ctrl+K can turn that off.
+
 ## Build it
 
 ```sh
@@ -59,6 +61,6 @@ The files are Markdown: see [FORMAT.md](FORMAT.md).
 
 ## Working on it
 
-`cargo test` drives the real interface without a window. `WHORL_DIR` points it at another folder, and `WHORL_PREFS` at other settings. The Build workflow makes the downloads. The sketches that led here are in `ideas`.
+`cargo test` drives the real interface without a window. `WHORL_DIR` points it at another folder, and `WHORL_PREFS` at other settings. The Build workflow makes the downloads. `tools/publish.sh` signs them and puts them on the website, which is what sends out an update. The sketches that led here are in `ideas`.
 
 Search is a port of [T3 Code](https://github.com/pingdotgg/t3code)'s, under the MIT License (`licences/t3code.txt`). Geist, Geist Mono and Geist Pixel are under the SIL Open Font License (`assets/fonts`).

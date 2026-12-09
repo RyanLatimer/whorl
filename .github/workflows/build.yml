@@ -102,6 +102,7 @@ jobs:
           dmg/Whorl.app/Contents/MacOS/whorl & app=$!
           sleep 12; screencapture -x smoke/macos.png || true
           kill $app
+      - run: cargo test --locked --lib
       - uses: actions/upload-artifact@v4
         with: { name: "whorl-macos-apple-silicon", path: out }
       - uses: actions/upload-artifact@v4

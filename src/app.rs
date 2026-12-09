@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 
 use rune::{Block, CloseResponse, Key, KeyEvent, Mark, Mods, TextEdit, Tx, prefs::Prefs};
 
@@ -11,6 +12,7 @@ pub use crate::journal::Page;
 use crate::journal::{self, Day, Journal, Note};
 use crate::search::{self, Query};
 use crate::tree::{Id, ROOT, Tree, blank};
+use crate::update::{self, News};
 use crate::{layout, theme, typing};
 
 const AUTOSAVE: f64 = 0.6;
@@ -49,6 +51,9 @@ pub enum Act {
     Undo,
     /// A note was deleted: where it went, where it was, and whether it was open.
     Restore { from: PathBuf, to: PathBuf, open: bool },
+    /// A new version is in place, or it's out but has to be fetched by hand.
+    Restart,
+    Download,
     /// The file changed on disk: keep what's here, or take what's there.
     Conflict,
 }
@@ -160,6 +165,9 @@ pub enum Command {
     NewFolder,
     Reveal,
     Keys,
+    /// Looking for new versions, on or off.
+    Updates,
+    Restart,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -187,6 +195,8 @@ pub struct App {
     pub zoom: f32,
     pub palette: Option<Palette>,
     pub menu: Option<Menu>,
+    /// Where the new version is, once there's one in place.
+    update: Option<PathBuf>,
     pub naming: Option<Naming>,
     /// The folder a note is being dragged over.
     pub over: Option<PathBuf>,
@@ -262,6 +272,7 @@ impl App {
             zoom: prefs.get("zoom").unwrap_or(1.0),
             palette: None,
             menu: None,
+            update: None,
             naming: None,
             over: None,
             closed: prefs.get("closed").unwrap_or_default(),
@@ -302,6 +313,7 @@ impl App {
     /// Opens on today, ready to type, or on the file named on the command line.
     pub fn launch(prefs: Prefs, file: Option<PathBuf>) -> App {
         let folder = std::env::var_os("WHORL_DIR").map(PathBuf::from).or_else(|| prefs.get("folder")).unwrap_or_else(journal::default_folder);
+        update::ON.store(prefs.get("updates").unwrap_or(true), Ordering::Relaxed);
         let mut app = App::new(prefs, folder);
         let page = match file {
             Some(f) => app.page_of(&f),
@@ -1191,6 +1203,8 @@ impl App {
         match self.toast.take().and_then(|t| t.act) {
             Some(Act::Undo) => self.undo(false, tx),
             Some(Act::Restore { from, to, open }) => self.restore(&from, &to, open, tx),
+            Some(Act::Restart) => self.run(Command::Restart, tx),
+            Some(Act::Download) => drop(tx.open_url(update::PAGE)),
             Some(Act::Conflict) if keep => {
                 self.disk = std::fs::read_to_string(self.path()).ok();
                 self.save();
@@ -1200,6 +1214,20 @@ impl App {
                 self.arrive(tx);
             }
             None => {}
+        }
+    }
+
+    /// There's a new version. It's there at the next launch anyway, so nothing interrupts for it.
+    pub fn updated(&mut self, news: News) {
+        let (text, act) = match news {
+            News::Ready(version, program) => {
+                self.update = Some(program);
+                (format!("Whorl {version} is ready."), Act::Restart)
+            }
+            News::Out(version) => (format!("Whorl {version} is out."), Act::Download),
+        };
+        if self.toast.is_none() {
+            self.toast = Some(Toast { text, act: Some(act), until: None });
         }
     }
 
@@ -1226,7 +1254,10 @@ impl App {
 
     /// What the palette offers for what's typed in it.
     fn offers(&self, typed: &str) -> Vec<Offer> {
-        let mut commands = vec![Command::New, Command::Today, Command::NewFolder, Command::Folder, Command::Alone, Command::Fold, Command::Sidebar, Command::Dark, Command::Keys, Command::Reveal];
+        let mut commands = vec![Command::New, Command::Today, Command::NewFolder, Command::Folder, Command::Alone, Command::Fold, Command::Sidebar, Command::Dark, Command::Keys, Command::Reveal, Command::Updates];
+        if self.update.is_some() {
+            commands.insert(0, Command::Restart);
+        }
         if matches!(self.page, Page::Note(_)) {
             commands.push(Command::Delete);
         }
@@ -1641,6 +1672,19 @@ impl App {
                 self.keys = !self.keys;
                 return;
             }
+            Command::Updates => {
+                let on = !update::ON.fetch_xor(true, Ordering::Relaxed);
+                let _ = self.prefs.set("updates", &on);
+            }
+            Command::Restart => {
+                self.settle_on(None);
+                if let Some(program) = self.update.clone().filter(|_| self.save())
+                    && let Err(e) = update::relaunch(&program, tx)
+                {
+                    self.say(format!("Couldn’t restart: {e}. The new version opens next time."));
+                }
+                return;
+            }
             Command::Reveal => {
                 self.save();
                 self.reveal(&self.path(), tx);
@@ -1684,6 +1728,9 @@ impl Command {
             Command::Alone => "Hide thoughts",
             Command::Reveal => "Show this page’s file",
             Command::Keys => "Keyboard shortcuts",
+            Command::Updates if update::ON.load(Ordering::Relaxed) => "Turn off automatic updates",
+            Command::Updates => "Turn on automatic updates",
+            Command::Restart => "Restart to update",
         }
     }
 
@@ -1699,7 +1746,8 @@ impl Command {
             Command::Alone => &["main thread", "children", "focus"],
             Command::Reveal => &["reveal", "open in Finder", "Explorer"],
             Command::Keys => &["help", "hotkeys"],
-            Command::Today | Command::Sidebar => &[],
+            Command::Updates => &["upgrade", "version"],
+            Command::Today | Command::Sidebar | Command::Restart => &[],
         }
     }
 }

@@ -10,6 +10,7 @@ pub mod search;
 pub mod theme;
 pub mod tree;
 pub mod typing;
+pub mod update;
 pub mod view;
 
 use app::{App, Page};
@@ -43,6 +44,8 @@ pub fn program(init: fn() -> App) -> rune::App<App> {
             handle.update(|s, tx| {
                 s.start_noise(tx);
                 s.arrive(tx);
-            })
+            });
+            let handle = handle.clone();
+            update::start(move |news| handle.update(|s, _| s.updated(news)));
         })
 }
