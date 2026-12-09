@@ -825,3 +825,30 @@ fn the_sidebar_never_cuts_a_name_in_two() {
         }
     }
 }
+
+#[test]
+fn the_sidebar_can_be_resized() {
+    let mut w = Window::new("resize", "Now.\n");
+    for n in 0..9 {
+        w.note(&format!("Note {n}"));
+    }
+    let drag = |w: &mut Window, key: &str, dx: f32, dy: f32| {
+        let (x, y) = w.rt.find(key).unwrap();
+        w.rt.pointer_move(x, y);
+        w.rt.pointer_down(x, y);
+        for n in 1..=10 {
+            w.rt.pointer_move(x + dx * n as f32 / 10.0, y + dy * n as f32 / 10.0);
+            w.rt.frame(1.0 / 60.0);
+        }
+        w.rt.pointer_up(x + dx, y + dy);
+        w.settle();
+    };
+    drag(&mut w, "side-edge", 80.0, 0.0);
+    assert_eq!((w.rt.state.side_w, w.rt.presented("notes").unwrap().0[2]), (344.0, 344.0));
+    drag(&mut w, "side-edge", -900.0, 0.0);
+    assert_eq!(w.rt.state.side_w, 200.0);
+    drag(&mut w, "split", 0.0, -130.0);
+    assert_eq!(w.rt.presented("notes").unwrap().0[3], 5.0 * 32.0);
+    drag(&mut w, "split", 0.0, 900.0);
+    assert_eq!(w.rt.presented("notes").unwrap().0[3], 9.0 * 32.0);
+}

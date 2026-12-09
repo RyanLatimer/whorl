@@ -51,7 +51,10 @@ That folder is a vault. Click its name at the bottom of the sidebar to open anot
 | Ctrl+T | Today |
 | Ctrl+E | Hide or show thoughts, leaving just the entry |
 | Ctrl+. | Fold or unfold long thoughts |
+| Ctrl++ and Ctrl+- | Make everything bigger or smaller |
 | Ctrl+/ | All the shortcuts |
+
+Drag the edge of the sidebar, or the line between notes and days, to resize them. Double-click to put them back.
 
 On a Mac it's Cmd and Option instead of Ctrl and Alt. Right-click a page in the sidebar to rename, copy, find or delete it.
 

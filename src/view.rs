@@ -22,7 +22,10 @@ pub const BAR_H: f32 = 48.0;
 /// Everything in the sidebar's lists is this tall, and so a list never ends part of the way
 /// through a name.
 pub const ROW_H: f32 = 32.0;
-const SIDE_W: f32 = 264.0;
+pub const SIDE_W: f32 = 264.0;
+/// As narrow and as wide as the sidebar can be dragged, and what that has to leave for the page.
+const SIDE_RANGE: [f32; 2] = [200.0, 520.0];
+const SIDE_LEAVES: f32 = 560.0;
 /// Below this the sidebar would leave too little room to write beside it.
 const SIDE_MIN: f32 = 900.0;
 /// The name of the page goes here, over a field of dots, and scrolls away with it.
@@ -56,10 +59,23 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
 
     let mut body = row().key("body").w_full().grow(1.0).min_h(0.0).motion(theme::MOVE);
     if side {
-        body = body.child(sidebar(s, &t, h - BAR_H));
+        body = body.child(sidebar(s, &t, side_w(s, w), h - BAR_H));
     }
-    body = body.child(page(s, cx, &t, if side { w - SIDE_W } else { w } - GUTTER, h - BAR_H));
+    body = body.child(page(s, cx, &t, if side { w - side_w(s, w) } else { w } - GUTTER, h - BAR_H));
     let mut root = col().key("root").w_full().h_full().fill(t.page).child(dots(s, &t, w)).child(bar(s, cx, &t, w)).child(body);
+    if side {
+        let (at, most) = (side_w(s, w), side_most(w));
+        // The line itself is too thin to get hold of.
+        root = root.child(el().key("side-edge").a11y_hidden().absolute(at - 5.0, 0.0).size(9.0, h).pl(4.0).cursor(Cursor::ResizeEw).motion(Spring::NONE).hover(t.hover)
+            .on_drag(move |s: &mut App, d, tx| {
+                if d.phase == rune::Phase::Down {
+                    d.data = at;
+                }
+                s.set_side((d.data + d.dx).clamp(SIDE_RANGE[0], most), d.phase == rune::Phase::Up);
+                tx.instant();
+            })
+            .on_double_press(|s: &mut App| s.set_side(SIDE_W, true)));
+    }
     if let Some(toast) = toast(s, &t, w) {
         root = root.child(toast);
     }
@@ -90,6 +106,15 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
             s.go(Page::File(path.clone()), tx);
         }
     })
+}
+
+fn side_most(w: f32) -> f32 {
+    (w - SIDE_LEAVES).clamp(SIDE_RANGE[0], SIDE_RANGE[1])
+}
+
+/// How wide the sidebar is in a window `w` wide.
+fn side_w(s: &App, w: f32) -> f32 {
+    s.side_w.clamp(SIDE_RANGE[0], side_most(w)).round()
 }
 
 // ---- shared pieces ----
@@ -126,7 +151,7 @@ fn bar(s: &App, cx: &Cx<App>, t: &Theme, w: f32) -> El {
     let mut left = row().key("bar-left").instant_changes().items_center().gap(2.0).grow(1.0).shrink().min_w(0.0);
     // The top of the sidebar, with the button for it. What's about the page starts over the page.
     let side = s.sidebar && w >= SIDE_MIN;
-    let mut corner = row().key("bar-side").h_full().w(if side { SIDE_W } else { inset + if w >= SIDE_MIN { 42.0 } else { 8.0 } }).pl(inset + 8.0).items_center().motion(theme::MOVE);
+    let mut corner = row().key("bar-side").h_full().w(if side { side_w(s, w) } else { inset + if w >= SIDE_MIN { 42.0 } else { 8.0 } }).pl(inset + 8.0).items_center().motion(theme::MOVE);
     if side {
         corner = corner.fill(t.side).border_sides([0.0, 1.0, 0.0, 0.0], t.line);
     }
@@ -149,7 +174,7 @@ fn bar(s: &App, cx: &Cx<App>, t: &Theme, w: f32) -> El {
     }
     left = left.child(days).child(text(s.name()).key("name").font(theme::NAME).color(t.ink).ml(8.0).truncate().live_opacity(s.named.smooth(theme::MOVE)));
     // How you got here, once the start of the chain is off the side of the page.
-    let view = if s.sidebar && w >= SIDE_MIN { w - SIDE_W } else { w } - GUTTER;
+    let view = if s.sidebar && w >= SIDE_MIN { w - side_w(s, w) } else { w } - GUTTER;
     if let Some(me) = s.me.filter(|&me| s.tree.has(me) && w >= 900.0 && layout::far(view, s.shown().columns(), s.tree.chain(me).len() - 1)) {
         let chain = s.tree.chain(me);
         let mut line = row().key("chain").items_center().ml(16.0).shrink().min_w(0.0).animated_changes().transition(Transition::opacity().springs(theme::FADE));
@@ -182,11 +207,11 @@ fn bar(s: &App, cx: &Cx<App>, t: &Theme, w: f32) -> El {
 
 /// Notes over days. Each scrolls by itself, so however many there are of one, the other is there.
 /// Names are the loudest thing in it, and the page you're on is the loudest name.
-fn sidebar(s: &App, t: &Theme, h: f32) -> El {
+fn sidebar(s: &App, t: &Theme, w: f32, h: f32) -> El {
     let now = journal::today();
     let menu = s.menu.as_ref().map(|m| format!("{:?}", m.on));
     let naming = s.naming.as_ref().map(|n| &n.name);
-    let version = (s.listed, t.dark, h.to_bits(), s.turned, s.path(), now.to_string(), menu, naming, s.over.clone());
+    let version = ((s.listed, s.split, w.to_bits()), t.dark, h.to_bits(), s.turned, s.path(), now.to_string(), menu, naming, s.over.clone());
     rune::memo("sidebar-list", version, || {
         // Once it's still, a list that stopped between two rows moves on to the nearer one.
         let list = |n: usize, inner: El, rows: usize| {
@@ -199,7 +224,9 @@ fn sidebar(s: &App, t: &Theme, h: f32) -> El {
         };
         let fit = |room: f32| (room / ROW_H).floor().max(1.0) as usize;
         let (notes, many) = notes(s, t);
-        let many = many.min(fit(h * 0.5));
+        // Half each, unless the line between them has been dragged. There are always some days.
+        let most = fit(h - 40.0 - 40.0 - 9.0 - 48.0 - 3.0 * ROW_H);
+        let many = many.min(s.split.unwrap_or(fit(h * 0.5)).clamp(1, most));
         // What's left under the notes, less search, the two bars and the line.
         let left = fit(h - 40.0 - 40.0 - many as f32 * ROW_H - 9.0 - 48.0);
         let add = |key: &str, label: &str, keys: String, i: &'static Icon, f: fn(&mut App, &mut Tx)| press(key, label, t, f).size(28.0, 28.0).help(format!("{label}{keys}")).child(icon(i, 16.0).color(t.muted));
@@ -213,12 +240,20 @@ fn sidebar(s: &App, t: &Theme, h: f32) -> El {
         let vault = row().key("vault").role("button").label(format!("Vault: {}", vault_name(&s.journal.folder))).w_full().h(32.0).px(8.0).gap(8.0).items_center().radius(4.0).motion(Spring::NONE).hover(t.hover).press(t.on).focusable(true)
             .preserve_focus_on_press(true).cursor(Cursor::Pointer).help(s.journal.folder.display().to_string()).on_press_tx(move |s: &mut App, tx| s.open_menu(On::Vaults, 8.0, BAR_H + h - 48.0, tx))
             .child(icon(&icons::VAULT, 16.0).color(t.muted)).child(text(vault_name(&s.journal.folder)).font(theme::LABEL).color(t.soft).truncate().grow(1.0).min_w(0.0)).child(icon(&icons::CHOOSE, 12.0).color(t.muted));
-        col().role("navigation").label("Notes and days").w(SIDE_W).h_full().fill(t.side).border_sides([0.0, 1.0, 0.0, 0.0], t.line)
+        col().role("navigation").label("Notes and days").w(w).h_full().fill(t.side).border_sides([0.0, 1.0, 0.0, 0.0], t.line)
             .transition(Transition::move_edge(Edge::Leading).fade_last(0.01).springs(theme::MOVES))
             .child(el().w_full().px(8.0).pb(8.0).child(search))
             .child(drop_in(top, home, s, t))
             .child(list(0, notes, many))
-            .child(el().w_full().px(16.0).pt(8.0).child(el().w_full().h(1.0).fill(t.line)))
+            .child(el().key("split").a11y_hidden().w_full().h(9.0).px(16.0).pt(8.0).cursor(Cursor::ResizeNs).child(el().w_full().h(1.0).fill(t.line))
+                .on_drag(move |s: &mut App, d, tx| {
+                    if d.phase == rune::Phase::Down {
+                        d.data = many as f32;
+                    }
+                    s.set_split(Some((d.data + d.dy / ROW_H).round().clamp(1.0, most as f32) as usize), d.phase == rune::Phase::Up);
+                    tx.instant();
+                })
+                .on_double_press(|s: &mut App| s.set_split(None, true)))
             .child(list(1, days(s, t), left))
             .child(el().grow(1.0))
             .child(el().w_full().padding(8.0).child(vault))
@@ -815,6 +850,8 @@ fn shortcut(c: Command) -> String {
         Command::Alone => format!("{MOD}E"),
         Command::Sidebar => format!("{MOD}\\"),
         Command::Keys => format!("{MOD}/"),
+        Command::Bigger => format!("{MOD}+"),
+        Command::Smaller => format!("{MOD}−"),
         _ => String::new(),
     }
 }

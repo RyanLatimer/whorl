@@ -161,6 +161,8 @@ pub enum Command {
     Alone,
     Sidebar,
     Dark,
+    Bigger,
+    Smaller,
     Folder,
     NewFolder,
     Reveal,
@@ -190,6 +192,9 @@ pub struct App {
     /// Long thoughts are cut short until they're opened. Off, everything is in full.
     pub fold: bool,
     pub sidebar: bool,
+    pub side_w: f32,
+    /// How many rows of notes show, once that's been chosen.
+    pub split: Option<usize>,
     /// `None` follows the system.
     pub dark: Option<bool>,
     pub zoom: f32,
@@ -268,6 +273,8 @@ impl App {
             me: None,
             fold: prefs.get("fold").unwrap_or(true),
             sidebar: prefs.get("sidebar").unwrap_or(true),
+            side_w: prefs.get("side_width").unwrap_or(crate::view::SIDE_W),
+            split: prefs.get("split"),
             dark: prefs.get("dark"),
             zoom: prefs.get("zoom").unwrap_or(1.0),
             palette: None,
@@ -1254,7 +1261,7 @@ impl App {
 
     /// What the palette offers for what's typed in it.
     fn offers(&self, typed: &str) -> Vec<Offer> {
-        let mut commands = vec![Command::New, Command::Today, Command::NewFolder, Command::Folder, Command::Alone, Command::Fold, Command::Sidebar, Command::Dark, Command::Keys, Command::Reveal, Command::Updates];
+        let mut commands = vec![Command::New, Command::Today, Command::NewFolder, Command::Folder, Command::Alone, Command::Fold, Command::Sidebar, Command::Dark, Command::Bigger, Command::Smaller, Command::Keys, Command::Reveal, Command::Updates];
         if self.update.is_some() {
             commands.insert(0, Command::Restart);
         }
@@ -1672,6 +1679,8 @@ impl App {
                 self.keys = !self.keys;
                 return;
             }
+            Command::Bigger => self.set_zoom(self.zoom + 0.1),
+            Command::Smaller => self.set_zoom(self.zoom - 0.1),
             Command::Updates => {
                 let on = !update::ON.fetch_xor(true, Ordering::Relaxed);
                 let _ = self.prefs.set("updates", &on);
@@ -1705,6 +1714,21 @@ impl App {
         }
     }
 
+    /// While it's being dragged there's nothing to keep yet.
+    pub fn set_side(&mut self, w: f32, keep: bool) {
+        self.side_w = w;
+        if keep {
+            let _ = self.prefs.set("side_width", &w);
+        }
+    }
+
+    pub fn set_split(&mut self, rows: Option<usize>, keep: bool) {
+        self.split = rows;
+        if keep {
+            let _ = self.prefs.set("split", &rows);
+        }
+    }
+
     pub fn set_zoom(&mut self, zoom: f32) {
         self.zoom = (zoom.clamp(0.7, 2.0) * 10.0).round() / 10.0;
         let _ = self.prefs.set("zoom", &self.zoom);
@@ -1728,6 +1752,8 @@ impl Command {
             Command::Alone => "Hide thoughts",
             Command::Reveal => "Show this page’s file",
             Command::Keys => "Keyboard shortcuts",
+            Command::Bigger => "Make everything bigger",
+            Command::Smaller => "Make everything smaller",
             Command::Updates if update::ON.load(Ordering::Relaxed) => "Turn off automatic updates",
             Command::Updates => "Turn on automatic updates",
             Command::Restart => "Restart to update",
@@ -1746,6 +1772,7 @@ impl Command {
             Command::Alone => &["main thread", "children", "focus"],
             Command::Reveal => &["reveal", "open in Finder", "Explorer"],
             Command::Keys => &["help", "hotkeys"],
+            Command::Bigger | Command::Smaller => &["zoom", "text size", "font size", "scale"],
             Command::Updates => &["upgrade", "version"],
             Command::Today | Command::Sidebar | Command::Restart => &[],
         }

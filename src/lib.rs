@@ -30,6 +30,9 @@ pub fn program(init: fn() -> App) -> rune::App<App> {
     let app = rune::App::new(spec);
     // The window's own buttons sit level with the ones in the bar.
     let app = if cfg!(target_os = "macos") { app.titlebar(rune::Titlebar::new(view::BAR_H)) } else { app };
+    // Text as heavy as it is on a Mac. Anywhere else it would be drawn thinner, which is hard to
+    // read in white on black.
+    let app = app.font_smoothing(rune::FontSmoothing::On);
     let handle = app.handle();
     app.color_scheme(rune::ColorScheme::System)
         .on_key_capture(app::shortcut)
