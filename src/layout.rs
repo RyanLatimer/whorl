@@ -3,9 +3,51 @@
 //! with it.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::theme::NOTE_LINE;
 use crate::tree::{Id, Tree};
+
+/// A hasher for block ids: small integers from our own tree, never attacker-controlled keys, so
+/// a fast multiplicative mix (finished with a splitmix64 avalanche) is enough — the default
+/// SipHash spends most of its time on keys that are already well spread.
+#[derive(Default)]
+pub struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0 ^ u64::from(i)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0 ^ i).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut z = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+}
+
+/// A map by block id, with [`IdHasher`].
+pub type IdMap<V> = HashMap<Id, V, BuildHasherDefault<IdHasher>>;
 
 /// Between a block and the column to its right, where the lines run.
 pub const GAP_X: f32 = 48.0;
@@ -115,9 +157,9 @@ impl Place {
 /// that there's room for: space beside a long paragraph, or beside a thought that led to a lot,
 /// goes to the thoughts that could use it. It doesn't depend on which thought is open, so opening
 /// one never changes another.
-pub fn rest(t: &Tree, full: &dyn Fn(Id) -> f32) -> HashMap<Id, f32> {
-    let mut need = HashMap::new();
-    let mut out = HashMap::new();
+pub fn rest(t: &Tree, full: &dyn Fn(Id) -> f32) -> IdMap<f32> {
+    let mut need = IdMap::default();
+    let mut out = IdMap::default();
     for (n, &p) in t.paragraphs().iter().enumerate() {
         least(t, p, full, &mut need);
         // Down to where the next paragraph would start anyway, less the space between groups.
@@ -134,7 +176,7 @@ fn gap(t: &Tree, n: usize) -> f32 {
 }
 
 /// The height `id` takes with everything under it, when thoughts show no more than `REST`.
-fn least(t: &Tree, id: Id, full: &dyn Fn(Id) -> f32, need: &mut HashMap<Id, f32>) -> f32 {
+fn least(t: &Tree, id: Id, full: &dyn Fn(Id) -> f32, need: &mut IdMap<f32>) -> f32 {
     let own = if t.is_paragraph(id) { full(id) } else { full(id).min(REST) };
     let kids: f32 = t[id].kids.iter().map(|&k| least(t, k, full, need) + THOUGHT_GAP).sum();
     let all = own.max(kids - THOUGHT_GAP);
@@ -143,7 +185,7 @@ fn least(t: &Tree, id: Id, full: &dyn Fn(Id) -> f32, need: &mut HashMap<Id, f32>
 }
 
 /// Fits `id` and everything under it into `room`, and gives the height they took.
-fn share(t: &Tree, id: Id, room: f32, full: &dyn Fn(Id) -> f32, need: &HashMap<Id, f32>, out: &mut HashMap<Id, f32>) -> f32 {
+fn share(t: &Tree, id: Id, room: f32, full: &dyn Fn(Id) -> f32, need: &IdMap<f32>, out: &mut IdMap<f32>) -> f32 {
     let whole = full(id);
     // Cut between lines, never through one.
     let own = if t.is_paragraph(id) || whole <= room { whole } else { REST + ((room - REST) / NOTE_LINE).floor().max(0.0) * NOTE_LINE };
@@ -159,8 +201,8 @@ fn share(t: &Tree, id: Id, room: f32, full: &dyn Fn(Id) -> f32, need: &HashMap<I
 }
 
 /// Every block's place, and how wide and tall they are together.
-pub fn lay(t: &Tree, w: Widths, height: &dyn Fn(Id) -> f32) -> (HashMap<Id, Place>, [f32; 2]) {
-    let mut out = HashMap::new();
+pub fn lay(t: &Tree, w: Widths, height: &dyn Fn(Id) -> f32) -> (IdMap<Place>, [f32; 2]) {
+    let mut out = IdMap::default();
     let (mut y, mut tall) = (0.0f32, 0.0f32);
     for (n, &p) in t.paragraphs().iter().enumerate() {
         if y > 0.0 && t.is_heading(p) {
@@ -177,7 +219,7 @@ pub fn lay(t: &Tree, w: Widths, height: &dyn Fn(Id) -> f32) -> (HashMap<Id, Plac
 }
 
 /// Places `id` at `(x, y)` with everything under it, and gives the height of what's under it.
-fn column(t: &Tree, id: Id, x: f32, y: f32, w: Widths, height: &dyn Fn(Id) -> f32, out: &mut HashMap<Id, Place>) -> f32 {
+fn column(t: &Tree, id: Id, x: f32, y: f32, w: Widths, height: &dyn Fn(Id) -> f32, out: &mut IdMap<Place>) -> f32 {
     let (bw, h) = (if t.is_paragraph(id) { w.entry } else { w.thought }, height(id));
     let (mut at, mut last) = (0.0, 0.0);
     for &k in &t[id].kids {

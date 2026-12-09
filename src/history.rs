@@ -72,11 +72,15 @@ pub fn keep(journal: &crate::journal::Journal, page: &Path, text: &str, pace: Pa
         return;
     }
     if let Some(newest) = list(vault, page).first() {
-        if journal.read_page(&newest.path).is_ok_and(|s| s == text) {
-            return;
+        // Too soon for another version either way, so there's no need to read the newest one
+        // just to find it already says this.
+        if pace == Pace::Throttled {
+            let age = std::fs::metadata(&newest.path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+            if age.is_some_and(|a| a < EVERY) {
+                return;
+            }
         }
-        let age = std::fs::metadata(&newest.path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-        if pace == Pace::Throttled && age.is_some_and(|a| a < EVERY) {
+        if journal.read_page(&newest.path).is_ok_and(|s| s == text) {
             return;
         }
     }

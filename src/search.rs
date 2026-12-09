@@ -124,19 +124,42 @@ pub struct Field {
 
 impl Field {
     pub fn new(source: &str) -> Field {
-        let mut kept = Vec::with_capacity(source.len());
+        // One pass: a character's word-start needs the next (source) character too, so each
+        // character is held back by one until its successor (or the end) is known. Word starts
+        // are worked out on the source characters — folding would lose the capital that marks
+        // a camel-case word — while `text` holds the folded ones.
+        let (mut text, mut at) = (Vec::with_capacity(source.len()), Vec::with_capacity(source.len() + 1));
+        let mut starts = Vec::with_capacity(source.len());
+        let (mut before, mut last, mut held): (Option<char>, Option<char>, Option<char>) = (None, None, None);
+        for (i, c) in source.char_indices() {
+            let Some(f) = fold_char(c) else { continue };
+            if let Some(h) = held.take() {
+                starts.push(starts_word(before, last, h, Some(c)));
+                (before, last) = (last, Some(h));
+            }
+            held = Some(c);
+            text.push(f);
+            at.push(i);
+        }
+        if let Some(h) = held {
+            starts.push(starts_word(before, last, h, None));
+        }
+        at.push(source.len());
+        Field { text, starts, at }
+    }
+
+    /// The folded text and where each character came from, without working out word starts:
+    /// for looking a needle up in it, where starts are never asked about.
+    fn folded_only(source: &str) -> Field {
         let (mut text, mut at) = (Vec::with_capacity(source.len()), Vec::with_capacity(source.len() + 1));
         for (i, c) in source.char_indices() {
             if let Some(f) = fold_char(c) {
-                kept.push(c);
                 text.push(f);
                 at.push(i);
             }
         }
         at.push(source.len());
-        let get = |i: usize, back: usize| i.checked_sub(back).map(|i| kept[i]);
-        let starts = (0..kept.len()).map(|i| starts_word(get(i, 2), get(i, 1), kept[i], kept.get(i + 1).copied())).collect();
-        Field { text, starts, at }
+        Field { text, starts: vec![], at }
     }
 
     /// Ranges of the folded text, as ranges of the source.
@@ -301,6 +324,8 @@ pub struct Query {
     words: Vec<Vec<char>>,
     /// Each of `words`, to look for in folded text.
     plain: Vec<String>,
+    /// Each word in three parts, for the typo screen in `might_match`.
+    thirds: Vec<Vec<String>>,
     /// In double quotes: only these words, together.
     exact: bool,
 }
@@ -313,8 +338,15 @@ impl Query {
         let exact = typed.chars().count() > 2 && quote(typed.chars().next()) && quote(typed.chars().next_back());
         let bare = typed.trim_matches(|c: char| c.is_whitespace() || "\"'`“”‘’".contains(c));
         let plain: Vec<String> = fold(&bare.nfc().collect::<String>()).split_whitespace().map(str::to_owned).collect();
-        let words = plain.iter().map(|w| w.chars().collect()).collect();
-        (!plain.is_empty()).then(|| Query { folded: plain.join(" "), words, plain, exact })
+        let words: Vec<Vec<char>> = plain.iter().map(|w| w.chars().collect()).collect();
+        let thirds = words
+            .iter()
+            .map(|w| {
+                let at = |n: usize| (n * w.len()) / 3;
+                [0, 1, 2, 3].windows(2).map(|p| w[at(p[0])..at(p[1])].iter().collect()).collect()
+            })
+            .collect();
+        (!plain.is_empty()).then(|| Query { folded: plain.join(" "), words, plain, thirds, exact })
     }
 
     /// What was typed, in the form it's remembered in.
@@ -340,6 +372,21 @@ impl Query {
     /// Whether word `n` is anywhere in some folded text.
     pub fn is_in(&self, n: usize, folded: &str) -> bool {
         folded.contains(&self.plain[n])
+    }
+
+    /// Whether every needed word could match in `folded` once typos are forgiven: each one is
+    /// either there, run together with the next word (so it's in the letters with the spaces
+    /// taken out), or within one edit of a word there — and one edit touches at most two of a
+    /// word's three parts, so a word that close still contains one part whole. A screen, not a
+    /// match: it only ever says no when no match is possible.
+    pub fn might_match(&self, folded: &str) -> bool {
+        let letters: Vec<char> = folded.chars().filter(|&c| c.is_alphanumeric() || is_mark(c) || is_joiner(c) || is_symbol(c)).collect();
+        self.needed().all(|n| {
+            let w = &self.words[n];
+            folded.contains(&self.plain[n])
+                || letters.windows(w.len()).any(|x| x == w.as_slice())
+                || (w.len() >= 3 && self.thirds[n].iter().any(|s| !s.is_empty() && folded.contains(s.as_str())))
+        })
     }
 
     /// Too short to say much on its own.
@@ -493,11 +540,17 @@ pub fn marks(q: &Query, text: &Field, typos: bool) -> Vec<Range<usize>> {
 /// curly quotes don't count, as in search.
 pub fn occurrences(typed: &str, text: &str) -> Vec<Range<usize>> {
     let needle: Vec<char> = fold(&typed.nfc().collect::<String>()).chars().collect();
+    occurrences_of(&needle, text)
+}
+
+/// Every place a folded `needle` is in `text`. Split out so a caller looking the same needle up
+/// in many blocks folds it once, not once per block.
+pub fn occurrences_of(needle: &[char], text: &str) -> Vec<Range<usize>> {
     let mut out = vec![];
     if needle.is_empty() {
         return out;
     }
-    let field = Field::new(text);
+    let field = Field::folded_only(text);
     let mut i = 0;
     while i + needle.len() <= field.text.len() {
         if field.text[i..i + needle.len()] == needle[..] {
@@ -508,6 +561,11 @@ pub fn occurrences(typed: &str, text: &str) -> Vec<Range<usize>> {
         }
     }
     out
+}
+
+/// `typed` folded the way `occurrences` folds it, for `occurrences_of`.
+pub fn folded_needle(typed: &str) -> Vec<char> {
+    fold(&typed.nfc().collect::<String>()).chars().collect()
 }
 
 /// The shortest stretch with one place of each word in it.
@@ -624,6 +682,31 @@ mod tests {
         }
         let far = format!("The lakebed app. {}Lakebed page perf is slow", "Notes. ".repeat(30));
         assert!(far[at(&far, "lakebed perf").unwrap().1..].starts_with("Lakebed page"));
+    }
+
+    /// The screens `journal::search` rules blocks out with must never rule out a block the
+    /// search itself would have matched, typos forgiven or not.
+    #[test]
+    fn the_screens_never_rule_out_a_match() {
+        let texts = [
+            "model mode mode", "quickFix JSONSchema", "an ice cream van", "icecream van", "the dont panic guide",
+            "gannet’s wings", "Le Café open late", "saved two drafts quickly", "a zzz top and a zebra",
+            "observatory", "diﬀerent spellings", "the lakebed page perf is slow", "Fix Cmd+Enter now",
+        ];
+        let queries = ["mode", "modle", "icecream", "ice crem", "fix", "json", "gannets", "gannet's", "cafe", "observ", "xyz", "zzzz", "daft", "fts", "lakebed perf", "\"cmd enter\"", "diﬀerent", "different", "dont", "zebra"];
+        for text in texts {
+            for query in queries {
+                let Some(q) = Query::new(query) else { continue };
+                let field = Field::new(text);
+                let folded = fold(text);
+                if passage(&q, &field, true).is_some() {
+                    assert!(q.might_match(&folded), "typo screen ruled out {query:?} in {text:?}");
+                }
+                if passage(&q, &field, false).is_some() {
+                    assert!(q.needed().all(|n| q.is_in(n, &folded)), "exact screen ruled out {query:?} in {text:?}");
+                }
+            }
+        }
     }
 
     #[test]

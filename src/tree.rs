@@ -11,7 +11,7 @@
 //! - Twenty minutes is nothing.
 //! ```
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::ops::Range;
 
 use rune::{Block, MarkRange, TextEdit};
@@ -42,7 +42,11 @@ impl Node {
 
 #[derive(Clone)]
 pub struct Tree {
-    nodes: BTreeMap<Id, Node>,
+    /// One slot per id ever handed out, kept in id order so indexing a block is an array
+    /// access, not a tree search. Ids are never reused, so a removed block is an empty slot.
+    nodes: Vec<Option<Node>>,
+    /// How many slots are filled, root included.
+    live: usize,
     next: Id,
 }
 
@@ -62,26 +66,26 @@ pub fn blank() -> TextEdit {
 impl std::ops::Index<Id> for Tree {
     type Output = Node;
     fn index(&self, id: Id) -> &Node {
-        &self.nodes[&id]
+        self.nodes.get(id as usize).and_then(Option::as_ref).expect("a node in the tree")
     }
 }
 
 impl Tree {
     fn empty() -> Tree {
         let root = Node { parent: ROOT, kids: vec![], body: TextEdit::default() };
-        Tree { nodes: BTreeMap::from([(ROOT, root)]), next: 1 }
+        Tree { nodes: vec![Some(root)], live: 1, next: 1 }
     }
 
     pub fn has(&self, id: Id) -> bool {
-        self.nodes.contains_key(&id)
+        self.nodes.get(id as usize).is_some_and(Option::is_some)
     }
 
     pub fn body(&mut self, id: Id) -> Option<&mut TextEdit> {
-        self.nodes.get_mut(&id).map(|n| &mut n.body)
+        self.nodes.get_mut(id as usize).and_then(Option::as_mut).map(|n| &mut n.body)
     }
 
     fn node(&mut self, id: Id) -> &mut Node {
-        self.nodes.get_mut(&id).expect("a node in the tree")
+        self.nodes.get_mut(id as usize).and_then(Option::as_mut).expect("a node in the tree")
     }
 
     pub fn paragraphs(&self) -> &[Id] {
@@ -113,17 +117,42 @@ impl Tree {
         let mut out = vec![];
         let mut at = id;
         while at != ROOT {
-            out.insert(0, at);
+            out.push(at);
             at = self[at].parent;
         }
+        out.reverse();
         out
+    }
+
+    /// How deep `id` sits: a paragraph is 0, what it led to is 1, and so on.
+    pub fn depth(&self, id: Id) -> usize {
+        let mut d: usize = 0;
+        let mut at = id;
+        while at != ROOT {
+            d += 1;
+            at = self[at].parent;
+        }
+        d.saturating_sub(1)
+    }
+
+    /// How many blocks there are, not counting the root.
+    pub fn len(&self) -> usize {
+        self.live.saturating_sub(1)
     }
 
     /// Only the paragraphs, with nothing that came from them.
     pub fn trunk(&self) -> Tree {
-        let nodes = self.nodes.iter().filter(|(id, n)| **id == ROOT || n.parent == ROOT);
-        let alone = |(&id, n): (&Id, &Node)| (id, Node { kids: if id == ROOT { n.kids.clone() } else { vec![] }, ..n.clone() });
-        Tree { nodes: nodes.map(alone).collect(), next: self.next }
+        let mut nodes: Vec<Option<Node>> = vec![None; self.nodes.len()];
+        let mut live = 0;
+        for (id, slot) in self.nodes.iter().enumerate() {
+            let Some(n) = slot else { continue };
+            let id = id as Id;
+            if id == ROOT || n.parent == ROOT {
+                nodes[id as usize] = Some(Node { kids: if id == ROOT { n.kids.clone() } else { vec![] }, ..n.clone() });
+                live += 1;
+            }
+        }
+        Tree { nodes, live, next: self.next }
     }
 
     /// How many columns the page takes: one for an entry that hasn't branched.
@@ -160,11 +189,15 @@ impl Tree {
 
     /// A blank block with nothing under it, which is only there because someone is about to type.
     pub fn is_stray(&self, id: Id) -> bool {
-        id != ROOT && self[id].is_blank() && self[id].kids.is_empty() && self.order().len() > 1
+        id != ROOT && self[id].is_blank() && self[id].kids.is_empty() && self.len() > 1
     }
 
     pub fn is_blank(&self) -> bool {
-        self.order().iter().all(|&id| self[id].is_blank())
+        self.paragraphs().iter().all(|&p| self.subtree_blank(p))
+    }
+
+    fn subtree_blank(&self, id: Id) -> bool {
+        self[id].is_blank() && self[id].kids.iter().all(|&k| self.subtree_blank(k))
     }
 
     pub fn title(&self) -> &str {
@@ -176,7 +209,16 @@ impl Tree {
     pub fn add(&mut self, parent: Id, at: usize, body: TextEdit) -> Id {
         let id = self.next;
         self.next += 1;
-        self.nodes.insert(id, Node { parent, kids: vec![], body });
+        // Ids are handed out in order, so the new block's slot is normally the end of the vec.
+        if self.nodes.len() == id as usize {
+            self.nodes.push(Some(Node { parent, kids: vec![], body }));
+        } else {
+            if self.nodes.len() <= id as usize {
+                self.nodes.resize(id as usize + 1, None);
+            }
+            self.nodes[id as usize] = Some(Node { parent, kids: vec![], body });
+        }
+        self.live += 1;
         let kids = &mut self.node(parent).kids;
         kids.insert(at.min(kids.len()), id);
         id
@@ -229,11 +271,13 @@ impl Tree {
             return;
         }
         for k in self.under(id) {
-            self.nodes.remove(&k);
+            self.nodes[k as usize] = None;
+            self.live -= 1;
         }
         let parent = self[id].parent;
         self.node(parent).kids.retain(|&k| k != id);
-        self.nodes.remove(&id);
+        self.nodes[id as usize] = None;
+        self.live -= 1;
         if self.paragraphs().is_empty() {
             self.add(ROOT, 0, blank());
         }

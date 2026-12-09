@@ -228,7 +228,7 @@ fn bar(s: &App, cx: &Cx<App>, t: &Theme, w: f32) -> El {
     left = left.child(days).child(text(s.name()).key("name").font(theme::NAME).color(t.ink).ml(8.0).truncate().live_opacity(s.named.smooth(theme::MOVE)));
     // How you got here, once the start of the chain is off the side of the page.
     let view = if s.sidebar && w >= SIDE_MIN { w - side_w(s, w) } else { w } - GUTTER;
-    if let Some(me) = s.me.filter(|&me| s.tree.has(me) && w >= 900.0 && layout::far(view, s.shown().columns(), s.tree.chain(me).len() - 1)) {
+    if let Some(me) = s.me.filter(|&me| s.tree.has(me) && w >= 900.0 && layout::far(view, s.shown().columns(), s.tree.depth(me))) {
         let chain = s.tree.chain(me);
         let mut line = row().key("chain").items_center().ml(16.0).shrink().min_w(0.0).animated_changes().transition(Transition::opacity().springs(theme::FADE));
         for (n, &id) in chain[..chain.len() - 1].iter().enumerate() {
@@ -608,18 +608,56 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
     let widths = Widths::of(w, columns);
     s.still.set(cx.is_reduced_motion());
     s.caret.set(s.me.and_then(|me| cx.caret(&field_key(me))).map(|c| c[0]));
-    let full: std::collections::HashMap<Id, f32> = tree.order().into_iter()
-        .map(|id| (id, 2.0 * pad(tree.is_paragraph(id)) + cx.layout_size(&field_key(id)).map_or(2.0 * (MID - pad(tree.is_paragraph(id))), |z| z[1]))).collect();
+    let order = tree.order();
+    // On a long page only the blocks near what's visible are drawn (see `mounted` below); every
+    // block still needs a height for laying out, from the screen if it's drawn, from the last
+    // time it was if it isn't, or an estimate if it never has been.
+    let full: layout::IdMap<f32> = {
+        let mut cache = s.heights.borrow_mut();
+        let drawn = s.drawn.borrow();
+        order
+            .iter()
+            .map(|&id| {
+                let para = tree.is_paragraph(id);
+                let fw = (if para { widths.entry } else { widths.thought }) - 2.0 * SIDE;
+                let body = &tree[id].body;
+                let cached = cache.get(&id).filter(|(wb, len, _)| *wb == fw.to_bits() && *len == body.text.len()).map(|e| e.2);
+                // Only a block drawn last time has a size in the layout to read.
+                let measured = drawn.contains_key(&id).then(|| cx.layout_size(&field_key(id))).flatten();
+                let field_h = match measured {
+                    Some(z) => {
+                        cache.insert(id, (fw.to_bits(), body.text.len(), z[1]));
+                        z[1]
+                    }
+                    None => cached.unwrap_or_else(|| estimate_height(body, fw, para)),
+                };
+                (id, 2.0 * pad(para) + field_h)
+            })
+            .collect()
+    };
     let folded = layout::rest(&tree, &|id| full[&id]);
     let (places, [wide, tall]) = layout::lay(&tree, widths, &|id| if s.is_open(id) { full[&id] } else { folded[&id] });
     // A long title pushes the writing down.
     let top = TOP + if matches!(s.page, Page::Note(_)) { cx.layout_size(TITLE).map_or(0.0, |z| (z[1] - theme::HEADING_LINE).max(0.0)) } else { 0.0 };
-    let order = tree.order();
     let notes = Notes::of(order.iter().map(|&id| &tree[id].body));
-    let lit: Vec<Id> = match s.me.filter(|&me| tree.has(me)) {
+    // Sorted, so checking membership is a binary search rather than a scan of the whole chain.
+    let mut lit: Vec<Id> = match s.me.filter(|&me| tree.has(me)) {
         Some(me) => tree.chain(me).into_iter().chain(tree.under(me)).collect(),
         None => vec![],
     };
+    lit.sort_unstable();
+    lit.dedup();
+    // What every block's field needs to know about the page as a whole, worked out once here
+    // rather than once per block.
+    let find_marks: HashMap<Id, Vec<(std::ops::Range<usize>, bool)>> = match &s.find {
+        Some(f) => f.hits.iter().enumerate().fold(HashMap::new(), |mut m, (i, (id, r))| {
+            m.entry(*id).or_default().push((r.clone(), f.at == Some(i)));
+            m
+        }),
+        None => HashMap::new(),
+    };
+    let page_blank = s.tree.is_blank();
+    let today = journal::today();
     let left = layout::left(w, columns);
     s.seen.set((w, s.seen.get().1));
     *s.tops.borrow_mut() = tree.paragraphs().iter().map(|id| (*id, top + places[id].y + places[id].h + places[id].slide)).collect();
@@ -661,7 +699,7 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
 
     // A thought that starts a new column comes in from the right, just as far as the writing moves
     // over for it, so the two never cross.
-    let deep = |id: &Id| tree.chain(*id).len() == columns;
+    let deep = |id: &Id| tree.depth(*id) + 1 == columns;
     let opens = Some(order.iter().copied().filter(deep).collect::<Vec<_>>()).filter(|d| d.len() == 1 && columns > 1).map(|d| {
         let was = Widths::of(w, columns - 1);
         let end = layout::left(w, columns - 1) + was.entry + (columns - 2) as f32 * (GAP_X + was.thought);
@@ -674,13 +712,35 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
     };
 
     // ---- lines ----
+    // A long page draws only the blocks near the viewport: building and laying out thousands of
+    // fields a commit is what made typing on one lag, and the rest are off-screen anyway. The
+    // caret's block, the picker's and find's current match always draw, wherever they are.
+    const VIRTUAL_MIN: usize = 200;
+    const VIRTUAL_MARGIN: f32 = 1200.0;
+    let link_id = s.link.as_ref().map(|pick| pick.id);
+    let find_id = s.find.as_ref().and_then(|f| f.at.and_then(|i| f.hits.get(i)).map(|h| h.0));
+    let scroll = s.scroll.get();
+    let across_at = s.seen.get().1;
+    s.built_at.set((scroll, across_at));
+    let mounted = |id: Id| -> bool {
+        if order.len() <= VIRTUAL_MIN || s.me == Some(id) || link_id == Some(id) || find_id == Some(id) {
+            return true;
+        }
+        let p = places[&id];
+        let (y0, y1) = (top + p.y, top + p.y + p.h + p.slide);
+        if y1 < scroll - VIRTUAL_MARGIN || y0 > scroll + h + VIRTUAL_MARGIN {
+            return false;
+        }
+        let (x0, x1) = (left + p.x, left + p.x + p.w);
+        x1 > across_at - VIRTUAL_MARGIN && x0 < across_at + w + VIRTUAL_MARGIN
+    };
     // Lit ones last, so they're never crossed by a plain one.
     for bright in [false, true] {
         for &id in &order {
             let p = places[&id];
             let (x, from) = (left + p.x + p.w + RAIL, top + p.mid());
             for &k in &tree[id].kids {
-                if (lit.contains(&id) && lit.contains(&k)) != bright {
+                if !mounted(k) || (lit_has(&lit, &id) && lit_has(&lit, &k)) != bright {
                     continue;
                 }
                 let to = top + places[&k].mid();
@@ -695,9 +755,14 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
 
     // ---- blocks ----
     // Each lies over the ones after it, so a new one comes out from under what it follows.
+    let mut now_drawn: layout::IdMap<()> = layout::IdMap::default();
     for (n, &id) in order.iter().enumerate() {
+        if !mounted(id) {
+            continue;
+        }
+        now_drawn.insert(id, ());
         let p = places[&id];
-        let focus = Focus { lit: &lit, notes: &notes };
+        let focus = Focus { lit: &lit, notes: &notes, blank: page_blank, today, marks: &find_marks };
         let mut b = block(s, &tree, t, id, p.w, (!s.is_open(id)).then_some((p.h, p.h < full[&id])), focus);
         // One too tall for the window has to scroll, or its end could never be read.
         if p.slide > 0.0 && p.h + 2.0 * HOLD < h {
@@ -753,8 +818,14 @@ fn page(s: &App, cx: &mut Cx<App>, t: &Theme, w: f32, h: f32) -> El {
         sheet = sheet.child(backlinks(s, t, &backs, widths.entry, left, foot_at + FOOT_GAP));
     }
 
+    *s.drawn.borrow_mut() = now_drawn;
     let mut spot = el().key("spot").a11y_hidden().inert().absolute(0.0, 0.0).size(1.0, sheet_h);
     for &id in &order {
+        // The spots are scroll targets for focusing a block, which draws it (it's then the
+        // caret's, or find's current match), so an undrawn block needs no spot either.
+        if !mounted(id) {
+            continue;
+        }
         let p = places[&id];
         let here = el().key(here_key(id)).size(1.0, p.h);
         let here = if p.slide > 0.0 && p.h + 2.0 * HOLD < h { here.sticky_top(HOLD) } else { here };
@@ -858,11 +929,20 @@ fn dots(s: &App, t: &Theme, w: f32) -> El {
     el().key("dots").a11y_hidden().inert().absolute(0.0, 0.0).size(w, FIELD).fill(t.page).shader(shader).live_offset(&s.lift)
 }
 
-/// What a block is drawn with besides itself: the thoughts that are lit, and the entry's footnotes.
+/// What a block is drawn with besides itself: the thoughts that are lit (sorted), and the entry's footnotes.
 #[derive(Clone, Copy)]
 struct Focus<'a> {
     lit: &'a [Id],
     notes: &'a Notes,
+    /// Whether the whole page is blank, and today: worked out once, not once per block.
+    blank: bool,
+    today: Date,
+    /// The find matches in each block, if find is open.
+    marks: &'a HashMap<Id, Vec<(std::ops::Range<usize>, bool)>>,
+}
+
+fn lit_has(lit: &[Id], id: &Id) -> bool {
+    lit.binary_search(id).is_ok()
 }
 
 /// One block of writing: a paragraph of the entry, or a thought.
@@ -870,18 +950,18 @@ struct Focus<'a> {
 /// any other page. `folded` is how tall to make
 /// a thought that isn't open, and whether that cuts it short.
 fn block(s: &App, tree: &Tree, t: &Theme, id: Id, w: f32, folded: Option<(f32, bool)>, focus: Focus) -> El {
-    let Focus { lit, notes } = focus;
+    let Focus { lit, notes, blank, today, marks } = focus;
     let node = &tree[id];
     let paragraph = node.parent == ROOT;
     let here = s.me == Some(id);
-    let is_lit = lit.contains(&id);
+    let is_lit = lit_has(lit, &id);
     let pad = pad(paragraph);
     // While you're in a thought, what it has nothing to do with steps back.
     let in_thought = s.me.is_some_and(|me| tree.has(me) && !tree.is_paragraph(me));
     // Thoughts beside it came from the same place, so they stay.
     let parallel = s.me.is_some_and(|me| tree.has(me) && tree[me].parent == node.parent && !paragraph);
     let shown = if is_lit || parallel || !in_thought { 1.0 } else { 0.4 };
-    let words = field(s, t, id, w - 2.0 * SIDE, notes).opacity(shown).opacity_motion(theme::MOVE);
+    let words = field(s, t, id, w - 2.0 * SIDE, notes, blank, today, marks).opacity(shown).opacity_motion(theme::MOVE);
     let mut words = col().key("words").w(w).px(SIDE).py(pad).child(words);
     if !paragraph {
         // Cut off at the block's edge, for while it opens or closes. The last line there's room
@@ -903,7 +983,7 @@ fn block(s: &App, tree: &Tree, t: &Theme, id: Id, w: f32, folded: Option<(f32, b
         b = b.role("button").label(node.first_line().to_owned()).focusable(true).cursor(Cursor::Text).hover(t.hover).on_press_tx(move |s: &mut App, tx| s.press(id, tx));
     }
     if !node.kids.is_empty() {
-        let color = if is_lit && node.kids.iter().any(|k| lit.contains(k)) { t.ink } else { t.wire };
+        let color = if is_lit && node.kids.iter().any(|k| lit_has(lit, k)) { t.ink } else { t.wire };
         b = b.child(el().a11y_hidden().inert().absolute(w, MID - WIRE / 2.0).size(RAIL + WIRE / 2.0, WIRE).fill(color));
     }
     if here && s.hands && !(node.is_blank() && node.kids.is_empty()) {
@@ -964,22 +1044,22 @@ fn picture_el(s: &App, t: &Theme, id: Id, shown: &Shown, h: f32) -> El {
     }
 }
 
-fn field(s: &App, t: &Theme, id: Id, w: f32, notes: &Notes) -> El {
+fn field(s: &App, t: &Theme, id: Id, w: f32, notes: &Notes, blank: bool, today: Date, marks_by_id: &HashMap<Id, Vec<(std::ops::Range<usize>, bool)>>) -> El {
     let node = &s.tree[id];
     // Away from the caret, a table, maths or a footnote is drawn as it reads.
     if s.me != Some(id) && format::is_rich(&node.body) {
-        return drawn(t, id, w, &format::read_source(&node.body, notes));
+        return drawn(t, id, w, &node.body, notes);
     }
     let paragraph = node.parent == ROOT;
-    let hint = match (paragraph, s.tree.is_blank(), &s.page) {
+    let hint = match (paragraph, blank, &s.page) {
         (false, ..) => "A thought",
-        (true, true, Page::Day(d)) if *d == journal::today() => "What happened today?",
+        (true, true, Page::Day(d)) if *d == today => "What happened today?",
         (true, true, Page::Day(_)) => "What happened?",
         (true, true, _) => "Start writing",
         (true, false, Page::Day(_)) => "And then…",
         _ => "",
     };
-    let marks = s.find_marks(id);
+    let marks: &[(std::ops::Range<usize>, bool)] = marks_by_id.get(&id).map_or(&[], Vec::as_slice);
     let picture = shown(s, &node.body);
     // A `[[wikilink]]` reads as its words, underlined: the brackets are hidden and the words kept.
     // The one being typed with the picker is the exception: its brackets show until it's taken.
@@ -1075,24 +1155,29 @@ fn box_style(pill: &str, ink: Color, muted: Color) -> PillStyle {
 }
 
 /// A block as the page draws it, while the caret is somewhere else. Maths is drawn once it's
-/// ready, which is why its version is in the key.
-fn drawn(t: &Theme, id: Id, w: f32, src: &str) -> El {
+/// ready, which is why its version is in the key. The Markdown it's drawn from is worked out
+/// inside the memo, so a commit that changes nothing doesn't write the block out again just to
+/// find the memo still holds.
+fn drawn(t: &Theme, id: Id, w: f32, body: &TextEdit, notes: &Notes) -> El {
     let key = field_key(id);
     let version = rune_kit::math::version(&key);
-    let md = rune::memo(format!("drawn-{key}"), (src.to_owned(), t.dark, w.to_bits(), version), || {
-        rune_kit::math::collect(&key, || Markdown::new(src.to_owned()).render(&read_style(t)))
+    let md = rune::memo(format!("drawn-{key}"), (body, notes.fingerprint(), t.dark, w.to_bits(), version), || {
+        let src = format::read_source(body, notes);
+        rune_kit::math::collect(&key, || Markdown::new(src).render(&read_style(t)))
     });
     el().key(key).w(w).cursor(Cursor::Text).on_press_tx(move |s: &mut App, tx| s.press(id, tx)).child(md)
 }
 
 /// The notes at the foot of the entry, each with its number.
 fn foot_notes(t: &Theme, notes: &Notes, w: f32) -> El {
-    let mut list = col().key("foot").w(w).pt(FOOT_TOP - 16.0).gap(10.0).child(el().w_full().h(1.0).fill(t.line));
-    for note in &notes.list {
-        list = list.child(row().w_full().gap(10.0).items_start().child(text(note.number.to_string()).font(theme::SMALL).color(t.muted).w(12.0))
-            .child(Markdown::new(note.source.clone()).render(&read_style(t)).grow(1.0).min_w(0.0)));
-    }
-    list
+    rune::memo("foot-notes", (notes.fingerprint(), t.dark, w.to_bits()), || {
+        let mut list = col().key("foot").w(w).pt(FOOT_TOP - 16.0).gap(10.0).child(el().w_full().h(1.0).fill(t.line));
+        for note in &notes.list {
+            list = list.child(row().w_full().gap(10.0).items_start().child(text(note.number.to_string()).font(theme::SMALL).color(t.muted).w(12.0))
+                .child(Markdown::new(note.source.clone()).render(&read_style(t)).grow(1.0).min_w(0.0)));
+        }
+        list
+    })
 }
 
 /// How Markdown reads on the page, in the page's own colours and type.
@@ -1103,6 +1188,19 @@ fn read_style(t: &Theme) -> MarkdownStyle {
 
 fn pad(paragraph: bool) -> f32 {
     if paragraph { ENTRY_PAD } else { THOUGHT_PAD }
+}
+
+/// How tall a field `fw` wide comes out, for a block that has never been drawn: its lines,
+/// wrapped at a rough characters-per-line for the type. Only a stand-in until it's drawn and
+/// measured (see the heights cache in `page`).
+fn estimate_height(body: &TextEdit, fw: f32, paragraph: bool) -> f32 {
+    let (lh, size) = if paragraph { (theme::TEXT.line_height, theme::TEXT.size) } else { (theme::NOTE_LINE, theme::NOTE.size) };
+    let per_line = (fw / (size * 0.5)).max(8.0) as usize;
+    let mut lines = 0usize;
+    for line in body.text.split('\n') {
+        lines += line.chars().count().div_ceil(per_line).max(1);
+    }
+    (lines.max(1) as f32) * lh
 }
 
 /// A note's title, which wraps when it's long.
@@ -1119,9 +1217,9 @@ fn title(s: &App, t: &Theme, w: f32) -> El {
 }
 
 /// Out in the margin of the first paragraph of a page, until it branches.
-fn hint(s: &App, t: &Theme, w: f32, places: &std::collections::HashMap<Id, layout::Place>, left: f32, top: f32) -> Option<El> {
+fn hint(s: &App, t: &Theme, w: f32, places: &layout::IdMap<layout::Place>, left: f32, top: f32) -> Option<El> {
     let me = s.me.filter(|&me| s.tree.has(me))?;
-    if s.tree.order().len() > 1 || s.tree[me].is_blank() {
+    if s.tree.len() > 1 || s.tree[me].is_blank() {
         return None;
     }
     let p = places[&me];
