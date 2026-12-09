@@ -5,6 +5,7 @@
 
 use rune::{Block, Key, KeyEvent, Mark, TextEdit};
 
+use crate::format;
 use crate::format::highlight;
 use crate::task;
 
@@ -152,6 +153,131 @@ fn inline(edit: &mut TextEdit, typed: &str, line: &str, start: usize, raw: &mut 
         return true;
     }
     false
+}
+
+// ---- tables ----
+
+/// Whether the caret is in a table row.
+pub fn in_table(edit: &TextEdit) -> bool {
+    row_at(edit, edit.line_of_byte(edit.focus))
+}
+
+fn row_at(edit: &TextEdit, line: usize) -> bool {
+    format::table_rows(&edit.paragraphs(), &edit.text).get(line).copied().unwrap_or(false)
+}
+
+/// Whether `line` is a table's header, the row that isn't marked and has the delimiter under it.
+fn header_at(edit: &TextEdit, line: usize) -> bool {
+    row_at(edit, line) && !edit.soft_breaks().contains(&(line as u32))
+}
+
+/// Enter in a table starts another row under the caret's, or on an empty row ends the table.
+pub fn table_enter(edit: &mut TextEdit) {
+    let mut line = edit.line_of_byte(edit.focus);
+    // Enter on the header adds below the delimiter row, which has to stay under it.
+    if header_at(edit, line) {
+        line += 1;
+    }
+    let range = edit.line_range(line);
+    if edit.text[range.clone()].trim().is_empty() {
+        let mut soft = edit.soft_breaks().to_vec();
+        soft.retain(|&l| l as usize != line);
+        edit.set_soft_breaks(soft);
+        edit.set_block(Block::Paragraph);
+        return;
+    }
+    edit.set_caret(range.end);
+    edit.insert("\n");
+    let mut soft = edit.soft_breaks().to_vec();
+    soft.push(line as u32 + 1);
+    soft.sort_unstable();
+    soft.dedup();
+    edit.set_soft_breaks(soft);
+    edit.set_block(Block::Code);
+}
+
+/// Tab moves to the next cell of a table, or back to the one before with Shift.
+pub fn table_tab(edit: &mut TextEdit, back: bool) {
+    let line = edit.line_of_byte(edit.focus);
+    let range = edit.line_range(line);
+    let starts = cell_starts(&edit.text[range.clone()]);
+    let at = edit.focus - range.start;
+    // None is before the first cell, where the caret is when it's in a row's lead-in.
+    let cur = starts.iter().rposition(|&s| s <= at);
+    let to = if back {
+        match cur {
+            Some(k) if k > 0 => Some((line, starts[k - 1])),
+            _ => (line > 0 && row_at(edit, line - 1)).then(|| last_cell(edit, line - 1)).flatten(),
+        }
+    } else {
+        let within = match cur {
+            None => starts.first(),
+            Some(k) => starts.get(k + 1),
+        };
+        within.map(|&s| (line, s)).or_else(|| (row_at(edit, line + 1)).then(|| first_cell(edit, line + 1)).flatten())
+    };
+    if let Some((line, s)) = to {
+        let start = edit.line_range(line).start;
+        edit.set_caret(start + s);
+    }
+}
+
+fn first_cell(edit: &TextEdit, line: usize) -> Option<(usize, usize)> {
+    cell_starts(&edit.text[edit.line_range(line)]).first().map(|&s| (line, s))
+}
+
+fn last_cell(edit: &TextEdit, line: usize) -> Option<(usize, usize)> {
+    cell_starts(&edit.text[edit.line_range(line)]).last().map(|&s| (line, s))
+}
+
+/// Where each cell of a row starts, as an offset into it.
+fn cell_starts(row: &str) -> Vec<usize> {
+    let after = |p: usize| if row[p..].starts_with(' ') { p + 1 } else { p };
+    let lead = row.len() - row.trim_start().len();
+    let mut at = lead;
+    let mut starts = Vec::new();
+    if row[at..].starts_with('|') {
+        at += 1;
+        starts.push(after(at));
+    } else {
+        starts.push(lead);
+    }
+    while let Some(n) = row[at..].find('|') {
+        at += n + 1;
+        starts.push(after(at));
+    }
+    starts.retain(|&s| s < row.len());
+    starts
+}
+
+/// A table of two columns, with its header under the caret's line, which is left empty or moved
+/// down, and the caret in the first cell.
+pub fn insert_table(edit: &mut TextEdit) {
+    if edit.active_block() == Block::Code && !in_table(edit) {
+        return;
+    }
+    let rows = ["|  |  |", "| --- | --- |", "|  |  |"];
+    let line = edit.line_of_byte(edit.focus);
+    if !edit.text[edit.line_range(line)].trim().is_empty() {
+        let end = edit.line_range(line).end;
+        edit.set_caret(end);
+        edit.insert("\n");
+    }
+    let first = edit.line_of_byte(edit.focus);
+    let at = edit.line_range(first).start;
+    edit.set_caret(at);
+    edit.insert(&rows.join("\n"));
+    let mut soft = edit.soft_breaks().to_vec();
+    soft.extend((1..rows.len() as u32).map(|k| first as u32 + k));
+    soft.sort_unstable();
+    soft.dedup();
+    edit.set_soft_breaks(soft);
+    for k in 0..rows.len() {
+        let start = edit.line_range(first + k).start;
+        edit.set_caret(start);
+        edit.set_block(Block::Code);
+    }
+    edit.set_caret(edit.line_range(first).start + 2);
 }
 
 #[cfg(test)]

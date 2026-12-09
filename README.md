@@ -51,6 +51,8 @@ Right-click the writing, or use Ctrl+K, to export the page as a PDF or as an HTM
 | Ctrl+Enter on an empty thought | Step back out |
 | - or 1. and a space | A list. Tab at the start of an item nests it |
 | [ ] and a space | A box to tick, in a list or a thought. Click it to tick it |
+| Enter in a table | Another row. On an empty row, out of the table |
+| Tab in a table | The next cell. Shift+Tab goes back |
 | Arrow keys | Move through the page |
 | Alt+arrow | Go from thought to thought |
 | Shift+Tab | Back to what this came from |
@@ -87,6 +89,8 @@ Pages keep their earlier versions, in a hidden `.history` folder in the vault. A
 Whorl looks at the folder every couple of seconds, so a file changed by sync or another editor shows up without a restart. A page with nothing unsaved is read again, and the caret stays where it was. If you have writing there that isn't saved, Whorl asks which version to keep. The other one is saved as a note in `Notes`, so nothing is lost. A page deleted outside stays on screen until you write again.
 
 Type `[[` and a title to link to a note or a day, and a page lists what links to it at the foot of its entry. Ctrl+K has “Turn this thought into a note”, which moves a thought and what it led to into a note of its own, indented under the page it came from.
+
+Ctrl+K also inserts a table or a footnote. Tables, footnotes and `$maths$` are drawn as they read when the caret is elsewhere, and written as they're typed when it isn't: see [FORMAT.md](FORMAT.md).
 
 Search ignores case, accents and curly quotes, and forgives a typo when nothing else matches. Put quotes round words to find exactly those. It remembers what you chose for a search, for three weeks, in Whorl's own settings.
 

@@ -29,8 +29,8 @@ pub fn program(init: fn() -> App) -> rune::App<App> {
         min_size: Some((380.0, 420.0)),
         fonts: view::FONTS,
         families: ("Geist", "Geist Mono"),
+        setup: Some(app::setup),
         poll: Some(app::poll),
-        setup: Some(|s, waker| s.pictures = rune::ImageCache::new(waker)),
         ..rune::AppSpec::new("Whorl", (1360.0, 860.0), init, view::view)
     };
     rune::set_app_icon(include_bytes!("../assets/icon-256.png").to_vec()).ok();

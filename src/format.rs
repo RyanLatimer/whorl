@@ -4,7 +4,10 @@
 //! Reading never fails: anything that isn't understood is kept as plain text. The strand parts
 //! read files from before thoughts were nested lists.
 
-use rune::{Block, Mark, MarkRange, TextEdit};
+use std::collections::HashMap;
+use std::ops::Range;
+
+use rune::{Block, Mark, MarkRange, ParagraphInfo, TextEdit};
 
 use crate::task;
 
@@ -309,6 +312,19 @@ fn parse_lines(lines: &[&str], thought: bool) -> TextEdit {
             open = false;
             continue;
         }
+        // A table's rows are kept as they're written, each one a code line marked as a row.
+        if let Some(n) = table_len(&lines[i - 1..]) {
+            open = false;
+            // The header isn't marked, as the first line of a block can't be: the delimiter row is.
+            for (k, row) in lines[i - 1..i - 1 + n].iter().enumerate() {
+                if k > 0 {
+                    b.soft.push(b.blocks.len() as u32);
+                }
+                b.line(Block::Code, None, row, false);
+            }
+            i += n - 1;
+            continue;
+        }
         if matches!(line.trim_end(), "---" | "***" | "___") {
             b.line(Block::Rule, None, "", false);
             open = false;
@@ -373,6 +389,98 @@ fn break_at_end<'a>(line: &'a str, next: Option<&&str>) -> (&'a str, bool) {
     (if broken { &line[..line.len() - 1] } else { line }, broken)
 }
 
+/// How many of `lines` make a GFM table from the start: a header, a delimiter row with as many
+/// cells, and the rows under them up to a blank line.
+fn table_len(lines: &[&str]) -> Option<usize> {
+    let [head, delim, ..] = lines else { return None };
+    let plain = !head.starts_with(' ') && block_of(head).0 == Block::Paragraph;
+    if !plain || !head.contains('|') || !is_delimiter(delim) || cells(head).len() != cells(delim).len() {
+        return None;
+    }
+    Some(2 + lines[2..].iter().take_while(|l| l.contains('|') && !l.trim().is_empty()).count())
+}
+
+/// Which lines of a block are table rows. A row is a code line with a pipe in it that is marked as
+/// one, or that has a marked row under it, since a header can't carry the mark itself.
+pub fn table_rows(lines: &[ParagraphInfo], text: &str) -> Vec<bool> {
+    // A row just started by Enter is empty until it's typed in, and still belongs to the table.
+    let piped = |l: &ParagraphInfo| {
+        let line = &text[l.range.clone()];
+        l.block == Block::Code && (line.contains('|') || (l.soft_break && line.trim().is_empty()))
+    };
+    let marked = |i: usize| lines.get(i).is_some_and(|l| l.soft_break && piped(l));
+    (0..lines.len()).map(|i| piped(&lines[i]) && (marked(i) || marked(i + 1))).collect()
+}
+
+/// The cells of a table row: what lies between its pipes.
+fn cells(line: &str) -> Vec<&str> {
+    let t = line.trim();
+    let t = t.strip_prefix('|').unwrap_or(t);
+    let t = t.strip_suffix('|').unwrap_or(t);
+    t.split('|').collect()
+}
+
+/// `| --- | :-: |`: every cell is dashes, with optional colons for the alignment.
+fn is_delimiter(line: &str) -> bool {
+    line.contains('|')
+        && cells(line).iter().all(|c| {
+            let c = c.trim().trim_start_matches(':').trim_end_matches(':');
+            !c.is_empty() && c.bytes().all(|b| b == b'-')
+        })
+}
+
+/// The length of the maths `s` starts with, `$…$` or `$$…$$`, which must close on the same line.
+/// A price such as `$5 and $6` isn't maths: a closing `$` follows a space, or a digit.
+fn math_len(s: &str) -> Option<usize> {
+    let (open, close) = if s.starts_with("$$") { (2, "$$") } else { (1, "$") };
+    let body = &s[open..];
+    if body.is_empty() || body.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let mut from = 0;
+    while let Some(n) = body[from..].find(close) {
+        let at = from + n;
+        let before = &body[..at];
+        let after = &body[at + close.len()..];
+        if !before.is_empty() && !before.ends_with(char::is_whitespace) && !before.ends_with('\\') && !after.starts_with(|c: char| c.is_ascii_digit()) {
+            return Some(open + at + close.len());
+        }
+        from = at + close.len();
+    }
+    None
+}
+
+/// The length of the footnote label `[^name]` that `s` starts with.
+fn label_len(s: &str) -> Option<usize> {
+    let rest = s.strip_prefix("[^")?;
+    let end = rest.find(|c: char| c == ']' || c == '[' || c.is_whitespace())?;
+    // `[^a](b)` is a link to the reader, not a label.
+    let closed = end > 0 && rest[end..].starts_with(']') && !rest[end + 1..].starts_with('(');
+    closed.then_some(2 + end + 1)
+}
+
+/// The parts of a line that are kept as they're written: maths, and footnote labels.
+fn raw_spans(line: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < line.len() {
+        let rest = &line[i..];
+        let len = match rest.as_bytes()[0] {
+            b'$' => math_len(rest),
+            b'[' => label_len(rest),
+            _ => None,
+        };
+        match len {
+            Some(len) => {
+                out.push(i..i + len);
+                i += len;
+            }
+            None => i += rest.chars().next().map_or(1, char::len_utf8),
+        }
+    }
+    out
+}
+
 fn block_of(line: &str) -> (Block, &str) {
     let indent = line.len() - line.trim_start_matches(' ').len();
     let body = &line[indent..];
@@ -427,6 +535,9 @@ fn write_lines(edit: &TextEdit, entry: bool) -> String {
             None => 0,
         };
     }
+    // A table row is a code line marked as one, and any other code line is fenced.
+    let row = table_rows(&lines, &edit.text);
+    let fenced: Vec<bool> = lines.iter().zip(&row).map(|(l, &r)| l.block == Block::Code && !r).collect();
     let mut out = String::new();
     let mut numbers = [0u32; 4];
     let mut fence = String::new();
@@ -436,7 +547,7 @@ fn write_lines(edit: &TextEdit, entry: bool) -> String {
         let soft = line.soft_break && line.block != Block::Code;
         if let Some(prev) = prev {
             let intro = entry && prev.block == Block::Paragraph && !edit.text[prev.range.clone()].trim().is_empty();
-            let tight = (line.block.is_list() && (prev.block.is_list() || intro)) || (line.block == Block::Code && prev.block == Block::Code);
+            let tight = (line.block.is_list() && (prev.block.is_list() || intro)) || (fenced[i] && fenced[i - 1]) || (row[i] && row[i - 1]);
             out.push_str(if soft { "\\\n" } else if tight { "\n" } else { "\n\n" });
         }
         match line.block {
@@ -455,16 +566,20 @@ fn write_lines(edit: &TextEdit, entry: bool) -> String {
             continue;
         }
         match line.block {
+            Block::Code if row[i] => {
+                out.push_str(text);
+                continue;
+            }
             Block::Code => {
-                if prev.is_none_or(|p| p.block != Block::Code) {
-                    let run = lines[i..].iter().take_while(|l| l.block == Block::Code);
-                    let longest = run.map(|l| leading(&edit.text[l.range.clone()], '`')).max().unwrap_or(0);
+                if !(i > 0 && fenced[i - 1]) {
+                    let run = (i..lines.len()).take_while(|&j| fenced[j]);
+                    let longest = run.map(|j| leading(&edit.text[lines[j].range.clone()], '`')).max().unwrap_or(0);
                     fence = "`".repeat(longest.max(2) + 1);
                     out.push_str(&fence);
                     out.push('\n');
                 }
                 out.push_str(text);
-                if lines.get(i + 1).is_none_or(|n| n.block != Block::Code) {
+                if !fenced.get(i + 1).copied().unwrap_or(false) {
                     out.push('\n');
                     out.push_str(&fence);
                 }
@@ -513,6 +628,142 @@ fn write_lines(edit: &TextEdit, entry: bool) -> String {
     out
 }
 
+// ---- footnotes and the drawn page ----
+
+/// The footnotes of a page: each label's number, in the order its first reference comes, and the
+/// notes that have text.
+#[derive(Debug, Default, PartialEq)]
+pub struct Notes {
+    numbers: HashMap<String, usize>,
+    /// The notes with a definition, in number order.
+    pub list: Vec<Note>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Note {
+    pub number: usize,
+    /// The note's text as Markdown, without its label.
+    pub source: String,
+}
+
+impl Notes {
+    /// The footnotes in `bodies`, which are the page's blocks in the order they're on it.
+    pub fn of<'a>(bodies: impl IntoIterator<Item = &'a TextEdit>) -> Notes {
+        let mut refs: Vec<String> = Vec::new();
+        let mut defs: HashMap<String, String> = HashMap::new();
+        let mut def_order: Vec<String> = Vec::new();
+        for body in bodies {
+            for p in body.paragraphs() {
+                let text = &body.text[p.range.clone()];
+                if p.block == Block::Code && !row_line(p.block, p.soft_break, text) {
+                    continue;
+                }
+                // A definition's own label isn't a reference, but what it says can be.
+                let mut skip = 0;
+                if let Some(len) = label_len(text).filter(|&n| text[n..].starts_with(": ")) {
+                    let label = &text[2..len - 1];
+                    if !defs.contains_key(label) {
+                        let start = p.range.start + len + 2;
+                        defs.insert(label.to_owned(), slice_source(body, start..p.range.end));
+                        def_order.push(label.to_owned());
+                    }
+                    skip = len + 2;
+                }
+                for r in raw_spans(&text[skip..]) {
+                    let span = &text[skip + r.start..skip + r.end];
+                    if span.starts_with("[^") && !refs.iter().any(|l| l.as_str() == &span[2..span.len() - 1]) {
+                        refs.push(span[2..span.len() - 1].to_owned());
+                    }
+                }
+            }
+        }
+        let mut numbers: HashMap<String, usize> = HashMap::new();
+        for label in refs.iter().chain(&def_order) {
+            if !numbers.contains_key(label) {
+                numbers.insert(label.clone(), numbers.len() + 1);
+            }
+        }
+        let mut list: Vec<Note> = numbers
+            .iter()
+            .filter_map(|(label, &number)| defs.get(label).map(|source| Note { number, source: source.clone() }))
+            .collect();
+        list.sort_by_key(|n| n.number);
+        Notes { numbers, list }
+    }
+
+    /// The number a footnote's label is shown with.
+    pub fn number(&self, label: &str) -> Option<usize> {
+        self.numbers.get(label).copied()
+    }
+}
+
+/// The Markdown of a span of a block's text.
+fn slice_source(body: &TextEdit, range: Range<usize>) -> String {
+    write_body(&crate::tree::slice(body, range))
+}
+
+/// A table row, which is a code line marked as one.
+fn row_line(block: Block, soft: bool, text: &str) -> bool {
+    block == Block::Code && soft && text.contains('|')
+}
+
+/// Whether a block has what the page draws rather than shows as typed: a table, maths or a
+/// footnote.
+pub fn is_rich(edit: &TextEdit) -> bool {
+    edit.paragraphs().iter().any(|p| {
+        let text = &edit.text[p.range.clone()];
+        if p.block == Block::Code { row_line(p.block, p.soft_break, text) } else { !raw_spans(text).is_empty() }
+    })
+}
+
+/// The block as Markdown for the page to draw. Its footnote labels become their numbers, and its
+/// definitions are left out, as they're drawn at the foot of the page.
+pub fn read_source(edit: &TextEdit, notes: &Notes) -> String {
+    let mut out = String::new();
+    let mut fence: Option<usize> = None;
+    for line in write_body(edit).lines() {
+        let inside = fence.is_some();
+        fence = match fence {
+            Some(open) => (!closes_fence(line, open)).then_some(open),
+            None => fence_len(line),
+        };
+        if inside || fence.is_some() {
+            out.push_str(line);
+        } else if label_len(line).is_some_and(|n| line[n..].starts_with(": ")) || (line.trim().is_empty() && (out.is_empty() || out.ends_with("\n\n"))) {
+            // A definition goes, and the space above it with it.
+            continue;
+        } else {
+            out.push_str(&superscripts(line, notes));
+        }
+        out.push('\n');
+    }
+    out.trim_end().to_owned()
+}
+
+/// `line` with each footnote label in it written as its number, raised.
+fn superscripts(line: &str, notes: &Notes) -> String {
+    const RAISED: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
+    let mut out = String::new();
+    let mut i = 0;
+    while i < line.len() {
+        let rest = &line[i..];
+        if rest.starts_with('$') && let Some(n) = math_len(rest) {
+            out.push_str(&rest[..n]);
+            i += n;
+        } else if let Some(n) = label_len(rest)
+            && let Some(number) = notes.number(&rest[2..n - 1])
+        {
+            out.extend(number.to_string().chars().map(|c| RAISED[c as usize - '0' as usize]));
+            i += n;
+        } else {
+            let c = rest.chars().next().expect("a character");
+            out.push(c);
+            i += c.len_utf8();
+        }
+    }
+    out
+}
+
 // ---- inline ----
 
 const ESCAPED: &[char] = &['\\', '*', '_', '`', '~', '[', ']', '<'];
@@ -533,8 +784,8 @@ fn write_line(edit: &TextEdit, range: std::ops::Range<usize>, boxed: bool, out: 
                     out.push(' ');
                 }
             }
-            Some(done) => escape(task::text(done), false, "", 0, &[], out),
-            None => escape(&edit.text[pill.clone()], false, "", 0, &[], out),
+            Some(done) => escape(task::text(done), 0, false, "", &[], &[], false, out),
+            None => escape(&edit.text[pill.clone()], 0, false, "", &[], &[], false, out),
         }
         at = pill.end;
     }
@@ -556,6 +807,17 @@ fn parse_inline(md: &str, text: &mut String, marks: &mut Vec<MarkRange>) {
         if c == '\\' && let Some(next) = rest[1..].chars().next() && next.is_ascii_punctuation() {
             text.push(next);
             rest = &rest[2..];
+            continue;
+        }
+        // Maths and footnote labels are kept as typed, so nothing inside them is read as markup.
+        let kept = match c {
+            '$' => math_len(rest),
+            '[' => label_len(rest),
+            _ => None,
+        };
+        if let Some(len) = kept {
+            text.push_str(&rest[..len]);
+            rest = &rest[len..];
             continue;
         }
         if let Some((len, inner, mark)) = span_at(rest) {
@@ -734,6 +996,19 @@ fn write_inline(edit: &TextEdit, range: std::ops::Range<usize>, start: bool, out
     let mut cuts: Vec<usize> = marks.iter().flat_map(|m| [m.0, m.1]).chain([range.start, range.end]).collect();
     cuts.sort_unstable();
     cuts.dedup();
+    // Maths and labels are written as typed only when no formatting starts or ends inside them,
+    // since the reader sees the markup and would otherwise find a different span.
+    let raw: Vec<Range<usize>> = raw_spans(&text[range.clone()])
+        .into_iter()
+        .map(|r| r.start + range.start..r.end + range.start)
+        .filter(|r| !cuts.iter().any(|&c| r.start < c && c < r.end))
+        .collect();
+    // A dollar sign that could open or close maths is escaped unless it's kept. Formatting written
+    // beside one can change where it pairs, so it's escaped too when a mark starts or ends by it.
+    let dollars: Vec<usize> = text[range.clone()].match_indices('$').map(|(i, _)| range.start + i).collect();
+    let maths = dollars.iter().any(|&p| math_len(&text[p..range.end]).is_some());
+    let marked = dollars.iter().any(|p| marks.iter().any(|m| m.0 == *p || m.1 == *p || m.0 == p + 1 || m.1 == p + 1));
+    let escape_dollars = dollars.len() >= 2 && (maths || marked);
 
     // Pieces of one formatting each, with the space at their edges split off.
     let mut pieces: Vec<(usize, usize)> = Vec::new();
@@ -788,7 +1063,7 @@ fn write_inline(edit: &TextEdit, range: std::ops::Range<usize>, start: bool, out
             let pad = if longest > 0 { " " } else { "" };
             out.push_str(&format!("{ticks}{pad}{piece}{pad}{ticks}"));
         } else {
-            escape(piece, start && out.len() == line_start, text, at, &edges, out);
+            escape(piece, at, start && out.len() == line_start, text, &edges, &raw, escape_dollars, out);
         }
     }
     for mark in open.drain(..).rev() {
@@ -810,8 +1085,9 @@ fn close_mark(mark: &Mark, out: &mut String) {
 }
 
 /// `s`, which is `text` from byte `at`, escaped. An `=` is escaped when it's beside another, or
-/// beside where a highlight starts or ends, so it can't be read as one of its fences.
-fn escape(s: &str, line_start: bool, text: &str, at: usize, edges: &[usize], out: &mut String) {
+/// beside where a highlight starts or ends, so it can't be read as one of its fences. Maths and
+/// footnote labels are written as they are.
+fn escape(s: &str, at: usize, line_start: bool, text: &str, edges: &[usize], raw: &[Range<usize>], escape_dollars: bool, out: &mut String) {
     // Words that would read as a heading, quote, list or rule at the start of a line.
     let mut skip = 0;
     if line_start {
@@ -835,7 +1111,13 @@ fn escape(s: &str, line_start: bool, text: &str, at: usize, edges: &[usize], out
         let p = at + skip + i;
         let eq = |q: usize| text.as_bytes().get(q) == Some(&b'=');
         let beside = c == '=' && (p > 0 && eq(p - 1) || eq(p + 1) || edges.contains(&p) || edges.contains(&(p + 1)));
-        if (ESCAPED.contains(&c) && !in_word) || beside {
+        // Maths and footnote labels are written as they are.
+        let kept = raw.iter().any(|r| r.contains(&p));
+        if c == '$' {
+            if escape_dollars && !kept {
+                out.push('\\');
+            }
+        } else if (ESCAPED.contains(&c) && !in_word && !kept) || beside {
             out.push('\\');
         }
         out.push(c);

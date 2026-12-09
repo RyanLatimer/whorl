@@ -28,6 +28,8 @@ A `[[wikilink]]` is written as it looks: `[[Note title]]`, or `[[2026-12-07]]` f
 
 A note made from a thought starts with a paragraph `Came from [[2026-12-07]].` (or the title of the note it came from), with what the thought led to under it. The sidebar shows the note indented under that page.
 
+A table is a GitHub-style pipe table: a header row, a `| --- |` row, then the rows, with no blank line between them. Its rows are kept as they're written and drawn as a grid away from the caret. A footnote is `[^name]` where it's referred to, and `[^name]: text` on a paragraph of its own, which is drawn at the foot of the page. Maths is `$inline$` or `$$display$$` TeX, kept as written, with `$` closing on the same line and not before a digit, so prices stay text.
+
 When Whorl saves a page it rewrites the whole file in this style. The language after a code fence isn't kept.
 
 A picture is `![](Attachments/2026-12-09-143210.png)` on a line of its own, in the entry or in a thought. Its alt text goes between the brackets, and is empty unless someone writes it. The pictures are in `Attachments`, a folder at the top of the vault, and the path is from the page's own folder: `../Attachments/…` for a note in `Notes`. Pictures are PNG, JPEG, GIF or WebP. A picture that's moved to a folder with its page still shows, and its link is put right the next time the page is saved. Nothing in the journal lists `Attachments`, because it holds no pages.

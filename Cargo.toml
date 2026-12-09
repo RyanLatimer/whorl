@@ -19,6 +19,8 @@ getrandom = "0.4"
 jiff = "1"
 minisign-verify = "0.3.0"
 rune = { git = "https://github.com/anomalyco/rune", rev = "50511c7279a7ce58bd5b6e2b58e57f63f6f06b84", default-features = false, features = ["native-file-dialog", "accessibility", "dbus", "hunspell", "metal-backend", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "x11"] }
+# Tables and TeX maths, drawn from Markdown. The editor keeps what's typed; the page draws it.
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "50511c7279a7ce58bd5b6e2b58e57f63f6f06b84", default-features = false, features = ["markdown", "math"] }
 sha2 = "0.11.3"
 zeroize = "1"
 unicode-normalization = "0.1.26"
