@@ -1,9 +1,10 @@
 //! Tables, footnotes and maths: how they're read and written, and how the editor treats them.
 
-use std::path::PathBuf;
+mod shot;
 
-use rune::{Env, Key, KeyEvent, Mods, Runtime, prefs::Prefs};
-use whorl::app::{App, Command, Page};
+use shot::Shot as Window;
+
+use whorl::app::Command;
 use whorl::format::{self, Notes, parse, read_source, write_body};
 use whorl::journal::today;
 
@@ -123,59 +124,8 @@ fn write_body_of(strands: &[format::Strand]) -> String {
 // ---- the editor ----
 
 /// The app driven the way a person drives it, as in `tests/app.rs`.
-struct Window {
-    rt: Runtime<App>,
-    folder: PathBuf,
-}
-
-impl Drop for Window {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.folder);
-    }
-}
 
 impl Window {
-    fn new(name: &str, source: &str) -> Window {
-        let folder = std::env::temp_dir().join(format!("whorl-blocks-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join(format!("{}.whorl", today())), source).unwrap();
-        let app = whorl::program(|| App::new(Prefs::memory(), PathBuf::from("/nowhere")));
-        let mut rt = app.headless_runtime((1400.0, 860.0), Env::new(true, 1.0));
-        rt.frame(0.0);
-        let f = folder.clone();
-        rt.update(move |s, tx| {
-            *s = App::new(Prefs::memory(), f);
-            s.page = Page::File("/nowhere/else".into());
-            s.go(Page::Day(today()), tx);
-        });
-        let mut w = Window { rt, folder };
-        w.settle();
-        w
-    }
-
-    fn settle(&mut self) {
-        for _ in 0..60 {
-            self.rt.frame(1.0 / 60.0);
-        }
-    }
-
-    fn press(&mut self, key: Key) {
-        self.rt.key(KeyEvent { key, mods: Mods::default() });
-        self.rt.frame(1.0 / 60.0);
-        self.rt.frame(1.0 / 60.0);
-    }
-
-    /// Types, with `\n` for Enter and `\t` for Tab.
-    fn write(&mut self, words: &str) {
-        for c in words.chars() {
-            self.press(match c {
-                '\n' => Key::Enter,
-                '\t' => Key::Tab,
-                c => Key::Text(c.into()),
-            });
-        }
-    }
 
     fn run(&mut self, c: Command) {
         self.rt.update(move |s, tx| s.run(c, tx));
@@ -193,7 +143,7 @@ impl Window {
 
 #[test]
 fn enter_in_a_table_starts_a_row_and_an_empty_row_ends_it() {
-    let mut w = Window::new("enter", "Rows:\n\n| a | b |\n| - | - |\n");
+    let mut w = Window::day("enter", "Rows:\n\n| a | b |\n| - | - |\n");
     w.rt.update(|s, tx| {
         // The table is the second paragraph; the last is the empty one that carries on below it.
         let table = s.tree.paragraphs()[1];
@@ -207,7 +157,7 @@ fn enter_in_a_table_starts_a_row_and_an_empty_row_ends_it() {
 
 #[test]
 fn tab_moves_from_cell_to_cell() {
-    let mut w = Window::new("tab", "| a | b |\n| - | - |\n");
+    let mut w = Window::day("tab", "| a | b |\n| - | - |\n");
     w.rt.update(|s, tx| {
         let first = s.tree.paragraphs()[0];
         s.focus(first, Some(0), tx);
@@ -219,7 +169,7 @@ fn tab_moves_from_cell_to_cell() {
 
 #[test]
 fn a_footnote_is_inserted_from_the_palette_with_its_note_at_the_foot() {
-    let mut w = Window::new("footnote", "Some words.");
+    let mut w = Window::day("footnote", "Some words.");
     w.rt.update(|s, tx| {
         let first = s.tree.paragraphs()[0];
         s.focus(first, Some(usize::MAX), tx);
@@ -232,7 +182,7 @@ fn a_footnote_is_inserted_from_the_palette_with_its_note_at_the_foot() {
 
 #[test]
 fn a_table_is_inserted_from_the_palette_with_the_caret_in_its_first_cell() {
-    let mut w = Window::new("table", "Some words.");
+    let mut w = Window::day("table", "Some words.");
     w.run(Command::Table);
     w.write("Name");
     assert_eq!(w.saved(), "Some words.\n\n| Name |  |\n| --- | --- |\n|  |  |\n");

@@ -1,103 +1,19 @@
 //! Links between pages, and thoughts turned into notes: the app driven as a person drives it.
 
-use std::path::{Path, PathBuf};
+mod shot;
 
-use rune::{Env, Key, KeyEvent, Mods, Runtime, prefs::Prefs};
-use whorl::app::{App, Command, Page};
+use shot::Shot as Window;
+use shot::read;
+
+use std::path::PathBuf;
+
+use rune::Key;
+use whorl::app::{Command, Page};
 use whorl::format::WIKI;
 use whorl::journal::{Journal, today};
 use whorl::tree::Tree;
 
-struct Window {
-    rt: Runtime<App>,
-    folder: PathBuf,
-}
-
-impl Drop for Window {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.folder);
-    }
-}
-
 impl Window {
-    /// A journal with `source` as today and `files` beside it, relative to the vault.
-    fn new(name: &str, source: &str, files: &[(&str, &str)]) -> Window {
-        let folder = std::env::temp_dir().join(format!("whorl-links-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
-        std::fs::create_dir_all(&folder).unwrap();
-        if !source.is_empty() {
-            std::fs::write(folder.join(format!("{}.whorl", today())), source).unwrap();
-        }
-        for (path, text) in files {
-            let path = folder.join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, text).unwrap();
-        }
-        let app = whorl::program(|| App::new(Prefs::memory(), PathBuf::from("/nowhere")));
-        let mut rt = app.headless_runtime((1400.0, 860.0), Env::new(true, 1.0));
-        rt.frame(0.0);
-        let f = folder.clone();
-        rt.update(move |s, tx| {
-            *s = App::new(Prefs::memory(), f);
-            s.page = Page::File("/nowhere/else".into());
-            s.go(Page::Day(today()), tx);
-        });
-        let mut w = Window { rt, folder };
-        w.settle();
-        w
-    }
-
-    fn settle(&mut self) {
-        for _ in 0..60 {
-            self.rt.frame(1.0 / 60.0);
-        }
-    }
-
-    fn key(&mut self, key: Key, mods: Mods) {
-        self.rt.key(KeyEvent { key, mods });
-        self.rt.frame(1.0 / 60.0);
-        self.rt.frame(1.0 / 60.0);
-    }
-
-    fn press(&mut self, key: Key) {
-        self.key(key, Mods::default());
-    }
-
-    fn ctrl(&mut self, c: char) {
-        self.key(Key::Command(c), Mods { cmd: true, ctrl: true, ..Mods::default() });
-    }
-
-    /// Types, with `\n` for Enter, `\r` for Ctrl+Enter and `\t` for Tab.
-    fn write(&mut self, words: &str) {
-        for c in words.chars() {
-            if c == '\r' {
-                self.key(Key::Enter, Mods { cmd: true, ctrl: true, ..Mods::default() });
-                continue;
-            }
-            self.press(match c {
-                '\n' => Key::Enter,
-                '\t' => Key::Tab,
-                c => Key::Text(c.into()),
-            });
-        }
-    }
-
-    fn click(&mut self, key: &str) {
-        let (x, y) = self.rt.find(key).unwrap_or_else(|| panic!("nothing on the page is called {key}"));
-        self.rt.pointer_move(x, y);
-        self.rt.pointer_down(x, y);
-        self.rt.pointer_up(x, y);
-        self.settle();
-    }
-
-    fn go(&mut self, page: Page) {
-        self.rt.update(move |s, tx| s.go(page, tx));
-        self.settle();
-    }
-
-    fn file(&self) -> PathBuf {
-        self.folder.join(format!("{}.whorl", today()))
-    }
 
     fn note_file(&self, name: &str) -> PathBuf {
         self.folder.join("Notes").join(format!("{name}.whorl"))
@@ -107,10 +23,6 @@ impl Window {
         let t = &self.rt.state.tree;
         t.order().into_iter().find(|&id| t[id].body.text.starts_with(starts)).unwrap_or_else(|| panic!("no block starts with {starts}"))
     }
-}
-
-fn read(path: &Path) -> String {
-    std::fs::read_to_string(path).unwrap_or_default()
 }
 
 /// The text of each link in a block, as the editor marks them.
@@ -181,7 +93,7 @@ fn a_note_made_from_a_day_is_nested_under_it() {
 
 #[test]
 fn typing_double_brackets_offers_a_link_and_picking_one_makes_it() {
-    let mut w = Window::new("picker", "Ask about\n", &[("Notes/Bread.whorl", "# Bread\n\nFlour.\n")]);
+    let mut w = Window::day_files("picker", "Ask about\n", &[("Notes/Bread.whorl", "# Bread\n\nFlour.\n")]);
     w.rt.update(|s, tx| {
         let p = s.tree.paragraphs()[0];
         s.focus(p, Some(usize::MAX), tx);
@@ -202,7 +114,7 @@ fn typing_double_brackets_offers_a_link_and_picking_one_makes_it() {
 
 #[test]
 fn the_brackets_close_themselves_and_the_caret_sits_between_them() {
-    let mut w = Window::new("picker-close", "Ask about\n", &[("Notes/Bread.whorl", "# Bread\n\nFlour.\n")]);
+    let mut w = Window::day_files("picker-close", "Ask about\n", &[("Notes/Bread.whorl", "# Bread\n\nFlour.\n")]);
     w.rt.update(|s, tx| {
         let p = s.tree.paragraphs()[0];
         s.focus(p, Some(usize::MAX), tx);
@@ -226,7 +138,7 @@ fn the_brackets_close_themselves_and_the_caret_sits_between_them() {
 
 #[test]
 fn the_picker_steps_with_the_arrows_and_leaves_the_brackets_alone_on_escape() {
-    let mut w = Window::new("picker-keys", "Ask about\n", &[("Notes/Bread.whorl", "# Bread\n\nFlour.\n"), ("Notes/Butter.whorl", "# Butter\n\nSalt.\n")]);
+    let mut w = Window::day_files("picker-keys", "Ask about\n", &[("Notes/Bread.whorl", "# Bread\n\nFlour.\n"), ("Notes/Butter.whorl", "# Butter\n\nSalt.\n")]);
     w.rt.update(|s, tx| {
         let p = s.tree.paragraphs()[0];
         s.focus(p, Some(usize::MAX), tx);
@@ -250,7 +162,7 @@ fn the_picker_steps_with_the_arrows_and_leaves_the_brackets_alone_on_escape() {
 
 #[test]
 fn a_link_to_nothing_makes_a_note_when_followed() {
-    let mut w = Window::new("follow", "Went to [[Plum tart]].\n", &[]);
+    let mut w = Window::day_files("follow", "Went to [[Plum tart]].\n", &[]);
     w.rt.update(|s, tx| s.open_name("Plum tart", tx));
     w.settle();
     assert_eq!(w.rt.state.page, Page::Note(w.note_file("Plum tart")));
@@ -264,7 +176,7 @@ fn a_link_to_nothing_makes_a_note_when_followed() {
 
 #[test]
 fn a_page_lists_what_links_to_it_and_renaming_it_follows_them() {
-    let mut w = Window::new("backlinks", "Went to [[Bread]].\n", &[("Notes/Bread.whorl", "# Bread\n\nFlour, water.\n")]);
+    let mut w = Window::day_files("backlinks", "Went to [[Bread]].\n", &[("Notes/Bread.whorl", "# Bread\n\nFlour, water.\n")]);
     w.go(Page::Note(w.note_file("Bread")));
     assert!(w.rt.find("backlink-0").is_some(), "the day that links here is listed");
     assert!(w.rt.find("backlink-1").is_none());
@@ -282,7 +194,7 @@ fn a_page_lists_what_links_to_it_and_renaming_it_follows_them() {
 fn a_thought_becomes_a_note_that_links_back_and_sits_under_its_day() {
     let day = today();
     let source = "Walked to work the long way.\n\n- I stopped in winter, which was fair enough\n  - What else am I still not doing?\n- Twenty minutes is nothing.\n";
-    let mut w = Window::new("thought", source, &[]);
+    let mut w = Window::day_files("thought", source, &[]);
     let id = w.thought("I stopped");
     w.rt.update(move |s, tx| s.focus(id, Some(0), tx));
     w.settle();
@@ -308,7 +220,7 @@ fn a_thought_becomes_a_note_that_links_back_and_sits_under_its_day() {
 #[test]
 fn a_thought_with_a_second_paragraph_keeps_it_at_the_top_of_the_note() {
     let day = today();
-    let mut w = Window::new("paragraphs", "Morning.\n\n- Bread first\n\n  more about it\n", &[]);
+    let mut w = Window::day_files("paragraphs", "Morning.\n\n- Bread first\n\n  more about it\n", &[]);
     let id = w.thought("Bread first");
     w.rt.update(move |s, tx| s.focus(id, Some(0), tx));
     w.settle();

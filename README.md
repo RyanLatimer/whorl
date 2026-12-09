@@ -106,6 +106,6 @@ The files are Markdown: see [FORMAT.md](FORMAT.md).
 
 ## Working on it
 
-`cargo test` drives the real interface without a window. `WHORL_DIR` points it at another folder, and `WHORL_PREFS` at other settings. The Build workflow makes the downloads. `tools/publish.sh` signs them and puts them on the website, which is what sends out an update. The sketches that led here are in `ideas`.
+`cargo test` drives the real interface without a window. `WHORL_DIR` points it at another folder, and `WHORL_PREFS` at other settings. The Build workflow makes the downloads. `tools/publish.sh` signs them and puts them on the website, which is what sends out an update.
 
 Search is a port of [T3 Code](https://github.com/pingdotgg/t3code)'s, under the MIT License (`licences/t3code.txt`). Geist, Geist Mono and Geist Pixel are under the SIL Open Font License (`assets/fonts`).

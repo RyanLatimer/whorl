@@ -80,6 +80,16 @@ mod tests {
     }
 
     #[test]
+    fn a_line_that_is_only_a_box() {
+        assert!(is_box_only("[ ]"));
+        assert!(is_box_only("[x] "));
+        assert!(is_box_only("\u{2610}"));
+        assert!(!is_box_only("[ ] milk"));
+        assert!(!is_box_only("[ ]milk"));
+        assert!(!is_box_only("milk"));
+    }
+
+    #[test]
     fn numbers_go_on_past_the_ones_in_use() {
         assert_eq!(next([].into_iter()), 0);
         assert_eq!(next(["task-open-0", "task-done-4"].into_iter()), 5);

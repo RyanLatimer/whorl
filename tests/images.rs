@@ -1,77 +1,17 @@
 //! Pictures, driven as a person drives them: pasted or dropped in, kept in the vault, written as
 //! links that read back as the same pictures, and moved with keys like any other block.
 
-use std::path::PathBuf;
+mod shot;
 
-use rune::{ClipboardContent, ClipboardImage, Env, Key, KeyEvent, Mods, Runtime, prefs::Prefs};
-use whorl::app::{App, Page};
+use shot::Shot as Window;
+
+use rune::{ClipboardContent, ClipboardImage, Key};
+use whorl::app::Page;
 use whorl::format;
 use whorl::journal::today;
 use whorl::tree::Tree;
 
-struct Window {
-    rt: Runtime<App>,
-    folder: PathBuf,
-}
-
-impl Drop for Window {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.folder);
-    }
-}
-
 impl Window {
-    /// A vault with `source` as today's page, or no page at all when it's empty.
-    fn new(name: &str, source: &str) -> Window {
-        let folder = std::env::temp_dir().join(format!("whorl-images-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
-        std::fs::create_dir_all(&folder).unwrap();
-        if !source.is_empty() {
-            std::fs::write(folder.join(format!("{}.whorl", today())), source).unwrap();
-        }
-        let app = whorl::program(|| App::new(Prefs::memory(), PathBuf::from("/nowhere")));
-        let mut rt = app.headless_runtime((1400.0, 860.0), Env::new(true, 1.0));
-        rt.frame(0.0);
-        let f = folder.clone();
-        rt.update(move |s, tx| {
-            *s = App::new(Prefs::memory(), f);
-            s.page = Page::File("/nowhere/else".into());
-            s.go(Page::Day(today()), tx);
-        });
-        let mut w = Window { rt, folder };
-        w.settle();
-        w
-    }
-
-    fn settle(&mut self) {
-        for _ in 0..60 {
-            self.rt.frame(1.0 / 60.0);
-        }
-    }
-
-    fn key(&mut self, key: Key, mods: Mods) {
-        self.rt.key(KeyEvent { key, mods });
-        self.rt.frame(1.0 / 60.0);
-        self.rt.frame(1.0 / 60.0);
-    }
-
-    fn press(&mut self, key: Key) {
-        self.key(key, Mods::default());
-    }
-
-    /// Types, with `\n` for Enter.
-    fn write(&mut self, words: &str) {
-        for c in words.chars() {
-            self.press(match c {
-                '\n' => Key::Enter,
-                c => Key::Text(c.into()),
-            });
-        }
-    }
-
-    fn source(&self) -> String {
-        self.rt.state.tree.source()
-    }
 
     /// The pictures in the attachments folder, by name.
     fn kept(&self) -> Vec<String> {
@@ -136,7 +76,7 @@ fn a_link_that_is_not_a_picture_is_text() {
 
 #[test]
 fn a_pasted_picture_is_copied_into_the_vault_and_linked_after_the_block() {
-    let mut w = Window::new("paste", "");
+    let mut w = Window::day_folder("paste", "");
     w.write("Walked to work.");
     paste_picture(&mut w);
     let kept = w.kept();
@@ -151,7 +91,7 @@ fn a_pasted_picture_is_copied_into_the_vault_and_linked_after_the_block() {
 
 #[test]
 fn a_dropped_picture_file_is_copied_and_a_dropped_document_still_opens() {
-    let mut w = Window::new("drop", "Morning.\n");
+    let mut w = Window::day_folder("drop", "Morning.\n");
     let from = w.folder.join("IMG 0042.JPG");
     std::fs::write(&from, png(6, 4)).unwrap();
     w.rt.drop_files(vec![from.clone()], None);
@@ -171,7 +111,7 @@ fn a_dropped_picture_file_is_copied_and_a_dropped_document_still_opens() {
 
 #[test]
 fn keys_on_a_picture_move_around_it() {
-    let mut w = Window::new("keys", "");
+    let mut w = Window::day_folder("keys", "");
     w.write("Walked.");
     paste_picture(&mut w);
     let with_picture = w.source();
@@ -188,7 +128,7 @@ fn keys_on_a_picture_move_around_it() {
 
 #[test]
 fn a_picture_comes_back_on_a_reopened_page_and_is_still_there() {
-    let mut w = Window::new("reopen", "");
+    let mut w = Window::day_folder("reopen", "");
     w.write("Here.");
     paste_picture(&mut w);
     w.rt.update(|s, _| {
@@ -205,7 +145,7 @@ fn a_picture_comes_back_on_a_reopened_page_and_is_still_there() {
 
 #[test]
 fn a_picture_that_moved_with_its_note_is_found_and_relinked_on_save() {
-    let mut w = Window::new("moved", "");
+    let mut w = Window::day_folder("moved", "");
     std::fs::create_dir_all(w.folder.join("Attachments")).unwrap();
     std::fs::write(w.folder.join("Attachments/kettle.png"), png(4, 4)).unwrap();
     // The note is one folder down, so its link should say ../../, but says ../.

@@ -1,11 +1,16 @@
 //! The map: its layout and links on their own, and as a person finds it in the app.
 
+mod shot;
+
+use shot::Shot as Window;
+
 use std::path::PathBuf;
 
-use rune::{Env, Key, KeyEvent, Mods, Runtime, prefs::Prefs};
-use whorl::app::{App, Command, Go, Page};
+use rune::Key;
+use whorl::app::{Command, Go, Page};
 use whorl::journal::{Journal, today};
-use whorl::map::{self, Kind, Map, Scope, wikilinks};
+use whorl::format::wiki_titles;
+use whorl::map::{self, Kind, Map, Scope};
 use whorl::tree::Tree;
 
 const EXAMPLE: &str = include_str!("../examples/the-long-way.whorl");
@@ -14,10 +19,10 @@ const EXAMPLE: &str = include_str!("../examples/the-long-way.whorl");
 
 #[test]
 fn wikilinks_name_their_targets() {
-    assert_eq!(wikilinks("See [[Bakery]] and [[Walks|the walks]], [[Notes#Top]]."), ["Bakery", "Walks", "Notes"]);
+    assert_eq!(wiki_titles("See [[Bakery]] and [[Walks|the walks]], [[Notes#Top]]."), ["Bakery", "Walks", "Notes"]);
     // Empty ones and ones over a line break are not links.
-    assert_eq!(wikilinks("[[]] [[broken\nlink]] [[ Spaced ]]"), ["Spaced"]);
-    assert!(wikilinks("no links, [[only one bracket]").is_empty());
+    assert_eq!(wiki_titles("[[]] [[broken\nlink]] [[ Spaced ]]"), ["Spaced"]);
+    assert!(wiki_titles("no links, [[only one bracket]").is_empty());
 }
 
 #[test]
@@ -168,71 +173,7 @@ fn scratch(name: &str) -> PathBuf {
 
 // ---- as a person finds it ----
 
-struct Window {
-    rt: Runtime<App>,
-    folder: PathBuf,
-}
-
-impl Drop for Window {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.folder);
-    }
-}
-
 impl Window {
-    fn new(name: &str, source: &str) -> Window {
-        let folder = scratch(name);
-        std::fs::write(folder.join(format!("{}.whorl", today())), source).unwrap();
-        let app = whorl::program(|| App::new(Prefs::memory(), PathBuf::from("/nowhere")));
-        let mut rt = app.headless_runtime((1400.0, 860.0), Env::new(true, 1.0));
-        rt.frame(0.0);
-        let f = folder.clone();
-        rt.update(move |s, tx| {
-            *s = App::new(Prefs::memory(), f);
-            s.page = Page::File("/nowhere/else".into());
-            s.go(Page::Day(today()), tx);
-        });
-        let mut w = Window { rt, folder };
-        w.settle();
-        w
-    }
-
-    fn settle(&mut self) {
-        for _ in 0..60 {
-            self.rt.frame(1.0 / 60.0);
-        }
-    }
-
-    fn key(&mut self, key: Key, mods: Mods) {
-        self.rt.key(KeyEvent { key, mods });
-        self.rt.frame(1.0 / 60.0);
-        self.rt.frame(1.0 / 60.0);
-    }
-
-    fn press(&mut self, key: Key) {
-        self.key(key, Mods::default());
-    }
-
-    fn ctrl(&mut self, c: char) {
-        self.key(Key::Command(c), Mods { cmd: true, ctrl: true, ..Mods::default() });
-    }
-
-    fn write(&mut self, words: &str) {
-        for c in words.chars() {
-            self.press(match c {
-                '\n' => Key::Enter,
-                c => Key::Text(c.into()),
-            });
-        }
-    }
-
-    fn click(&mut self, key: &str) {
-        let (x, y) = self.rt.find(key).unwrap_or_else(|| panic!("nothing on the page is called {key}"));
-        self.rt.pointer_move(x, y);
-        self.rt.pointer_down(x, y);
-        self.rt.pointer_up(x, y);
-        self.settle();
-    }
 
     fn map(&self) -> &Map {
         self.rt.state.map.as_ref().expect("the map is open")
@@ -245,7 +186,7 @@ impl Window {
 
 #[test]
 fn the_map_opens_from_the_palette_and_escape_returns() {
-    let mut w = Window::new("palette", EXAMPLE);
+    let mut w = Window::day_folder("palette", EXAMPLE);
     w.ctrl('k');
     w.write("page map");
     let first = w.rt.state.palette.as_ref().unwrap().offers.first().map(|o| o.label.clone());
@@ -262,7 +203,7 @@ fn the_map_opens_from_the_palette_and_escape_returns() {
 
 #[test]
 fn pressing_a_thought_on_the_map_goes_to_it() {
-    let mut w = Window::new("goto", EXAMPLE);
+    let mut w = Window::day_folder("goto", EXAMPLE);
     w.rt.update(|s, tx| s.run(Command::Map, tx));
     w.settle();
     let n = w.node("Try it on purpose");
@@ -273,7 +214,7 @@ fn pressing_a_thought_on_the_map_goes_to_it() {
 
 #[test]
 fn the_map_takes_no_writing() {
-    let mut w = Window::new("still", EXAMPLE);
+    let mut w = Window::day_folder("still", EXAMPLE);
     w.rt.update(|s, tx| s.run(Command::Map, tx));
     w.settle();
     let before = w.rt.state.tree.source();
@@ -286,7 +227,7 @@ fn the_map_takes_no_writing() {
 
 #[test]
 fn the_vault_map_is_one_click_away() {
-    let mut w = Window::new("vault", EXAMPLE);
+    let mut w = Window::day_folder("vault", EXAMPLE);
     w.click("map");
     assert_eq!(w.map().scope, Scope::Page);
     w.click("map-scope-vault");

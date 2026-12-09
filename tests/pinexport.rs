@@ -1,10 +1,14 @@
 //! Pinned pages, and export and print, driven as a person drives them: real presses and keys,
 //! through layout, with no window.
 
+mod shot;
+
+use shot::Shot as Window;
+
 use std::path::{Path, PathBuf};
 
-use rune::{Env, Key, KeyEvent, Mods, Runtime, prefs::Prefs};
-use whorl::app::{App, Item, Page};
+use rune::Key;
+use whorl::app::{Item, Page};
 use whorl::export::{self, Format};
 use whorl::journal::today;
 use whorl::tree::Tree;
@@ -78,83 +82,7 @@ fn pdf_words(bytes: &[u8]) -> String {
     out
 }
 
-struct Window {
-    rt: Runtime<App>,
-    folder: PathBuf,
-}
-
-impl Drop for Window {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.folder);
-    }
-}
-
 impl Window {
-    /// A journal with `source` as today.
-    fn new(name: &str, source: &str) -> Window {
-        let folder = std::env::temp_dir().join(format!("whorl-pinexport-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join(format!("{}.whorl", today())), source).unwrap();
-        let app = whorl::program(|| App::new(Prefs::memory(), PathBuf::from("/nowhere")));
-        let mut rt = app.headless_runtime((1400.0, 860.0), Env::new(true, 1.0));
-        rt.frame(0.0);
-        let f = folder.clone();
-        rt.update(move |s, tx| {
-            *s = App::new(Prefs::memory(), f);
-            s.page = Page::File("/nowhere/else".into());
-            s.go(Page::Day(today()), tx);
-        });
-        let mut w = Window { rt, folder };
-        w.settle();
-        w
-    }
-
-    fn settle(&mut self) {
-        for _ in 0..60 {
-            self.rt.frame(1.0 / 60.0);
-        }
-    }
-
-    fn key(&mut self, key: Key, mods: Mods) {
-        self.rt.key(KeyEvent { key, mods });
-        self.rt.frame(1.0 / 60.0);
-        self.rt.frame(1.0 / 60.0);
-    }
-
-    fn press(&mut self, key: Key) {
-        self.key(key, Mods::default());
-    }
-
-    fn ctrl(&mut self, c: char) {
-        self.key(Key::Command(c), Mods { cmd: true, ctrl: true, ..Mods::default() });
-    }
-
-    /// Types, with `\n` for Enter.
-    fn write(&mut self, words: &str) {
-        for c in words.chars() {
-            self.press(match c {
-                '\n' => Key::Enter,
-                c => Key::Text(c.into()),
-            });
-        }
-    }
-
-    fn click(&mut self, key: &str) {
-        let (x, y) = self.rt.find(key).unwrap_or_else(|| panic!("nothing on the page is called {key}"));
-        self.rt.pointer_move(x, y);
-        self.rt.pointer_down(x, y);
-        self.rt.pointer_up(x, y);
-        self.settle();
-    }
-
-    fn right_click(&mut self, key: &str) {
-        let (x, y) = self.rt.find(key).unwrap_or_else(|| panic!("nothing on the page is called {key}"));
-        self.rt.pointer_move(x, y);
-        self.rt.secondary_down(x, y);
-        self.rt.secondary_up(x, y);
-        self.settle();
-    }
 
     /// Pick a line of the palette by typing its name.
     fn command(&mut self, name: &str) {
@@ -172,9 +100,6 @@ impl Window {
         self.folder.join("Notes").join(format!("{title}.whorl"))
     }
 
-    fn file(&self) -> PathBuf {
-        self.folder.join(format!("{}.whorl", today()))
-    }
 }
 
 /// The key of a row in the Pinned section, for the page at `rel` from the vault.
@@ -192,7 +117,7 @@ fn day_rel() -> String {
 
 #[test]
 fn pins_keep_their_order_and_belong_to_their_vault() {
-    let mut w = Window::new("pins", "Now.\n");
+    let mut w = Window::day_written("pins", "Now.\n");
     let soup = w.note("Soup");
     w.right_click(&format!("note-{}", soup.display()));
     w.click("menu-pin");
@@ -236,7 +161,7 @@ fn pins_keep_their_order_and_belong_to_their_vault() {
 
 #[test]
 fn a_pinned_note_follows_its_name_and_is_forgotten_when_deleted() {
-    let mut w = Window::new("pins-follow", "Now.\n");
+    let mut w = Window::day_written("pins-follow", "Now.\n");
     let bread = w.note("Bread");
     w.right_click(&format!("note-{}", bread.display()));
     w.click("menu-pin");
@@ -262,7 +187,7 @@ fn a_pinned_note_follows_its_name_and_is_forgotten_when_deleted() {
 
 #[test]
 fn a_note_moved_into_a_folder_stays_pinned() {
-    let mut w = Window::new("pins-folder", "Now.\n");
+    let mut w = Window::day_written("pins-folder", "Now.\n");
     let soup = w.note("Soup");
     w.right_click(&format!("note-{}", soup.display()));
     w.click("menu-pin");
@@ -279,7 +204,7 @@ fn a_note_moved_into_a_folder_stays_pinned() {
 #[test]
 fn the_writing_menu_exports_and_prints() {
     let source = "Walked to work the long way.\n\n- I stopped in winter, which was fair enough.\n  - What else am I still not doing?\n- Twenty minutes is nothing.\n";
-    let mut w = Window::new("export", source);
+    let mut w = Window::day_written("export", source);
     // A right-click on the day's name opens the menu for the writing.
     w.right_click("title");
     assert!(w.rt.find("menu-export-pdf").is_some() && w.rt.find("menu-export-html").is_some() && w.rt.find("menu-print").is_some());
@@ -322,7 +247,7 @@ fn the_writing_menu_exports_and_prints() {
 
 #[test]
 fn a_blank_page_has_nothing_to_export() {
-    let mut w = Window::new("blank-export", "");
+    let mut w = Window::day_written("blank-export", "");
     w.right_click("title");
     assert!(w.rt.find("menu-export-pdf").is_none() && w.rt.find("menu-print").is_none());
     w.press(Key::Escape);
@@ -386,7 +311,7 @@ fn a_pdf_of_nothing_is_still_a_page() {
 #[test]
 fn an_export_is_a_file_in_the_folder_it_was_given() {
     // Nothing about the page is written back when it's exported.
-    let mut w = Window::new("export-untouched", "Kept as it was.\n");
+    let mut w = Window::day_written("export-untouched", "Kept as it was.\n");
     let before = std::fs::read_to_string(w.file()).unwrap();
     let pdf: PathBuf = w.folder.join("copy.pdf");
     w.right_click("title");

@@ -1,11 +1,15 @@
 //! Statistics: the numbers about the writing, and the panel that shows them.
 
+mod shot;
+
+use shot::Shot as Window;
+
 use std::path::PathBuf;
 
 use jiff::ToSpan;
 use jiff::civil::{Date, Weekday};
-use rune::{Env, Key, KeyEvent, Mods, Runtime, prefs::Prefs};
-use whorl::app::{App, Page};
+use rune::Key;
+use whorl::app::Page;
 use whorl::journal::{Journal, today};
 use whorl::stats::{self, Totals};
 
@@ -112,78 +116,49 @@ fn a_year_totals_only_its_own_days() {
     let _ = std::fs::remove_dir_all(folder);
 }
 
+#[test]
+fn streaks_run_across_the_year_and_the_leap_day() {
+    let days = [
+        (date(2025, 12, 30), "a"),
+        (date(2025, 12, 31), "b"),
+        (date(2026, 1, 1), "c"),
+        (date(2026, 1, 2), "d"),
+        (date(2028, 2, 28), "e"),
+        (date(2028, 2, 29), "f"),
+        (date(2028, 3, 1), "g"),
+    ];
+    let folder = vault("streaks-year", &days);
+    let j = Journal::open(folder.clone());
+    assert_eq!((Totals::of(&j, date(2026, 1, 2)).current, Totals::of(&j, date(2026, 1, 2)).longest), (4, 4));
+    assert_eq!((Totals::of(&j, date(2028, 3, 1)).current, Totals::of(&j, date(2028, 3, 1)).longest), (3, 4));
+    // An empty journal has no streak, no first day and nothing to show.
+    let bare = Journal::open(vault("streaks-empty", &[]));
+    let t = Totals::of(&bare, date(2026, 1, 2));
+    assert_eq!((t.words, t.days, t.first, t.current, t.longest), (0, 0, None, 0, 0));
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn shades_thousands_and_the_year_at_their_edges() {
+    let (w199, w200) = (words(199), words(200));
+    let folder = vault("shade-edges", &[(date(2026, 1, 1), w199.as_str()), (date(2026, 1, 2), w200.as_str())]);
+    let j = Journal::open(folder.clone());
+    use whorl::stats::{shade, thousands, weeks, year_totals};
+    assert_eq!(shade(None), 0);
+    assert_eq!(shade(j.days.get(&date(2026, 1, 1))), 1);
+    assert_eq!(shade(j.days.get(&date(2026, 1, 2))), 2);
+    assert_eq!(year_totals(&j, 2026), (2, 399));
+    assert_eq!(year_totals(&j, 1999), (0, 0));
+    assert_eq!((thousands(0), thousands(999), thousands(1000), thousands(1234567)), ("0".into(), "999".into(), "1,000".into(), "1,234,567".into()));
+    let w = weeks(2026);
+    assert!(w.iter().all(|week| week.len() == 7 && week[0].weekday() == Weekday::Monday && week[6].weekday() == Weekday::Sunday));
+    assert!(w[0].contains(&date(2026, 1, 1)) && w.last().unwrap().contains(&date(2026, 12, 31)));
+    let _ = std::fs::remove_dir_all(folder);
+}
+
 // ---- the panel, headless ----
 
-struct Window {
-    rt: Runtime<App>,
-    folder: PathBuf,
-}
-
-impl Drop for Window {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.folder);
-    }
-}
-
 impl Window {
-    /// A journal with `days` written, opened on today.
-    fn new(name: &str, days: &[(Date, String)]) -> Window {
-        let folder = std::env::temp_dir().join(format!("whorl-stats-{}-ui-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
-        std::fs::create_dir_all(&folder).unwrap();
-        for (d, text) in days {
-            std::fs::write(folder.join(format!("{d}.whorl")), text).unwrap();
-        }
-        let app = whorl::program(|| App::new(Prefs::memory(), PathBuf::from("/nowhere")));
-        let mut rt = app.headless_runtime((1400.0, 860.0), Env::new(true, 1.0));
-        rt.frame(0.0);
-        let f = folder.clone();
-        rt.update(move |s, tx| {
-            *s = App::new(Prefs::memory(), f);
-            s.page = Page::File("/nowhere/else".into());
-            s.go(Page::Day(today()), tx);
-        });
-        let mut w = Window { rt, folder };
-        w.settle();
-        w
-    }
-
-    fn settle(&mut self) {
-        for _ in 0..60 {
-            self.rt.frame(1.0 / 60.0);
-        }
-    }
-
-    fn key(&mut self, key: Key, mods: Mods) {
-        self.rt.key(KeyEvent { key, mods });
-        self.rt.frame(1.0 / 60.0);
-        self.rt.frame(1.0 / 60.0);
-    }
-
-    fn press(&mut self, key: Key) {
-        self.key(key, Mods::default());
-    }
-
-    fn ctrl(&mut self, c: char) {
-        self.key(Key::Command(c), Mods { cmd: true, ctrl: true, ..Mods::default() });
-    }
-
-    fn write(&mut self, words: &str) {
-        for c in words.chars() {
-            self.press(match c {
-                '\n' => Key::Enter,
-                c => Key::Text(c.into()),
-            });
-        }
-    }
-
-    fn click(&mut self, key: &str) {
-        let (x, y) = self.rt.find(key).unwrap_or_else(|| panic!("nothing on the page is called {key}"));
-        self.rt.pointer_move(x, y);
-        self.rt.pointer_down(x, y);
-        self.rt.pointer_up(x, y);
-        self.settle();
-    }
 
     fn text(&self) -> String {
         self.rt.state.tree.source()
@@ -195,7 +170,7 @@ fn the_panel_opens_from_search_and_a_day_opens_from_its_square() {
     let today = today();
     let before = today.checked_sub(3.days()).unwrap();
     let before = if before.year() == today.year() { before } else { today };
-    let mut w = Window::new("open", &[(before, "Then.\n".into()), (today, "Now.\n".into())]);
+    let mut w = Window::days("open", &[(before, "Then.\n".into()), (today, "Now.\n".into())]);
     w.ctrl('k');
     w.write("statistics");
     w.press(Key::Enter);
@@ -209,7 +184,7 @@ fn the_panel_opens_from_search_and_a_day_opens_from_its_square() {
 
 #[test]
 fn the_sidebar_button_opens_it_and_escape_closes_it() {
-    let mut w = Window::new("button", &[(today(), "Now.\n".into())]);
+    let mut w = Window::days("button", &[(today(), "Now.\n".into())]);
     w.click("stats-open");
     assert!(w.rt.state.stats.is_some());
     w.press(Key::Escape);
@@ -218,7 +193,7 @@ fn the_sidebar_button_opens_it_and_escape_closes_it() {
 
 #[test]
 fn typing_while_it_is_open_writes_nothing() {
-    let mut w = Window::new("typing", &[(today(), "Now.\n".into())]);
+    let mut w = Window::days("typing", &[(today(), "Now.\n".into())]);
     w.click("stats-open");
     w.write("nothing\n");
     w.press(Key::Enter);
@@ -229,7 +204,7 @@ fn typing_while_it_is_open_writes_nothing() {
 #[test]
 fn the_years_turn_but_not_past_this_one() {
     // A day last year, so there's a year to go back to.
-    let mut w = Window::new("years", &[(date(today().year() - 1, 6, 1), "Then.\n".into()), (today(), "Now.\n".into())]);
+    let mut w = Window::days("years", &[(date(today().year() - 1, 6, 1), "Then.\n".into()), (today(), "Now.\n".into())]);
     let this = today().year();
     w.click("stats-open");
     w.click("stats-earlier");

@@ -151,6 +151,13 @@ mod tests {
         let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe0, 0, 6, 1, 2, 3, 4];
         jpeg.extend([0xff, 0xc0, 0, 11, 8, 0, 9, 0, 16, 1, 1, 0x11, 0]);
         assert_eq!(size(&file("a.jpg", &jpeg)), Some([16, 9]));
+        // Cut short, every header is simply not a picture this reads.
+        assert_eq!(size(&file("short.png", &b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..10])), None);
+        assert_eq!(size(&file("short.gif", b"GIF89a\x07")), None);
+        assert_eq!(size(&file("short.webp", b"RIFF\0\0\0\0WEBPVP8 ")), None);
+        // A JPEG whose segment claims less than its own length field, and one that just ends.
+        assert_eq!(size(&file("bad.jpg", &[0xff, 0xd8, 0xff, 0xe0, 0, 1, 9, 9])), None);
+        assert_eq!(size(&file("end.jpg", &[0xff, 0xd8, 0xff, 0xe0, 0, 16, 1, 2])), None);
         // Not a picture this reads.
         assert_eq!(size(&file("a.bin", b"hello, world, not a picture at all")), None);
         assert_eq!(size(&dir.join("missing.png")), None);
