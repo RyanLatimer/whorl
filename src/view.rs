@@ -170,8 +170,10 @@ fn bar(s: &App, cx: &Cx<App>, t: &Theme, w: f32) -> El {
     let right = right
         .child(off(tool("alone", Command::Alone.label(s), &format!("{MOD}E"), if s.alone { &icons::ALONE } else { &icons::BRANCHED }, s.alone, t, |s, tx| s.run(Command::Alone, tx)), s.tree.columns() > 1))
         .child(tool("fold", Command::Fold.label(s), &format!("{MOD}."), if s.fold { &icons::FOLD } else { &icons::FULL }, !s.fold, t,
-            |s, tx| s.run(Command::Fold, tx)))
-        .child(tool("search", "Search and commands", &format!("{MOD}K"), &icons::SEARCH, false, t, |s, tx| s.open_palette(tx)))
+            |s, tx| s.run(Command::Fold, tx)));
+    // The sidebar has its own.
+    let right = if side { right } else { right.child(tool("search", "Search and commands", &format!("{MOD}K"), &icons::SEARCH, false, t, |s, tx| s.open_palette(tx))) };
+    let right = right
         .child(tool("keys", "Keyboard shortcuts", &format!("{MOD}/"), &icons::KEYS, s.keys, t, |s, tx| s.run(Command::Keys, tx)));
     row().key("bar").w_full().h(BAR_H).pr(8.0).window_drag().gap(if side { 8.0 } else { 0.0 }).items_center().child(corner).child(left.motion(theme::MOVE)).child(right)
 }
@@ -198,18 +200,22 @@ fn sidebar(s: &App, t: &Theme, h: f32) -> El {
         let fit = |room: f32| (room / ROW_H).floor().max(1.0) as usize;
         let (notes, many) = notes(s, t);
         let many = many.min(fit(h * 0.5));
-        // What's left under the notes, less the two bars and the line.
-        let left = fit(h - 40.0 - many as f32 * ROW_H - 9.0 - 48.0);
+        // What's left under the notes, less search, the two bars and the line.
+        let left = fit(h - 40.0 - 40.0 - many as f32 * ROW_H - 9.0 - 48.0);
         let add = |key: &str, label: &str, keys: String, i: &'static Icon, f: fn(&mut App, &mut Tx)| press(key, label, t, f).size(28.0, 28.0).help(format!("{label}{keys}")).child(icon(i, 16.0).color(t.muted));
         let home = s.journal.notes_folder();
         let top = row().w_full().h(40.0).pl(16.0).pr(8.0).items_center().child(text("Notes").font(theme::GROUP).color(t.muted).grow(1.0))
             .child(add("new-folder", "New folder", String::new(), &icons::NEW_FOLDER, |s, tx| s.run(Command::NewFolder, tx)))
             .child(add("new-note", "New note", format!("   {MOD}N"), &icons::PLUS, |s, tx| s.new_note(&s.journal.notes_folder(), tx)));
+        let search = row().key("search").role("button").label("Search and commands").w_full().h(32.0).px(8.0).gap(8.0).items_center().radius(4.0).border(1.0, t.line).hover(t.hover).press(t.on).focusable(true)
+            .preserve_focus_on_press(true).cursor(Cursor::Text).on_press_tx(|s: &mut App, tx| s.open_palette(tx))
+            .child(icon(&icons::SEARCH, 16.0).color(t.muted)).child(text("Search").font(theme::LABEL).color(t.muted).grow(1.0)).child(text(format!("{MOD}K")).font(theme::SMALL).color(t.muted));
         let vault = row().key("vault").role("button").label(format!("Vault: {}", vault_name(&s.journal.folder))).w_full().h(32.0).px(8.0).gap(8.0).items_center().radius(4.0).motion(Spring::NONE).hover(t.hover).press(t.on).focusable(true)
             .preserve_focus_on_press(true).cursor(Cursor::Pointer).help(s.journal.folder.display().to_string()).on_press_tx(move |s: &mut App, tx| s.open_menu(On::Vaults, 8.0, BAR_H + h - 48.0, tx))
             .child(icon(&icons::VAULT, 16.0).color(t.muted)).child(text(vault_name(&s.journal.folder)).font(theme::LABEL).color(t.soft).truncate().grow(1.0).min_w(0.0)).child(icon(&icons::CHOOSE, 12.0).color(t.muted));
         col().role("navigation").label("Notes and days").w(SIDE_W).h_full().fill(t.side).border_sides([0.0, 1.0, 0.0, 0.0], t.line)
             .transition(Transition::move_edge(Edge::Leading).fade_last(0.01).springs(theme::MOVES))
+            .child(el().w_full().px(8.0).pb(8.0).child(search))
             .child(drop_in(top, home, s, t))
             .child(list(0, notes, many))
             .child(el().w_full().px(16.0).pt(8.0).child(el().w_full().h(1.0).fill(t.line)))
