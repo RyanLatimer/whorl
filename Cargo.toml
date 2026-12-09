@@ -46,7 +46,9 @@ accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "50511c7279a
 opt-level = 2
 debug = false
 
+# Thin LTO and several codegen units: nearly the same binary as fat LTO over one unit, but the
+# link runs in parallel instead of one long serial pass over the whole Rune/wgpu graph.
 [profile.release]
-lto = "fat"
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 strip = true

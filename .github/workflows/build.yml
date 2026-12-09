@@ -21,6 +21,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev mesa-vulkan-drivers libvulkan1 xvfb xauth imagemagick x11-apps
           rustup toolchain install 1.99.1 --profile minimal && rustup default 1.99.1
+      # Rune is pinned to one git rev, so almost everything is the same between builds. Caching the
+      # registry, the git checkouts and target/ turns a cold ~12 minute compile into a few minutes.
+      # Keyed per job, so the three systems don't fight over one cache.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-linux
+          cache-on-failure: true
       - run: cargo build --release --locked
       - name: Package
         run: |
@@ -34,6 +41,11 @@ jobs:
             whorl-linux/whorl & app=$!
             sleep 10; import -window root smoke/linux.png || true
             kill $app'
+      # The full suite lives here: Linux links fast, and this is the job that proves the code on a
+      # cold-ish cache. No debug info, so the linker isn't writing it for every test binary.
+      - run: cargo test --locked
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
       - uses: actions/upload-artifact@v4
         with: { name: whorl-linux, path: out }
       - uses: actions/upload-artifact@v4
@@ -48,6 +60,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install 1.99.1 --profile minimal; rustup default 1.99.1
+      # See the Linux job: Rune barely changes between builds, so cache it. Per-system key.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-windows
+          cache-on-failure: true
       - run: cargo build --release --locked
       - name: Package
         run: |
@@ -67,7 +84,13 @@ jobs:
           } catch { Write-Host "No screenshot: $_" }
           if ($app.HasExited) { throw "It closed with code $($app.ExitCode)" }
           Stop-Process $app
-      - run: cargo test --locked
+      # Not the whole suite: linking fourteen dev test binaries against MSVC took ~21 minutes, and
+      # the execution is seconds. Linux runs everything; here the lib plus the suites that drive the
+      # real interface on this platform are what count. No debug info: MSVC spends a long time
+      # writing PDBs for binaries nobody debugs in CI.
+      - run: cargo test --locked --lib --test app --test motion
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: whorl-windows, path: out }
@@ -83,6 +106,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install 1.99.1 --profile minimal && rustup default 1.99.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-macos
+          cache-on-failure: true
       - run: cargo build --release --locked
       - name: Package
         run: |
