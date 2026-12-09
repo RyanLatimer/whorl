@@ -13,6 +13,7 @@ use rune::{Block, ClipboardContent, CloseResponse, ImageCache, Key, KeyEvent, Ma
 pub use crate::journal::Page;
 use crate::export::{self, Format};
 use crate::journal::{self, Day, Journal, Note};
+use crate::history::{self, Pace};
 use crate::search::{self, Query};
 use crate::tree::{Id, ROOT, Tree, blank};
 use crate::update::{self, News};
@@ -83,6 +84,15 @@ pub struct Offer {
     pub marks: Vec<std::ops::Range<usize>>,
 }
 
+/// The earlier versions of the open page, while they're being looked back over.
+pub struct Versions {
+    /// The newest first.
+    pub list: Vec<history::Version>,
+    pub at: usize,
+    /// How the one picked differs from the page as it is now.
+    pub lines: Vec<history::Change>,
+}
+
 /// What a menu is for: a page or folder in the sidebar, the vaults, or the writing on the page.
 #[derive(Clone, Debug, PartialEq)]
 pub enum On {
@@ -107,6 +117,7 @@ pub enum Item {
     NewNote,
     Rename,
     Copy,
+    History,
     /// Shows the folders it could go in.
     Move,
     To(PathBuf),
@@ -130,6 +141,7 @@ impl Item {
             Item::NewNote => "New note".into(),
             Item::Rename => "Rename".into(),
             Item::Copy => "Copy as Markdown".into(),
+            Item::History => "History".into(),
             Item::Move => "Move to folder…".into(),
             Item::To(folder) if *folder == s.journal.notes_folder() => "No folder".into(),
             Item::To(folder) => s.journal.folder_name(folder),
@@ -223,6 +235,8 @@ pub enum Command {
     ExportPdf,
     ExportHtml,
     Print,
+    /// The earlier versions of this page.
+    History,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -258,6 +272,8 @@ pub struct App {
     pub sizing: Option<f32>,
     pub palette: Option<Palette>,
     pub find: Option<Find>,
+    /// The earlier versions of the page, while they're open.
+    pub versions: Option<Versions>,
     pub menu: Option<Menu>,
     /// Where the new version is, once there's one in place.
     update: Option<PathBuf>,
@@ -348,6 +364,7 @@ impl App {
             sizing: None,
             palette: None,
             find: None,
+            versions: None,
             menu: None,
             update: None,
             naming: None,
@@ -1245,6 +1262,10 @@ impl App {
             self.page = copy;
             self.disk = None;
         }
+        // Whatever's on disk is kept as a version, unless it's the same as the newest.
+        if let Some(text) = &self.disk {
+            self.keep_version(&self.path(), text, Pace::Now);
+        }
         self.me = None;
         self.last = self.snap();
         self.history = History::default();
@@ -1342,6 +1363,7 @@ impl App {
             let old = from.clone();
             if from.exists() {
                 std::fs::rename(from, &to)?;
+                history::follow(&self.journal.folder, from, &to);
             }
             if let Some(note) = self.journal.notes.remove(from) {
                 self.journal.notes.insert(to.clone(), note);
@@ -1390,6 +1412,7 @@ impl App {
             if let Err(e) = std::fs::create_dir_all(&folder).and_then(|()| std::fs::rename(&from, &to)) {
                 return self.say(format!("Couldn’t delete “{name}”: {e}."));
             }
+            history::follow(&self.journal.folder, &from, &to);
             toast = Some(Toast { text: format!("Moved “{name}” to the Deleted folder."), act: Some(Act::Restore { from: to, to: from.clone(), open }), until: None });
         }
         self.journal.notes.remove(&from);
@@ -1409,6 +1432,7 @@ impl App {
         if let Err(e) = std::fs::create_dir_all(&home).and_then(|()| std::fs::rename(from, &to)) {
             return self.say(format!("Couldn’t bring it back: {e}. It’s still in {}.", from.display()));
         }
+        history::follow(&self.journal.folder, from, &to);
         self.journal.read_notes();
         self.listed += 1;
         if open {
@@ -1443,14 +1467,20 @@ impl App {
             return false;
         }
         let done = match (source.is_empty(), &found) {
-            // Nothing written, so no file to clutter the folder.
+            // Nothing written, so no file to clutter the folder. What was there is kept first.
             (true, None) => Ok(()),
-            (true, Some(_)) if !matches!(self.page, Page::File(_)) => std::fs::remove_file(&path),
+            (true, Some(was)) if !matches!(self.page, Page::File(_)) => {
+                self.keep_version(&path, was, Pace::Now);
+                std::fs::remove_file(&path)
+            }
             _ => journal::write_whole(&path, &source),
         };
         if let Err(e) = done {
             self.say(format!("Couldn’t save {}: {e}.", path.display()));
             return false;
+        }
+        if !source.is_empty() {
+            self.keep_version(&path, &source, Pace::Throttled);
         }
         let text = Some(Day::of(&self.tree)).filter(|_| !source.is_empty());
         match (&self.page, text) {
@@ -1502,6 +1532,13 @@ impl App {
         }
     }
 
+    /// Keeps `text` as a version of `path`, if it's a day or a note.
+    fn keep_version(&self, path: &Path, text: &str, pace: Pace) {
+        if matches!(self.page, Page::Day(_) | Page::Note(_)) {
+            history::keep(&self.journal.folder, path, text, pace);
+        }
+    }
+
     fn say(&mut self, text: String) {
         self.toast = Some(Toast { text, act: None, until: None });
     }
@@ -1524,6 +1561,63 @@ impl App {
         }
     }
 
+    /// Shows the earlier versions of the open page, the newest first, with the first one picked.
+    pub fn open_versions(&mut self, tx: &mut Tx) {
+        if !self.save() {
+            return;
+        }
+        self.keys = false;
+        let list = history::list(&self.journal.folder, &self.path());
+        self.versions = Some(Versions { list, at: 0, lines: vec![] });
+        self.select_version(0);
+        tx.blur();
+    }
+
+    pub fn close_versions(&mut self, tx: &mut Tx) {
+        self.versions = None;
+        if let Some(me) = self.me {
+            tx.focus_when_shown(field_key(me), false);
+        }
+    }
+
+    /// Picks the version at `at` to look at, and works out how it differs from the page now.
+    pub fn select_version(&mut self, at: usize) {
+        let now = self.source();
+        let Some(v) = self.versions.as_mut() else { return };
+        let Some(version) = v.list.get(at) else { return };
+        let text = std::fs::read_to_string(&version.path).unwrap_or_default();
+        v.at = at;
+        v.lines = history::changes(&now, &text);
+    }
+
+    /// Brings the version picked back as the page. What's there now is kept as a version first,
+    /// and the change can be undone like any other.
+    pub fn bring_back(&mut self, tx: &mut Tx) {
+        if !self.save() {
+            return;
+        }
+        let Some(version) = self.versions.take().and_then(|v| v.list.get(v.at).cloned()) else { return };
+        let text = match std::fs::read_to_string(&version.path) {
+            Ok(text) => text,
+            Err(e) => return self.say(format!("Couldn’t open that version: {e}.")),
+        };
+        self.keep_version(&self.path(), &self.source(), Pace::Now);
+        let (title, body) = match &self.page {
+            Page::Note(p) => {
+                let (title, body) = journal::titled(&text, p);
+                (title, body.to_owned())
+            }
+            _ => (String::new(), text),
+        };
+        self.head = TextEdit::new(title);
+        self.retitled = true;
+        self.tree = Tree::parse(&body);
+        self.me = None;
+        self.record(tx);
+        self.toast = Some(Toast { text: format!("Brought back the version from {}.", history::label(&version.when)), act: Some(Act::Undo), until: None });
+        tx.blur();
+    }
+
     /// What the palette offers for what's typed in it.
     fn offers(&self, typed: &str) -> Vec<Offer> {
         let mut commands = vec![Command::New, Command::Today, Command::NewFolder, Command::Folder, Command::Alone, Command::Fold, Command::Map, Command::VaultMap, Command::Sidebar, Command::Dark, Command::Spelling, Command::Bigger, Command::Smaller, Command::Find, Command::Keys, Command::Reveal, Command::Updates];
@@ -1538,6 +1632,9 @@ impl App {
         }
         if !self.tree.is_blank() {
             commands.extend([Command::ExportPdf, Command::ExportHtml, Command::Print]);
+        }
+        if matches!(self.page, Page::Day(_) | Page::Note(_)) {
+            commands.push(Command::History);
         }
         let Some(q) = Query::new(typed) else {
             let notes = self.journal.recent_notes().into_iter().map(|n| Page::Note(n.0.clone())).filter(|p| *p != self.page).take(3);
@@ -1988,8 +2085,9 @@ impl App {
             On::Page(page) => {
                 let exists = self.file(page).exists();
                 let mut items = match (page, exists) {
-                    (Page::Note(_), true) => vec![Item::Rename, Item::Move, Item::Copy, Item::Reveal, Item::Delete],
+                    (Page::Note(_), true) => vec![Item::Rename, Item::Move, Item::Copy, Item::History, Item::Reveal, Item::Delete],
                     (Page::Note(_), false) => vec![Item::Rename, Item::Delete],
+                    (Page::Day(_), true) => vec![Item::Copy, Item::History, Item::Reveal],
                     (_, true) => vec![Item::Copy, Item::Reveal],
                     _ => vec![],
                 };
@@ -2074,6 +2172,14 @@ impl App {
             (Item::Rename, On::Folder(folder)) => self.name_folder(Some(folder), None, tx),
             (Item::NewFolder, On::Page(page)) => self.name_folder(None, Some(page), tx),
             (Item::To(folder), On::Page(page)) => self.move_note(page, &folder),
+            (Item::History, On::Page(page)) => {
+                if self.page != page {
+                    self.go(page.clone(), tx);
+                }
+                if self.page == page {
+                    self.open_versions(tx);
+                }
+            }
             (Item::Copy, On::Page(page)) if page == self.page => tx.copy(self.source()),
             (Item::Copy, On::Page(page)) => match std::fs::read_to_string(self.file(&page)) {
                 Ok(source) => tx.copy(source),
@@ -2210,6 +2316,7 @@ impl App {
             return self.say(format!("Couldn’t rename “{}”: {e}.", vault_name(&was)));
         }
         self.repin(&was, &to);
+        history::follow(&self.journal.folder, &was, &to);
         if let Page::Note(p) = &self.page
             && let Ok(rest) = p.strip_prefix(&was)
         {
@@ -2234,6 +2341,7 @@ impl App {
         {
             return self.say(format!("Couldn’t move “{}”: {e}.", self.called(&Page::Note(from))));
         }
+        history::follow(&self.journal.folder, &from, &to);
         if let Some(note) = self.journal.notes.remove(&from) {
             self.journal.notes.insert(to.clone(), note);
         }
@@ -2258,6 +2366,7 @@ impl App {
             return self.say(format!("Couldn’t delete “{name}”: {e}."));
         }
         self.unpin(folder);
+        history::follow(&self.journal.folder, folder, &to);
         self.journal.read_notes();
         self.listed += 1;
         if matches!(&self.page, Page::Note(p) if p.starts_with(folder)) {
@@ -2310,6 +2419,7 @@ impl App {
             Command::ExportPdf => return self.export_page(Format::Pdf, tx),
             Command::ExportHtml => return self.export_page(Format::Html, tx),
             Command::Print => return self.print_page(),
+            Command::History => return self.open_versions(tx),
             Command::Fold => {
                 // Whatever you were looking at stays where it is.
                 let top = self.tops.borrow().iter().find(|p| p.1 > self.scroll.get() + 24.0).map(|p| p.0);
@@ -2453,6 +2563,7 @@ impl Command {
             Command::ExportPdf => "Export as PDF…",
             Command::ExportHtml => "Export as HTML…",
             Command::Print => "Print…",
+            Command::History => "Show this page’s history",
         }
     }
 
@@ -2478,6 +2589,7 @@ impl Command {
             Command::ExportPdf => &["save", "pdf file", "share"],
             Command::ExportHtml => &["web", "save", "html file", "share"],
             Command::Print => &["printer", "pdf", "paper"],
+            Command::History => &["versions", "restore", "earlier versions", "undo"],
             Command::Today | Command::Sidebar | Command::Restart => &[],
         }
     }
@@ -2631,6 +2743,9 @@ pub fn shortcut(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.palette.is_some() {
         return palette_key(s, ev, tx);
     }
+    if s.versions.is_some() {
+        return versions_key(s, ev, tx);
+    }
     // The map is a picture of the writing as it was, so the keys that change it wait.
     if s.map.is_some() && matches!(ev.key, Key::Command('z' | 'y' | 'b' | 'i' | 'u' | 'x')) {
         return true;
@@ -2752,6 +2867,29 @@ fn find_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Enter if in_bar => s.step_find(!ev.mods.shift, tx),
         Key::Up | Key::Down if in_bar && !ev.mods.cmd && !ev.mods.alt => s.step_find(ev.key == Key::Down, tx),
         _ => return false,
+    }
+    true
+}
+
+/// While the versions are open, the keys pick one, bring it back or let go of it.
+fn versions_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let Some(v) = &s.versions else { return false };
+    let (at, last) = (v.at, v.list.len().saturating_sub(1));
+    match &ev.key {
+        Key::Escape => s.close_versions(tx),
+        Key::Up => {
+            let to = at.saturating_sub(1);
+            s.select_version(to);
+            tx.scroll_into_view(format!("version-{to}"));
+        }
+        Key::Down => {
+            let to = (at + 1).min(last);
+            s.select_version(to);
+            tx.scroll_into_view(format!("version-{to}"));
+        }
+        Key::Enter => s.bring_back(tx),
+        // Nothing else reaches the page while it's open.
+        _ => {}
     }
     true
 }

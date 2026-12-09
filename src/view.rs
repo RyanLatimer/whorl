@@ -8,6 +8,7 @@ use rune::{
 use std::path::PathBuf;
 
 use crate::app::{Act, App, Command, FIND, Go, Item, LISTS, NAMING, Naming, On, Page, REPLACE, TITLE, block_key, field_key, here_key, vault_name};
+use crate::history::{self, Change};
 use crate::{format, icons, journal, map, map_view, task};
 use crate::layout::{self, ENTRY_PAD, GAP_X, MID, RAIL, SIDE, THOUGHT_PAD, Widths};
 use crate::theme::{self, Theme};
@@ -98,7 +99,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     if let Some(toast) = toast(s, &t, w) {
         root = root.child(toast);
     }
-    if s.palette.is_some() || s.keys {
+    if s.palette.is_some() || s.keys || s.versions.is_some() {
         root = root.child(shade());
     }
     if s.palette.is_some() {
@@ -106,6 +107,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if s.keys {
         root = root.child(keys(&t, w, h));
+    }
+    if let Some(versions) = versions(s, &t, w, h) {
+        root = root.child(versions);
     }
     if let Some(was) = s.sizing {
         root = root.child(sizes(s, &t, zoom, was / s.zoom));
@@ -468,6 +472,7 @@ fn menu(s: &App, t: &Theme, w: f32, h: f32) -> Option<El> {
             Item::NewNote => ("new".into(), &icons::PLUS),
             Item::Rename => ("rename".into(), &icons::RENAME),
             Item::Copy => ("copy".into(), &icons::COPY),
+            Item::History => ("history".into(), &icons::HISTORY),
             Item::Move => ("move".into(), &icons::FOLDER),
             Item::To(folder) if *folder == s.journal.notes_folder() => ("to-none".into(), &icons::NOTE),
             Item::To(folder) => (format!("to-{}", s.journal.folder_name(folder)), &icons::FOLDER),
@@ -1082,4 +1087,96 @@ fn keys(t: &Theme, w: f32, h: f32) -> El {
         .child(row().w_full().h(52.0).pl(20.0).pr(10.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line).child(text("Keyboard shortcuts").font(theme::TITLE).color(t.ink).grow(1.0))
             .child(tool("keys-close", "Close", "Esc", &icons::CLOSE, false, t, |s, _| s.keys = false)))
         .child(col().key("keys-scroll").w_full().shrink().min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(body))
+}
+
+/// The earlier versions of the page: when each was kept, and what bringing it back would change.
+fn versions(s: &App, t: &Theme, w: f32, h: f32) -> Option<El> {
+    let v = s.versions.as_ref()?;
+    let (dw, dh) = (820.0f32.min(w - 32.0), (h - 96.0).clamp(240.0, 620.0));
+    let list_w = 260.0f32.min(dw * 0.4);
+    Some(rune::memo("versions-dialog", (v.at, v.list.len(), dw.to_bits(), dh.to_bits(), w.to_bits(), h.to_bits(), t.dark), || {
+        let mut rows = col().w_full().px(8.0).pb(8.0);
+        let mut day = None;
+        for (n, version) in v.list.iter().enumerate() {
+            let date = version.when.date();
+            if day != Some(date) {
+                day = Some(date);
+                rows = rows.child(row().w_full().h(28.0).px(8.0).items_center().child(text(journal::name(date)).font(theme::GROUP).color(t.muted)));
+            }
+            let on = n == v.at;
+            let r = row().key(format!("version-{n}")).role("option").label(history::label(&version.when)).w_full().h(32.0).px(8.0).items_center().radius(4.0)
+                .motion(Spring::NONE).hover(t.hover).press(t.on).focusable(true).cursor(Cursor::Pointer)
+                .on_press_tx(move |s: &mut App, _| s.select_version(n))
+                .child(text(version.when.strftime("%H:%M").to_string()).font(theme::LABEL).color(if on { t.ink } else { t.soft }));
+            rows = rows.child(if on { r.fill(t.on) } else { r });
+        }
+        let list = col().key("versions-list").role("listbox").label("Versions").w(list_w).h_full().min_h(0.0).border_sides([0.0, 1.0, 0.0, 0.0], t.line)
+            .scroll(ScrollSpec { stick_bottom: false }).child(rows);
+
+        let mut preview = col().grow(1.0).min_w(0.0).h_full().min_h(0.0);
+        let picked = v.list.get(v.at);
+        match picked {
+            Some(version) => {
+                preview = preview.child(col().w_full().px(24.0).pt(20.0).pb(14.0).gap(4.0)
+                    .child(text(history::label(&version.when)).font(theme::TITLE).color(t.ink))
+                    .child(text(summary(&v.lines)).font(theme::LABEL).color(t.muted)));
+                let mut body = col().w_full().px(24.0).pb(20.0);
+                for change in &v.lines {
+                    body = body.child(change_row(change, t));
+                }
+                preview = preview.child(col().key("versions-text").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(body));
+            }
+            None => {
+                preview = preview.child(col().w_full().grow(1.0).px(24.0).py(24.0).justify_center()
+                    .child(text("Nothing kept yet. Whorl keeps a version as you write, at most one every few minutes, and one each time you open the page.").font(theme::LABEL).color(t.muted).wrap()));
+            }
+        }
+
+        let mut foot = row().w_full().h(56.0).px(16.0).gap(12.0).items_center().border_sides([1.0, 0.0, 0.0, 0.0], t.line)
+            .child(text("Arrow keys to choose · Enter to bring it back").font(theme::SMALL).color(t.muted).grow(1.0));
+        if picked.is_some() {
+            foot = foot.child(button("bring-back", "Bring it back", t, |s, tx| s.bring_back(tx)));
+        }
+        let head = row().w_full().h(52.0).pl(20.0).pr(10.0).gap(10.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line)
+            .child(text("History").font(theme::TITLE).color(t.ink))
+            .child(text(s.name()).font(theme::LABEL).color(t.muted).truncate().grow(1.0).min_w(0.0))
+            .child(tool("versions-close", "Close", "Esc", &icons::CLOSE, false, t, |s, tx| s.close_versions(tx)));
+
+        floating(t).key("versions-dialog").role("dialog").label("History").w(dw).h(dh).absolute((w - dw) / 2.0, ((h - dh) / 2.0).max(16.0))
+            .transition(Transition::scale(0.96).springs(theme::FADE)).modal_tx(true, |s: &mut App, tx| s.close_versions(tx))
+            .child(col().w_full().h_full().child(head).child(row().w_full().grow(1.0).min_h(0.0).child(list).child(preview)).child(foot))
+    }))
+}
+
+/// How many lines bringing a version back would add, and take out.
+fn summary(lines: &[Change]) -> String {
+    let count = |n: usize| if n == 1 { "1 line".to_owned() } else { format!("{n} lines") };
+    let added = lines.iter().filter(|c| matches!(c, Change::Added(_))).count();
+    let taken = lines.iter().filter(|c| matches!(c, Change::Removed(_))).count();
+    let mut parts = vec![];
+    if added > 0 {
+        parts.push(format!("adds {}", count(added)));
+    }
+    if taken > 0 {
+        parts.push(format!("takes out {}", count(taken)));
+    }
+    if parts.is_empty() { "The same as the page now.".into() } else { format!("Bringing it back {}.", parts.join(" and ")) }
+}
+
+/// One line of a version. What bringing it back adds is marked and lit, and what it takes out is struck through.
+fn change_row(change: &Change, t: &Theme) -> El {
+    let (mark, line, color, fill) = match change {
+        Change::Same(l) => ("", l, t.soft, None),
+        Change::Added(l) => ("+", l, t.ink, Some(t.on)),
+        Change::Removed(l) => ("−", l, t.muted, None),
+    };
+    let mut words = text(line.clone()).font(theme::NOTE).color(color).wrap().grow(1.0).min_w(0.0);
+    if matches!(change, Change::Removed(_)) {
+        words = words.strike(0, line.len(), None);
+    }
+    let r = row().w_full().min_h(theme::NOTE_LINE).items_start().gap(6.0).child(text(mark).font(theme::NOTE).color(t.muted).w(12.0)).child(words);
+    match fill {
+        Some(fill) => r.fill(fill).radius(3.0).px(4.0),
+        None => r,
+    }
 }

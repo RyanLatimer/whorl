@@ -70,7 +70,9 @@ Spell check runs as you write. Turn it off or on from Ctrl+K, or from the right-
 
 Drag the edge of the sidebar, or the line between notes and days, to resize them. Double-click to put them back.
 
-On a Mac it's Cmd and Option instead of Ctrl and Alt. Right-click a page in the sidebar to rename, copy, find or delete it.
+On a Mac it's Cmd and Option instead of Ctrl and Alt. Right-click a page in the sidebar to rename, copy, find, see its history or delete it.
+
+Pages keep their earlier versions, in a hidden `.history` folder in the vault. A version is kept as you save, at most one every few minutes, and each time a page is opened. Ctrl+K and type "history" to look back through them. The list shows what bringing one back would add and take out, and it can be undone like any other change. Older versions are thinned out over time: all of the last two days, then one a day for a month, then one a month.
 
 Search ignores case, accents and curly quotes, and forgives a typo when nothing else matches. Put quotes round words to find exactly those. It remembers what you chose for a search, for three weeks, in Whorl's own settings.
 

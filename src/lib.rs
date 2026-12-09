@@ -4,6 +4,7 @@
 pub mod app;
 pub mod export;
 pub mod format;
+pub mod history;
 pub mod icons;
 pub mod journal;
 pub mod layout;

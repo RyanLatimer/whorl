@@ -29,3 +29,9 @@ When Whorl saves a page it rewrites the whole file in this style. The language a
 A picture is `![](Attachments/2026-12-09-143210.png)` on a line of its own, in the entry or in a thought. Its alt text goes between the brackets, and is empty unless someone writes it. The pictures are in `Attachments`, a folder at the top of the vault, and the path is from the page's own folder: `../Attachments/…` for a note in `Notes`. Pictures are PNG, JPEG, GIF or WebP. A picture that's moved to a folder with its page still shows, and its link is put right the next time the page is saved. Nothing in the journal lists `Attachments`, because it holds no pages.
 
 Files from before version 0.2, with `~~ id` headers, open with their tangents as thoughts. They're never changed: anything you write goes to a copy beside them.
+
+## Versions
+
+The earlier versions of a day or note are in `.history`, a hidden folder at the top of the vault. Each page has a folder there at the same path as the page: `.history/2026-12-07.whorl/` for a day, `.history/Notes/Bread.whorl/` for a note. Each version is a whole `.whorl` file, named for when it was kept, such as `2026-12-07 14.03.22.whorl`. Two kept in the same second get a number, as in `2026-12-07 14.03.22 2.whorl`.
+
+Nothing in `.history` is read as a day or a note. A deleted note's versions go with it to `.history/Deleted/`, and renaming or moving a page or folder moves its versions too.
