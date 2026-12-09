@@ -7,6 +7,7 @@ pub mod icons;
 pub mod journal;
 pub mod layout;
 pub mod search;
+pub mod task;
 pub mod theme;
 pub mod tree;
 pub mod typing;

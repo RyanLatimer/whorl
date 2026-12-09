@@ -2,11 +2,12 @@
 
 use jiff::civil::Date;
 use rune::{
-    Block, CaretStyle, Color, Cursor, Cx, Edge, El, HelpLook, Icon, RichStyle, ScrollSpec, Span, Spring, Transition, Tx, col, edit_access, el, icon, row, text, text_input,
+    Block, CaretStyle, Color, Cursor, Cx, Edge, El, HelpLook, Icon, PillStyle, RichStyle, ScrollSpec, Span, Spring, TextHighlight, Transition, Tx, col, edit_access, el, icon,
+    row, text, text_input,
 };
 
 use crate::app::{Act, App, Command, Go, Item, LISTS, NAMING, Naming, On, Page, TITLE, block_key, field_key, here_key, vault_name};
-use crate::{icons, journal};
+use crate::{format, icons, journal, task};
 use crate::layout::{self, ENTRY_PAD, GAP_X, MID, RAIL, SIDE, THOUGHT_PAD, Widths};
 use crate::theme::{self, Theme};
 use crate::tree::{Id, ROOT, Tree};
@@ -64,7 +65,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         body = body.child(sidebar(s, &t, side_w(s, w), h - BAR_H));
     }
     body = body.child(page(s, cx, &t, if side { w - side_w(s, w) } else { w } - GUTTER, h - BAR_H));
-    let mut root = col().key("root").w_full().h_full().fill(t.page).child(dots(s, &t, w)).child(bar(s, cx, &t, w)).child(body);
+    // Whether the writing is checked is the field's own choice, so the menu of a field can say so.
+    let mut root = col().key("root").w_full().h_full().fill(t.page).on_spellcheck(s.spelling, |s: &mut App, on, _: &mut Tx| s.set_spelling(on))
+        .child(dots(s, &t, w)).child(bar(s, cx, &t, w)).child(body);
     if side {
         let (at, most) = (side_w(s, w), side_most(w));
         // The line itself is too thin to get hold of.
@@ -706,11 +709,30 @@ fn field(s: &App, t: &Theme, id: Id, w: f32) -> El {
         (true, false, Page::Day(_)) => "And then…",
         _ => "",
     };
-    rune::memo(field_key(id), (&node.body, t.dark, w.to_bits(), hint), || {
+    rune::memo(field_key(id), (&node.body, t.dark, w.to_bits(), hint, s.spelling), || {
         let body = &node.body;
+        // A ticked box's words are struck through and muted, and a highlight is painted behind its words.
+        let (mut struck, mut muted) = (vec![], vec![]);
+        for (pill, pid) in body.pills() {
+            let end = body.line_range(body.line_of_byte(pill.start)).end;
+            // From the first word after the box, so the line through it starts at the words.
+            let rest = &body.text[pill.end..end];
+            let start = pill.end + (rest.len() - rest.trim_start().len());
+            if task::done(pid) == Some(true) && start < end {
+                struck.push((start, end, None));
+                muted.push(Span { start: start as u32, end: end as u32, color: Some(t.muted), ..Span::default() });
+            }
+        }
+        let highlights: Vec<TextHighlight> = body.marks().iter().filter(|m| format::is_highlight(&m.mark)).map(|m| TextHighlight::new(m.range(), t.highlight).radius(3.0)).collect();
+        let (ink, quiet) = (t.ink, t.muted);
         let input = text_input(body, if paragraph { theme::TEXT } else { theme::NOTE }).key(field_key(id)).label(if paragraph { "Entry" } else { "Thought" }).w(w).color(t.ink)
             .rich_style(RichStyle { code_fg: None, code_bg: t.ink.alpha(0.08), code_block_bg: t.ink.alpha(0.06), link: t.ink, quote_bar: t.wire, marker: Some(t.muted) })
-            .caret_color(t.ink).caret_style(caret()).selection_color(t.selection).placeholder(hint, t.muted).return_inserts_newline(true).spellcheck(true).no_focus_ring()
+            .caret_color(t.ink).caret_style(caret()).selection_color(t.selection).placeholder(hint, t.muted).return_inserts_newline(true).spellcheck(s.spelling).no_focus_ring()
+            .pill_style(move |pid| box_style(pid, ink, quiet)).on_pill_press(move |s: &mut App, pid: &str, _, tx| {
+                s.tick(id, pid, tx);
+                true
+            })
+            .strikes(struck).spans(muted).text_highlights(highlights)
             .on_edit(edit_access(move |s: &mut App| s.field(id)))
             .on_input_key(move |s: &mut App, ev, tx| s.key(id, ev, tx))
             .on_input_change(move |s: &mut App, tx| s.typed(id, tx))
@@ -738,6 +760,16 @@ fn field(s: &App, t: &Theme, id: Id, w: f32) -> El {
     })
 }
 
+/// A box is its brackets, in the ink of the words, with no chip round it.
+fn box_style(pill: &str, ink: Color, muted: Color) -> PillStyle {
+    let style = PillStyle::new().bg(Color::TRANSPARENT).radius(0.0).pad_x(0.0).margin_x(0.0);
+    match task::done(pill) {
+        Some(true) => style.fg(muted),
+        Some(false) => style.fg(ink),
+        None => style,
+    }
+}
+
 fn pad(paragraph: bool) -> f32 {
     if paragraph { ENTRY_PAD } else { THOUGHT_PAD }
 }
@@ -745,7 +777,7 @@ fn pad(paragraph: bool) -> f32 {
 /// A note's title, which wraps when it's long.
 fn title(s: &App, t: &Theme, w: f32) -> El {
     text_input(&s.head, theme::HEADING).key(TITLE).label("Title").w(w).color(t.ink).caret_color(t.ink).caret_style(caret()).selection_color(t.selection)
-        .placeholder(journal::UNTITLED, t.muted).spellcheck(true).no_focus_ring().on_edit(|s: &mut App| &mut s.head)
+        .placeholder(journal::UNTITLED, t.muted).spellcheck(s.spelling).no_focus_ring().on_edit(|s: &mut App| &mut s.head)
         .on_input_key(|s: &mut App, ev, tx| s.title_key(ev, tx))
         .on_input_change(|s: &mut App, tx| s.title_typed(tx))
         .on_focus_change(|s: &mut App, on, _| {
@@ -891,7 +923,7 @@ fn sizes(s: &App, t: &Theme, zoom: f32, from: f32) -> El {
 
 fn keys(t: &Theme, w: f32, h: f32) -> El {
     let groups: [(&str, &[(&str, &str)]); 4] = [
-        ("Writing", &[("Enter", "New line"), ("Tab", "A thought this led to"), ("{}Enter", "Another thought below this one, or the next paragraph"), ("{}Enter on an empty thought", "Step back out"), ("- and a space", "A list. Tab at the start of an item nests it")]),
+        ("Writing", &[("Enter", "New line"), ("Tab", "A thought this led to"), ("{}Enter", "Another thought below this one, or the next paragraph"), ("{}Enter on an empty thought", "Step back out"), ("- and a space", "A list. Tab at the start of an item nests it"), ("[ ] and a space", "A box to tick, in a list or a thought"), ("{}Shift H", "Highlight")]),
         ("Getting around", &[("Arrow keys", "Through the page, as it looks"), (if cfg!(target_os = "macos") { "Option and an arrow" } else { "Alt and an arrow" }, "From thought to thought"), ("Shift Tab", "Back to what this came from"), ("Esc", "Let go, and see everything")]),
         ("Rearranging", &[(if cfg!(target_os = "macos") { "Option Shift and an arrow" } else { "Alt Shift and an arrow" }, "Move this, with everything it led to"), ("{}Shift Backspace", "Delete it"), ("{}Z", "Undo anything")]),
         ("Journal", &[("{}N", "New note"), ("{}K", "Search, or go to a day"), ("{}[   {}]", "Earlier or later day"), ("{}T", "Today"), ("{}E", "Hide or show thoughts"), ("{}.", "Fold or unfold long thoughts"), ("{}+   {}−", "Text size")]),

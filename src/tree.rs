@@ -54,8 +54,9 @@ impl Default for Tree {
     }
 }
 
+/// An empty block. It can hold a highlight, which is a colour mark, so colours are allowed.
 pub fn blank() -> TextEdit {
-    TextEdit::default().rich()
+    TextEdit::default().rich().allow_color(true)
 }
 
 impl std::ops::Index<Id> for Tree {
@@ -319,14 +320,14 @@ impl Tree {
                 return;
             }
             let lines: Vec<&str> = chunk.iter().map(String::as_str).collect();
-            let mut body = format::parse_body(&lines);
             match to {
                 Some(id) => {
+                    let mut body = format::parse_thought(&lines);
                     body.set_blocks_plain();
                     t.node(id).body = body;
                 }
                 None => {
-                    let id = t.add(ROOT, usize::MAX, body);
+                    let id = t.add(ROOT, usize::MAX, format::parse_body(&lines));
                     t.settle(id);
                 }
             }
@@ -521,7 +522,7 @@ pub fn slice(e: &TextEdit, range: Range<usize>) -> TextEdit {
     });
     let (first, last) = (e.line_of_byte(range.start), e.line_of_byte(range.end));
     let soft = e.soft_breaks().iter().filter(|&&l| l as usize > first && l as usize <= last).map(|l| l - first as u32).collect();
-    let mut out = TextEdit::from_parts(&e.text[range.clone()], marks.collect(), e.blocks()[first..=last].to_vec()).with_soft_breaks(soft);
+    let mut out = TextEdit::from_parts(&e.text[range.clone()], marks.collect(), e.blocks()[first..=last].to_vec()).with_soft_breaks(soft).allow_color(true);
     out.clear_history();
     out
 }
@@ -533,7 +534,7 @@ fn glue(a: &TextEdit, b: &TextEdit, between: &str) -> TextEdit {
     let mut blocks = a.blocks().to_vec();
     blocks.extend(&b.blocks()[usize::from(!between.contains('\n'))..]);
     let soft = a.soft_breaks().iter().copied().chain(b.soft_breaks().iter().map(|l| l + lines)).collect();
-    let mut out = TextEdit::from_parts(format!("{}{between}{}", a.text, b.text), marks.collect(), blocks).with_soft_breaks(soft);
+    let mut out = TextEdit::from_parts(format!("{}{between}{}", a.text, b.text), marks.collect(), blocks).with_soft_breaks(soft).allow_color(true);
     out.clear_history();
     out
 }

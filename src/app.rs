@@ -13,7 +13,7 @@ use crate::journal::{self, Day, Journal, Note};
 use crate::search::{self, Query};
 use crate::tree::{Id, ROOT, Tree, blank};
 use crate::update::{self, News};
-use crate::{layout, theme, typing};
+use crate::{format, layout, task, theme, typing};
 
 const AUTOSAVE: f64 = 0.6;
 const TOAST: f64 = 6.0;
@@ -170,6 +170,8 @@ pub enum Command {
     /// Looking for new versions, on or off.
     Updates,
     Restart,
+    /// Checking spelling in the writing, on or off.
+    Spelling,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -197,6 +199,8 @@ pub struct App {
     pub split: Option<usize>,
     /// `None` follows the system.
     pub dark: Option<bool>,
+    /// Whether the writing is checked for spelling.
+    pub spelling: bool,
     pub zoom: f32,
     pinch: f32,
     /// The text size when the control for it was opened.
@@ -279,6 +283,7 @@ impl App {
             side_w: prefs.get("side_width").unwrap_or(crate::view::SIDE_W),
             split: prefs.get("split"),
             dark: prefs.get("dark"),
+            spelling: prefs.get("spellcheck").unwrap_or(true),
             zoom: prefs.get("zoom").unwrap_or(1.0),
             pinch: 0.0,
             sizing: None,
@@ -648,6 +653,15 @@ impl App {
         let line = body.line_range(body.line_of_byte(body.focus));
         match body.active_block() {
             Block::Code => return false,
+            b if b.is_list() && body.anchor == body.focus && task::is_box_only(&body.text[line.clone()]) => {
+                // An empty item goes with its box.
+                let body = self.field(id);
+                body.set_selection(line.start, line.end);
+                body.insert("");
+                let line = body.line_range(body.line_of_byte(body.focus));
+                self.leave_list(id, line, tx);
+                return true;
+            }
             b if b.is_list() && (!body.text[line.clone()].trim().is_empty() || body.anchor != body.focus) => return false,
             b if b.is_list() => {
                 self.leave_list(id, line, tx);
@@ -875,8 +889,11 @@ impl App {
 
     fn format_key(&mut self, id: Id, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let mut raw = None;
+        // A box can start a list item, or a thought's first line.
+        let thought = !self.tree.is_paragraph(id);
         let Some(body) = self.tree.body(id) else { return false };
-        let done = typing::key(body, ev, &mut |e| raw = Some(e.clone()));
+        let item = body.active_block().is_list() || (thought && body.line_of_byte(body.focus) == 0);
+        let done = typing::key(body, ev, item, &mut |e| raw = Some(e.clone()));
         if done {
             // What was typed is one step and what it turned into is the next.
             if let Some(raw) = raw {
@@ -1266,7 +1283,7 @@ impl App {
 
     /// What the palette offers for what's typed in it.
     fn offers(&self, typed: &str) -> Vec<Offer> {
-        let mut commands = vec![Command::New, Command::Today, Command::NewFolder, Command::Folder, Command::Alone, Command::Fold, Command::Sidebar, Command::Dark, Command::Bigger, Command::Smaller, Command::Keys, Command::Reveal, Command::Updates];
+        let mut commands = vec![Command::New, Command::Today, Command::NewFolder, Command::Folder, Command::Alone, Command::Fold, Command::Sidebar, Command::Dark, Command::Spelling, Command::Bigger, Command::Smaller, Command::Keys, Command::Reveal, Command::Updates];
         if self.update.is_some() {
             commands.insert(0, Command::Restart);
         }
@@ -1690,6 +1707,10 @@ impl App {
                 let on = !update::ON.fetch_xor(true, Ordering::Relaxed);
                 let _ = self.prefs.set("updates", &on);
             }
+            Command::Spelling => {
+                let on = !self.spelling;
+                self.set_spelling(on);
+            }
             Command::Restart => {
                 self.settle_on(None);
                 if let Some(program) = self.update.clone().filter(|_| self.save())
@@ -1747,6 +1768,21 @@ impl App {
         self.zoom = (zoom.clamp(0.7, 3.0) * 10.0).round() / 10.0;
         let _ = self.prefs.set("zoom", &self.zoom);
     }
+
+    /// From the palette or the field's menu, and remembered.
+    pub fn set_spelling(&mut self, on: bool) {
+        self.spelling = on;
+        let _ = self.prefs.set("spellcheck", &on);
+    }
+
+    /// A box clicked, which ticks or unticks it. It's a step of its own, so undo takes it back.
+    pub fn tick(&mut self, id: Id, pill: &str, tx: &mut Tx) {
+        if !self.tree.has(id) {
+            return;
+        }
+        task::toggle(self.field(id), pill);
+        self.step(tx);
+    }
 }
 
 impl Command {
@@ -1768,6 +1804,8 @@ impl Command {
             Command::Keys => "Keyboard shortcuts",
             Command::Bigger => "Bigger text",
             Command::Smaller => "Smaller text",
+            Command::Spelling if s.spelling => "Turn off spell check",
+            Command::Spelling => "Turn on spell check",
             Command::Updates if update::ON.load(Ordering::Relaxed) => "Turn off automatic updates",
             Command::Updates => "Turn on automatic updates",
             Command::Restart => "Restart to update",
@@ -1788,6 +1826,7 @@ impl Command {
             Command::Keys => &["help", "hotkeys"],
             Command::Bigger | Command::Smaller => &["zoom", "size", "font size", "scale", "make everything"],
             Command::Updates => &["upgrade", "version"],
+            Command::Spelling => &["spelling", "typos", "misspelt", "dictionary"],
             Command::Today | Command::Sidebar | Command::Restart => &[],
         }
     }
@@ -1949,6 +1988,7 @@ pub fn shortcut(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 ('i', false) => s.mark(Mark::Italic, tx),
                 ('u', false) => s.mark(Mark::Underline, tx),
                 ('x', true) => s.mark(Mark::Strike, tx),
+                ('h', true) => s.mark(format::highlight(), tx),
                 _ => return false,
             }
             true
