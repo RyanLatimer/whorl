@@ -875,8 +875,8 @@ fn the_text_size_can_be_changed() {
     let (x, y) = w.rt.find("page").unwrap();
     w.rt.pointer_move(x, y);
     for _ in 0..3 {
-        w.rt.wheel_event(rune::WheelEvent::new(0.0, 100.0).at(x, y).mods(Mods { cmd: true, ctrl: true, ..Mods::default() }));
+        w.rt.magnify_event(rune::MagnifyEvent::new(0.2).at(x, y).wheel(true));
         w.rt.frame(1.0 / 60.0);
     }
-    assert!(w.rt.state.zoom > 1.0, "{}", w.rt.state.zoom);
+    assert_eq!(w.rt.state.zoom, 1.3);
 }
