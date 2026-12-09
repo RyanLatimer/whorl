@@ -784,8 +784,8 @@ fn write_line(edit: &TextEdit, range: std::ops::Range<usize>, boxed: bool, out: 
                     out.push(' ');
                 }
             }
-            Some(done) => escape(task::text(done), 0, false, "", &[], &[], false, out),
-            None => escape(&edit.text[pill.clone()], 0, false, "", &[], &[], false, out),
+            Some(done) => escape(task::text(done), Here { at: 0, line_start: false, text: "", edges: &[], raw: &[], escape_dollars: false }, out),
+            None => escape(&edit.text[pill.clone()], Here { at: 0, line_start: false, text: "", edges: &[], raw: &[], escape_dollars: false }, out),
         }
         at = pill.end;
     }
@@ -1063,7 +1063,8 @@ fn write_inline(edit: &TextEdit, range: std::ops::Range<usize>, start: bool, out
             let pad = if longest > 0 { " " } else { "" };
             out.push_str(&format!("{ticks}{pad}{piece}{pad}{ticks}"));
         } else {
-            escape(piece, at, start && out.len() == line_start, text, &edges, &raw, escape_dollars, out);
+            let here = Here { at, line_start: start && out.len() == line_start, text, edges: &edges, raw: &raw, escape_dollars };
+            escape(piece, here, out);
         }
     }
     for mark in open.drain(..).rev() {
@@ -1084,10 +1085,25 @@ fn close_mark(mark: &Mark, out: &mut String) {
     }
 }
 
-/// `s`, which is `text` from byte `at`, escaped. An `=` is escaped when it's beside another, or
-/// beside where a highlight starts or ends, so it can't be read as one of its fences. Maths and
-/// footnote labels are written as they are.
-fn escape(s: &str, at: usize, line_start: bool, text: &str, edges: &[usize], raw: &[Range<usize>], escape_dollars: bool, out: &mut String) {
+/// Where a piece of writing is, and which signs in it must be written as they are.
+struct Here<'a> {
+    /// Where the piece begins in the block.
+    at: usize,
+    /// Whether it begins a line, where a word could read as a heading, quote, list or rule.
+    line_start: bool,
+    text: &'a str,
+    /// Where highlights start and end, which an `=` beside one has to be escaped for.
+    edges: &'a [usize],
+    /// Maths and footnote labels, which are written as they are.
+    raw: &'a [Range<usize>],
+    /// Whether a `$` could open or close maths, and so has to be escaped.
+    escape_dollars: bool,
+}
+
+/// `s` escaped. An `=` is escaped when it's beside another, or beside where a highlight starts or
+/// ends, so it can't be read as one of its fences.
+fn escape(s: &str, here: Here<'_>, out: &mut String) {
+    let Here { at, line_start, text, edges, raw, escape_dollars } = here;
     // Words that would read as a heading, quote, list or rule at the start of a line.
     let mut skip = 0;
     if line_start {
