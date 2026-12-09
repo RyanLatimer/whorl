@@ -9,6 +9,76 @@ use whorl::export::{self, Format};
 use whorl::journal::today;
 use whorl::tree::Tree;
 
+/// What a PDF says, read back the way a reader would: the glyphs on each page, through the
+/// ToUnicode maps the file carries. The text isn't in the file as text any more — the fonts are
+/// embedded and the words are glyph ids — so this is the honest way to ask what it says.
+fn pdf_words(bytes: &[u8]) -> String {
+    // A `<hex>` token at `at`: its digits and where it ends.
+    let token = |at: usize| -> Option<(&[u8], usize)> {
+        let close = bytes[at..].iter().position(|&b| b == b'>').map(|p| at + p)?;
+        let hex = &bytes[at + 1..close];
+        (!hex.is_empty() && hex.iter().all(|b| b.is_ascii_hexdigit())).then_some((hex, close + 1))
+    };
+    let number = |hex: &[u8]| u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok();
+
+    let mut glyphs: std::collections::HashMap<u16, char> = Default::default();
+    // Only inside a beginbfchar block: the font files themselves are full of stray `<…>` shapes,
+    // and reading the whole file as text would corrupt the maps. The first face wins a glyph id,
+    // since the maps come in object order and the writing is mostly the regular face.
+    let (mut i, mut mapping) = (0, false);
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"beginbfchar") {
+            mapping = true;
+            i += 11;
+        } else if bytes[i..].starts_with(b"endbfchar") {
+            mapping = false;
+            i += 9;
+        } else if mapping && bytes[i] == b'<' {
+            let mut done = false;
+            if let Some((gid_hex, after)) = token(i)
+                && bytes.get(after) == Some(&b' ')
+                && bytes.get(after + 1) == Some(&b'<')
+                && let Some((uni_hex, end)) = token(after + 1)
+            {
+                if let Some(gid) = number(gid_hex) {
+                    let units: Vec<u16> = uni_hex.chunks(4).filter_map(number).collect();
+                    if let Some(Ok(c)) = char::decode_utf16(units).next() {
+                        glyphs.entry(gid).or_insert(c);
+                    }
+                }
+                i = end;
+                done = true;
+            }
+            if !done {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut out = String::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'<' {
+            if let Some((hex, end)) = token(at)
+                && hex.len() % 4 == 0
+                && bytes.get(end..end + 3) == Some(b" Tj")
+            {
+                for chunk in hex.chunks(4) {
+                    if let Some(g) = number(chunk) && let Some(c) = glyphs.get(&g) {
+                        out.push(*c);
+                    }
+                }
+                at = end;
+                continue;
+            }
+        }
+        at += 1;
+    }
+    out
+}
+
 struct Window {
     rt: Runtime<App>,
     folder: PathBuf,
@@ -227,8 +297,10 @@ fn the_writing_menu_exports_and_prints() {
     let bytes = std::fs::read(&pdf).unwrap();
     assert!(bytes.starts_with(b"%PDF-1.4"), "{:?}", &bytes[..12.min(bytes.len())]);
     let text = String::from_utf8_lossy(&bytes);
-    assert!(text.contains("(Walked to work the long way.) Tj"), "{text}");
-    assert!(text.contains("(What else am I still not doing?) Tj"));
+    assert!(text.contains("/FontFile2") && text.contains("/Identity-H"), "the fonts are embedded, not named");
+    let words = pdf_words(&bytes);
+    assert!(words.contains("Walked to work the long way."), "{words}");
+    assert!(words.contains("What else am I still not doing?"), "{words}");
     assert!(w.rt.state.toast.as_ref().is_some_and(|t| t.text.starts_with("Exported")));
 
     // Export as HTML, from the palette.
@@ -302,7 +374,8 @@ fn a_pdf_is_a_well_formed_file() {
     let pages = text.matches("/Type /Page /").count();
     assert!(pages >= 3, "{pages} pages");
     assert!(text.contains(&format!("/Count {pages}")));
-    assert!(text.contains("(Paragraph 0, with enough words") && text.contains("(Paragraph 119, with"));
+    let words = pdf_words(&bytes);
+    assert!(words.contains("Paragraph 0, with enough words") && words.contains("Paragraph 119, with"), "{words}");
 }
 
 #[test]
