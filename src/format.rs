@@ -112,6 +112,20 @@ pub fn closes_fence(line: &str, open: usize) -> bool {
     leading(line, '`') == line.len() && line.len() >= open
 }
 
+/// `![alt](src)`, a picture on a line of its own: its alt text and its link. A link to the web
+/// isn't a picture, and nor is one with spaces, which a link can't hold.
+pub fn picture(line: &str) -> Option<(&str, &str)> {
+    let inner = line.strip_prefix("![")?.strip_suffix(')')?;
+    let (alt, src) = inner.split_once("](")?;
+    let plain = !alt.contains(['[', ']']) && !src.is_empty() && !src.contains(|c: char| c.is_whitespace() || c == '(' || c == ')') && !src.contains("://");
+    plain.then_some((alt, src))
+}
+
+/// What a block says where its words are wanted, such as a title: a picture's alt text.
+pub fn words(text: &str) -> &str {
+    picture(text.trim()).map_or(text, |(alt, _)| alt)
+}
+
 /// How many times `c`, an ASCII character, repeats at the start of `s`.
 fn leading(s: &str, c: char) -> usize {
     s.len() - s.trim_start_matches(c).len()
@@ -202,6 +216,12 @@ pub fn parse_body(lines: &[&str]) -> TextEdit {
         }
         let (block, rest) = block_of(line);
         let (rest, mut broken) = break_at_end(rest, lines.get(i));
+        // A picture is a line of its own, however the lines around it read.
+        if block == Block::Paragraph && !broken && picture(rest.trim()).is_some() {
+            b.line(Block::Paragraph, None, rest.trim());
+            open = false;
+            continue;
+        }
         let quote = block == Block::Quote && b.blocks.last() == Some(&Block::Quote);
         if open && (block == Block::Paragraph || quote) {
             b.text.push(' ');
@@ -311,6 +331,11 @@ fn write_lines(edit: &TextEdit, entry: bool) -> String {
             Block::Bullet(l) if !soft => numbers[(l.min(3) as usize)..].fill(0),
             _ if !line.block.is_list() => numbers = [0; 4],
             _ => {}
+        }
+        // A picture's link is written as it is, its brackets and all.
+        if line.block == Block::Paragraph && !soft && picture(text.trim()).is_some() {
+            out.push_str(text.trim());
+            continue;
         }
         match line.block {
             Block::Code => {

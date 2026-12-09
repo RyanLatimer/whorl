@@ -6,6 +6,7 @@ pub mod format;
 pub mod icons;
 pub mod journal;
 pub mod layout;
+pub mod picture;
 pub mod search;
 pub mod theme;
 pub mod tree;
@@ -22,6 +23,7 @@ pub fn program(init: fn() -> App) -> rune::App<App> {
         fonts: view::FONTS,
         families: ("Geist", "Geist Mono"),
         poll: Some(app::poll),
+        setup: Some(|s, waker| s.pictures = rune::ImageCache::new(waker)),
         ..rune::AppSpec::new("Whorl", (1360.0, 860.0), init, view::view)
     };
     rune::set_app_icon(include_bytes!("../assets/icon-256.png").to_vec()).ok();

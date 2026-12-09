@@ -2,18 +2,20 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use rune::{Block, CloseResponse, Key, KeyEvent, Mark, Mods, TextEdit, Tx, prefs::Prefs};
+use rune::{Block, ClipboardContent, CloseResponse, ImageCache, Key, KeyEvent, Mark, Mods, TextEdit, Tx, prefs::Prefs};
 
 pub use crate::journal::Page;
 use crate::journal::{self, Day, Journal, Note};
 use crate::search::{self, Query};
 use crate::tree::{Id, ROOT, Tree, blank};
 use crate::update::{self, News};
-use crate::{layout, theme, typing};
+use crate::{layout, picture, theme, typing};
 
 const AUTOSAVE: f64 = 0.6;
 const TOAST: f64 = 6.0;
@@ -261,6 +263,11 @@ pub struct App {
     pub listed: u64,
     prefs: Prefs,
     scratch: TextEdit,
+    /// Decodes pictures on other threads, and wakes the window when one's ready. Its waker is set
+    /// at startup.
+    pub pictures: ImageCache,
+    /// How many pixels wide and tall each picture is, once its header has been read.
+    sizes: RefCell<HashMap<PathBuf, [u32; 2]>>,
 }
 
 impl App {
@@ -319,6 +326,8 @@ impl App {
             listed: 0,
             prefs,
             scratch: TextEdit::default(),
+            pictures: ImageCache::new(Arc::new(|| {})),
+            sizes: RefCell::default(),
         }
     }
 
@@ -347,7 +356,7 @@ impl App {
 
     /// Whether a block is shown in full.
     pub fn is_open(&self, id: Id) -> bool {
-        if !self.fold || self.tree.is_paragraph(id) || self.tree[id].is_blank() {
+        if !self.fold || self.tree.is_paragraph(id) || self.tree[id].is_blank() || self.tree.picture(id).is_some() {
             return true;
         }
         self.me.is_some_and(|me| self.tree[id].parent == me || self.tree.chain(me).contains(&id))
@@ -768,6 +777,9 @@ impl App {
         if !self.tree.has(id) || self.tree[id].body.is_composing() {
             return false;
         }
+        if self.tree.picture(id).is_some() && self.picture_key(id, ev, tx) {
+            return true;
+        }
         let m = ev.mods;
         let plain = !m.shift && !m.cmd && !m.ctrl && !m.alt && !m.logo;
         let is_blank = self.tree[id].is_blank() && self.tree[id].kids.is_empty();
@@ -920,8 +932,33 @@ impl App {
         }
     }
 
-    /// An address pasted over some words links them.
-    pub fn paste(&mut self, id: Id, text: &str, tx: &mut Tx) -> bool {
+    /// An address pasted over some words links them. A picture, or a picture file, goes in after
+    /// the block it was pasted into.
+    pub fn paste(&mut self, id: Id, content: &ClipboardContent, tx: &mut Tx) -> bool {
+        if let Some(image) = content.image() {
+            if let Some(kept) = self.keep("png", |to| std::fs::write(to, image.png())) {
+                self.insert_pictures(Some(id), vec![kept], tx);
+            }
+            return true;
+        }
+        let files: Vec<&PathBuf> = content.files().iter().filter(|f| picture::is_picture_file(f)).collect();
+        if !files.is_empty() {
+            let kept = self.keep_files(&files);
+            self.insert_pictures(Some(id), kept, tx);
+            return true;
+        }
+        let text = content.text();
+        // A picture has no words of its own, so typed or pasted text goes in after it.
+        if self.tree.picture(id).is_some() {
+            if !text.is_empty() {
+                self.beside(id, tx);
+                if let Some(new) = self.me {
+                    let _ = self.field(new).paste(text);
+                    self.typed(new, tx);
+                }
+            }
+            return true;
+        }
         let url = text.trim();
         let is_url = (url.starts_with("https://") || url.starts_with("http://")) && !url.contains(char::is_whitespace);
         let body = self.field(id);
@@ -931,6 +968,146 @@ impl App {
         body.set_link(Some(url));
         self.step(tx);
         true
+    }
+
+    /// Files dropped on the window: pictures go in, and anything else opens as a page.
+    pub fn dropped(&mut self, files: &[PathBuf], tx: &mut Tx) {
+        let pictures: Vec<&PathBuf> = files.iter().filter(|f| picture::is_picture_file(f)).collect();
+        if pictures.is_empty() {
+            if let Some(path) = files.first() {
+                self.go(Page::File(path.clone()), tx);
+            }
+            return;
+        }
+        let kept = self.keep_files(&pictures);
+        let after = self.me;
+        self.insert_pictures(after, kept, tx);
+    }
+
+    // ---- pictures ----
+
+    /// A picture has no words to type in, so its keys are for the blocks around it: Enter and
+    /// Tab make a new block after it or a thought under it, and typing starts a new paragraph.
+    fn picture_key(&mut self, id: Id, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let m = ev.mods;
+        let bare = !m.cmd && !m.ctrl && !m.alt && !m.logo;
+        match &ev.key {
+            Key::Backspace | Key::Delete if !m.cmd && !m.ctrl && !m.alt => self.delete(id, tx),
+            Key::Enter if !m.alt => self.beside(id, tx),
+            Key::Tab if bare && !m.shift => self.led_to(id, tx),
+            Key::Up | Key::Left if bare => match self.above(id) {
+                Some(to) => self.focus(to, Some(usize::MAX), tx),
+                None if self.tree.is_paragraph(id) && matches!(self.page, Page::Note(_)) => self.focus_title(tx),
+                None => {}
+            },
+            Key::Down | Key::Right if bare => {
+                if let Some(to) = self.below(id) {
+                    self.focus(to, Some(0), tx);
+                }
+            }
+            Key::Text(text) if bare => {
+                self.beside(id, tx);
+                if let Some(new) = self.me {
+                    self.field(new).insert_user(text);
+                    self.typed(new, tx);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The folder the page is in, which its pictures are linked from.
+    pub fn page_dir(&self) -> PathBuf {
+        self.file(&self.page).parent().map_or_else(|| self.journal.folder.clone(), Path::to_owned)
+    }
+
+    /// The file a picture's link points to. A page that's been moved may have a link that's
+    /// wrong now, so a picture is found by its name in the attachments folder too.
+    pub fn picture_file(&self, src: &str) -> Option<PathBuf> {
+        let here = picture::resolve(&self.page_dir(), src);
+        if here.exists() {
+            return Some(here);
+        }
+        let found = self.in_attachments(src);
+        found.exists().then_some(found)
+    }
+
+    fn in_attachments(&self, src: &str) -> PathBuf {
+        let name = src.rsplit('/').next().unwrap_or(src).replace("%20", " ");
+        self.journal.folder.join(picture::FOLDER).join(name)
+    }
+
+    /// How big a picture is. Its header is read once.
+    pub fn picture_size(&self, file: &Path) -> Option<[u32; 2]> {
+        if let Some(size) = self.sizes.borrow().get(file) {
+            return Some(*size);
+        }
+        let size = picture::size(file)?;
+        self.sizes.borrow_mut().insert(file.to_owned(), size);
+        Some(size)
+    }
+
+    /// Copies a picture into the attachments folder, or says why it couldn't.
+    fn keep(&mut self, ext: &str, write: impl FnOnce(&Path) -> std::io::Result<()>) -> Option<PathBuf> {
+        match picture::store(&self.journal.folder.join(picture::FOLDER), ext, write) {
+            Ok(path) => Some(path),
+            Err(e) => {
+                self.say(format!("Couldn’t keep that picture: {e}."));
+                None
+            }
+        }
+    }
+
+    fn keep_files(&mut self, files: &[&PathBuf]) -> Vec<PathBuf> {
+        let mut kept = vec![];
+        for &from in files {
+            let ext = from.extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase();
+            kept.extend(self.keep(&ext, |to| std::fs::copy(from, to).map(drop)));
+        }
+        kept
+    }
+
+    /// Puts pictures in after `after`, or the last paragraph, one block each. An empty block takes
+    /// the first, and a fresh one after them all is where typing goes on.
+    fn insert_pictures(&mut self, after: Option<Id>, kept: Vec<PathBuf>, tx: &mut Tx) {
+        if kept.is_empty() {
+            return;
+        }
+        let dir = self.page_dir();
+        let mut at = after.filter(|&id| self.tree.has(id)).unwrap_or_else(|| *self.tree.paragraphs().last().expect("a paragraph"));
+        for (n, path) in kept.iter().enumerate() {
+            let text = TextEdit::new(format!("![]({})", picture::link(&dir, path))).rich();
+            if n == 0 && self.tree[at].is_blank() && self.tree[at].kids.is_empty() {
+                *self.field(at) = text;
+            } else {
+                let (parent, place) = (self.tree[at].parent, self.tree.place(at));
+                at = self.tree.add(parent, place + 1, text);
+            }
+        }
+        let (parent, place) = (self.tree[at].parent, self.tree.place(at));
+        let next = self.tree.add(parent, place + 1, blank());
+        self.me = Some(next);
+        self.step(tx);
+        self.focus(next, Some(0), tx);
+    }
+
+    /// A picture that's moved with its page is found by name, and its link put right the next
+    /// time the page is written.
+    fn heal_pictures(&mut self) {
+        let dir = self.page_dir();
+        for id in self.tree.order() {
+            let Some((alt, src)) = self.tree.picture(id).map(|(a, s)| (a.to_owned(), s.to_owned())) else { continue };
+            if picture::resolve(&dir, &src).exists() {
+                continue;
+            }
+            let found = self.in_attachments(&src);
+            if found.exists()
+                && let Some(body) = self.tree.body(id)
+            {
+                *body = TextEdit::new(format!("![{alt}]({})", picture::link(&dir, &found))).rich();
+            }
+        }
     }
 
     // ---- pages and files ----
@@ -1169,6 +1346,7 @@ impl App {
             self.say(format!("Couldn’t rename {}: {e}.", self.path().display()));
             return false;
         }
+        self.heal_pictures();
         let (path, source) = (self.path(), self.source());
         let found = match std::fs::read_to_string(&path) {
             Ok(s) => Some(s),

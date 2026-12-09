@@ -2,11 +2,13 @@
 
 use jiff::civil::Date;
 use rune::{
-    Block, CaretStyle, Color, Cursor, Cx, Edge, El, HelpLook, Icon, RichStyle, ScrollSpec, Span, Spring, Transition, Tx, col, edit_access, el, icon, row, text, text_input,
+    Block, CaretStyle, Color, Cursor, Cx, Edge, El, HelpLook, Icon, RichStyle, ScrollSpec, Span, Spring, SurfaceFit, TextEdit, Transition, Tx, col, edit_access, el, icon, row,
+    text, text_input,
 };
+use std::path::PathBuf;
 
 use crate::app::{Act, App, Command, Go, Item, LISTS, NAMING, Naming, On, Page, TITLE, block_key, field_key, here_key, vault_name};
-use crate::{icons, journal};
+use crate::{format, icons, journal};
 use crate::layout::{self, ENTRY_PAD, GAP_X, MID, RAIL, SIDE, THOUGHT_PAD, Widths};
 use crate::theme::{self, Theme};
 use crate::tree::{Id, ROOT, Tree};
@@ -31,6 +33,13 @@ const SIDE_MIN: f32 = 760.0;
 /// The name of the page goes here, over a field of dots, and scrolls away with it.
 const TOP: f32 = 152.0;
 const FIELD: f32 = BAR_H + 154.0;
+/// A picture is decoded this big at most, in points, and scaled down to fit its block: no taller
+/// than `PICTURE_MAX`, and no shorter than `PICTURE_MIN` however wide it is. One that's missing
+/// shows a line of what's missing.
+const PICTURE_PT: f32 = 1200.0;
+const PICTURE_MAX: f32 = 560.0;
+const PICTURE_MIN: f32 = 48.0;
+const PICTURE_MISSING: f32 = 32.0;
 /// Where the pointer is when it's nowhere near the dots.
 pub const AWAY: [f32; 2] = [-999.0, -999.0];
 /// How far the page scrolls before the bar takes over the name.
@@ -111,11 +120,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         tx.instant();
         true
     })
-    .on_drop_files(|s: &mut App, files, tx| {
-        if let Some(path) = files.first() {
-            s.go(Page::File(path.clone()), tx);
-        }
-    })
+    .on_drop_files(|s: &mut App, files, tx| s.dropped(files, tx))
 }
 
 fn side_most(w: f32) -> f32 {
@@ -193,8 +198,15 @@ fn bar(s: &App, cx: &Cx<App>, t: &Theme, w: f32) -> El {
                 line = line.child(text("›").font(theme::SMALL).color(t.muted));
             }
             let words = s.tree[id].first_line().to_owned();
+            let name = if !words.is_empty() {
+                words.clone()
+            } else if s.tree.picture(id).is_some() {
+                "Picture".into()
+            } else {
+                "Empty".into()
+            };
             line = line.child(press(format!("chain-{id}"), &words, t, move |s, tx| s.focus(id, Some(usize::MAX), tx)).h(28.0).px(6.0).shrink().min_w(28.0).max_w(170.0)
-                .child(text(if words.is_empty() { "Empty".into() } else { words.clone() }).font(theme::SMALL).color(t.muted).truncate()));
+                .child(text(name).font(theme::SMALL).color(t.muted).truncate()));
         }
         left = left.child(line);
     }
@@ -695,6 +707,49 @@ fn block(s: &App, tree: &Tree, t: &Theme, id: Id, w: f32, folded: Option<(f32, b
     b
 }
 
+/// A picture in place of its block: its file and how big it is, or that there's no file.
+#[derive(Clone, Hash, PartialEq)]
+enum Shown {
+    Found(PathBuf, [u32; 2]),
+    Missing(String),
+}
+
+impl Shown {
+    /// How tall it is in a block `w` wide: its own proportions, within the limits.
+    fn height(&self, w: f32) -> f32 {
+        match self {
+            Shown::Found(_, [pw, ph]) => (w * *ph as f32 / (*pw).max(1) as f32).clamp(PICTURE_MIN, PICTURE_MAX),
+            Shown::Missing(_) => PICTURE_MISSING,
+        }
+    }
+}
+
+/// What a block that's only a picture shows, or nothing for any other block.
+fn shown(s: &App, body: &TextEdit) -> Option<Shown> {
+    let (_, src) = format::picture(body.text.trim())?;
+    Some(match s.picture_file(src) {
+        Some(file) => {
+            // A kind of picture that has no header read is shown as if it were a little wider than tall.
+            let size = s.picture_size(&file).unwrap_or([4, 3]);
+            Shown::Found(file, size)
+        }
+        None => Shown::Missing(src.replace("%20", " ")),
+    })
+}
+
+/// A picture, scaled to fit its block, or the line that says it's missing.
+fn picture_el(s: &App, t: &Theme, id: Id, shown: &Shown, h: f32) -> El {
+    match shown {
+        Shown::Found(file, _) => {
+            let pixels = s.pictures.file_scaled(file, PICTURE_PT, 2.0).pixels().clone();
+            el().key(format!("picture-{id}")).label("Picture").w_full().h(h).radius(4.0).fill(t.hover).pixels_fit(&pixels, SurfaceFit::Fit)
+                .on_press_tx(move |s: &mut App, tx| s.focus(id, None, tx))
+        }
+        Shown::Missing(src) => row().key(format!("picture-{id}")).label("Picture not found").w_full().h(h).px(SIDE).items_center().radius(4.0).border(1.0, t.line)
+            .child(text(format!("Picture not found: {src}")).font(theme::SMALL).color(t.muted).truncate().min_w(0.0)),
+    }
+}
+
 fn field(s: &App, t: &Theme, id: Id, w: f32) -> El {
     let node = &s.tree[id];
     let paragraph = node.parent == ROOT;
@@ -706,7 +761,8 @@ fn field(s: &App, t: &Theme, id: Id, w: f32) -> El {
         (true, false, Page::Day(_)) => "And then…",
         _ => "",
     };
-    rune::memo(field_key(id), (&node.body, t.dark, w.to_bits(), hint), || {
+    let picture = shown(s, &node.body);
+    rune::memo(field_key(id), (&node.body, t.dark, w.to_bits(), hint, &picture), || {
         let body = &node.body;
         let input = text_input(body, if paragraph { theme::TEXT } else { theme::NOTE }).key(field_key(id)).label(if paragraph { "Entry" } else { "Thought" }).w(w).color(t.ink)
             .rich_style(RichStyle { code_fg: None, code_bg: t.ink.alpha(0.08), code_block_bg: t.ink.alpha(0.06), link: t.ink, quote_bar: t.wire, marker: Some(t.muted) })
@@ -715,7 +771,7 @@ fn field(s: &App, t: &Theme, id: Id, w: f32) -> El {
             .on_input_key(move |s: &mut App, ev, tx| s.key(id, ev, tx))
             .on_input_change(move |s: &mut App, tx| s.typed(id, tx))
             .on_input_selection(|s: &mut App, _| s.caret_moved())
-            .on_input_paste(move |s: &mut App, content, tx| s.paste(id, content.text(), tx))
+            .on_input_paste(move |s: &mut App, content, tx| s.paste(id, content, tx))
             .on_focus_change(move |s: &mut App, on, tx| {
                 if on {
                     s.entered(id, tx);
@@ -728,6 +784,11 @@ fn field(s: &App, t: &Theme, id: Id, w: f32) -> El {
                 });
                 url.is_some_and(|url| tx.open_url(&url).is_ok())
             });
+        // A picture's link is hidden, and the picture drawn in its place, below the line.
+        let input = match &picture {
+            Some(p) => input.conceal(std::iter::once(0..body.text.len())).line_widget(0, p.height(w), picture_el(s, t, id, p, p.height(w))),
+            None => input,
+        };
         // Space between the paragraphs of one block, which the text itself doesn't hold.
         body.paragraphs().windows(2).fold(input, |input, pair| {
             let together = pair[1].soft_break || (pair[0].block.is_list() && pair[1].block.is_list()) || (pair[0].block == pair[1].block && pair[0].block != Block::Paragraph);
