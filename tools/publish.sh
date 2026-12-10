@@ -1,7 +1,8 @@
 #!/bin/sh
 # Puts a finished Build run's downloads in the website's folder, with the signed list that Whorl
 # reads to update itself. Commit and push the website to send it out.
-#   tools/publish.sh <run id> [website]
+#   ANDROID_HOME=~/Android/Sdk tools/publish.sh <run id> [website]
+# The run is of the tag, so its jobs must have built: the release job isn't needed.
 # The key is in ~/.config/whorl-release. Without it no update can be sent, so keep a copy safe.
 set -eu
 run=$1 site=${2:-$HOME/Projects/ryanlatimer.dev}
@@ -9,7 +10,7 @@ keys=${WHORL_KEYS:-$HOME/.config/whorl-release}
 cd "$(dirname "$0")/.."
 got=$(mktemp -d)
 trap 'rm -rf "$got"' EXIT
-[ "$(gh run view "$run" --json conclusion -q .conclusion)" = success ] || { echo "Run $run didn't pass." >&2; exit 1; }
+[ "$(gh run view "$run" --json jobs -q '[.jobs[] | select(.name != "release") | .conclusion] | all(. == "success")')" = true ] || { echo "Run $run didn't pass." >&2; exit 1; }
 # The version that was built, not the one being worked on.
 commit=$(gh run view "$run" --json headSha -q .headSha)
 version=$(git show "$commit:Cargo.toml" | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)
