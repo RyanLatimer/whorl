@@ -164,3 +164,24 @@ jobs:
           cp android/app/build/outputs/apk/release/app-release-unsigned.apk out/whorl-android-unsigned.apk
       - uses: actions/upload-artifact@v4
         with: { name: whorl-android, path: out }
+
+  # The desktop downloads on ryanlatimer.dev/whorl point at the latest release here, so a tag
+  # puts them out by itself. Android isn't in it: the APK in CI is unsigned, and the signed one is
+  # made by tools/publish.sh on Ryan's machine and served from the site, like the copies the
+  # updater downloads from there.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: artifacts }
+      - name: GitHub release
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          files=$(find artifacts \( -name 'whorl-*.zip' -o -name 'whorl-*.xz' -o -name 'whorl-macos-apple-silicon.dmg' \) | sort)
+          echo "Releasing: $files"
+          gh release create "$GITHUB_REF_NAME" $files --title "Whorl ${GITHUB_REF_NAME#v}" --generate-notes \
+            || gh release upload "$GITHUB_REF_NAME" $files --clobber
