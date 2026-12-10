@@ -42,6 +42,62 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// Spawn a server on a free port and wait until it accepts connections.
+/// Retries on another port if the chosen one was taken in between (the
+/// tests run in parallel).
+fn spawn_server(data: &Path, web: Option<&Path>) -> (Child, u16) {
+    let bin = env!("CARGO_BIN_EXE_whorl-server");
+    let mut last_stderr = String::new();
+    for _ in 0..20 {
+        let port = free_port();
+        let mut command = Command::new(bin);
+        command
+            .args([
+                "--data",
+                data.to_str().unwrap(),
+                "--port",
+                &port.to_string(),
+                "--listen",
+                "127.0.0.1",
+            ])
+            .env_remove("WHORL_DATA")
+            .env_remove("WHORL_PORT")
+            .env_remove("WHORL_LISTEN")
+            .env_remove("WHORL_WEB")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(web) = web {
+            command.args(["--web", web.to_str().unwrap()]);
+        }
+        let mut child = command.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if child.try_wait().unwrap().is_none()
+                && TcpStream::connect(("127.0.0.1", port)).is_ok()
+            {
+                // A connection can be to another test's server if it took
+                // this port first; give our child a moment to fail its
+                // bind, and only trust the port if it is still running.
+                std::thread::sleep(Duration::from_millis(100));
+                if child.try_wait().unwrap().is_none() {
+                    return (child, port);
+                }
+            }
+            if child.try_wait().unwrap().is_some() {
+                last_stderr = String::new();
+                if let Some(mut pipe) = child.stderr.take() {
+                    let _ = pipe.read_to_string(&mut last_stderr);
+                }
+                break;
+            }
+            assert!(Instant::now() < deadline, "server did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    panic!("server did not start: {last_stderr}");
+}
+
 fn start(web: Option<&Path>) -> TestServer {
     let n = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!("whorl-server-test-{}-{n}", std::process::id()));
@@ -72,44 +128,7 @@ fn start(web: Option<&Path>) -> TestServer {
     assert!(!token.is_empty());
     assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
 
-    let port = free_port();
-    let mut command = Command::new(bin);
-    command
-        .args([
-            "--data",
-            data.to_str().unwrap(),
-            "--port",
-            &port.to_string(),
-            "--listen",
-            "127.0.0.1",
-        ])
-        .env_remove("WHORL_DATA")
-        .env_remove("WHORL_PORT")
-        .env_remove("WHORL_LISTEN")
-        .env_remove("WHORL_WEB")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(web) = web {
-        command.args(["--web", web.to_str().unwrap()]);
-    }
-    let mut child = command.spawn().unwrap();
-    // Wait until it accepts connections (or dies trying).
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            break;
-        }
-        if let Some(status) = child.try_wait().unwrap() {
-            let mut stderr = String::new();
-            if let Some(mut pipe) = child.stderr.take() {
-                let _ = pipe.read_to_string(&mut stderr);
-            }
-            panic!("server exited with {status}: {stderr}");
-        }
-        assert!(Instant::now() < deadline, "server did not start");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let (child, port) = spawn_server(&data, web);
     // Keep the temp dir if a web dir inside the root is in use by the caller;
     // callers pass a web dir under root before starting.
     TestServer {
@@ -288,6 +307,18 @@ fn sync_flow() {
     assert_eq!(stale.status, 409);
     assert_eq!(stale.json(), serde_json::json!({ "hash": day_hash }));
 
+    // Even the same bytes conflict without the right base.
+    let same_no_base = request(
+        port,
+        "PUT",
+        "/api/v/Journal/file/2026-12-07.whorl",
+        auth,
+        Some("none"),
+        day,
+    );
+    assert_eq!(same_no_base.status, 409);
+    assert_eq!(same_no_base.json(), serde_json::json!({ "hash": day_hash }));
+
     // The same bytes again make no new rev.
     let same = request(
         port,
@@ -401,6 +432,51 @@ fn sync_flow() {
         })
     );
 
+    // Deleting what is already gone is a no-op at the same rev, in a known
+    // vault and in an unknown one; a delete based on a hash conflicts there.
+    let again = request(
+        port,
+        "DELETE",
+        "/api/v/Journal/file/2026-12-07.whorl",
+        auth,
+        Some("none"),
+        b"",
+    );
+    assert_eq!(again.status, 200, "{}", again.text());
+    assert_eq!(again.json(), serde_json::json!({ "rev": 2, "hash": null }));
+    let unknown_delete = request(
+        port,
+        "DELETE",
+        "/api/v/Unknown/file/2026-12-07.whorl",
+        auth,
+        Some("none"),
+        b"",
+    );
+    assert_eq!(unknown_delete.status, 200);
+    assert_eq!(
+        unknown_delete.json(),
+        serde_json::json!({ "rev": 0, "hash": null })
+    );
+    let unknown_conflict = request(
+        port,
+        "DELETE",
+        "/api/v/Unknown/file/2026-12-07.whorl",
+        auth,
+        Some(&day_hash),
+        b"",
+    );
+    assert_eq!(unknown_conflict.status, 409);
+    assert_eq!(unknown_conflict.json(), serde_json::json!({ "hash": null }));
+    let absent = request(
+        port,
+        "GET",
+        "/api/v/Journal/file/Notes/Nope.whorl",
+        auth,
+        None,
+        b"",
+    );
+    assert_eq!(absent.status, 404);
+
     // Traversal and non-syncing paths are rejected, and nothing escapes the vault.
     for path in [
         "/api/v/Journal/file/%2e%2e%2fevil.whorl",
@@ -414,12 +490,66 @@ fn sync_flow() {
         let r = request(port, "PUT", path, auth, Some("none"), b"evil\n");
         assert_eq!(r.status, 400, "{path}: {}", r.text());
     }
+    let long = request(
+        port,
+        "PUT",
+        &format!("/api/v/Journal/file/Notes/{}.whorl", "a".repeat(300)),
+        auth,
+        Some("none"),
+        b"evil\n",
+    );
+    assert_eq!(long.status, 400, "{}", long.text());
     assert!(!server.root.join("data/vaults/evil.whorl").exists());
     assert!(!server.root.join("data/evil.whorl").exists());
     assert!(!server.root.join("evil.whorl").exists());
     // The log itself is untouched by the rejected puts.
     let log = std::fs::read_to_string(server.root.join("data/vaults/Journal/.sync/log")).unwrap();
     assert_eq!(log.lines().count(), 2);
+
+    // A write that conflicts on a vault that does not exist does not
+    // conjure the vault into being.
+    let ghost = request(
+        port,
+        "PUT",
+        "/api/v/Ghost/file/2026-12-07.whorl",
+        auth,
+        Some(&day_hash),
+        day,
+    );
+    assert_eq!(ghost.status, 409);
+    assert_eq!(ghost.json(), serde_json::json!({ "hash": null }));
+    let vaults = request(port, "GET", "/api/vaults", auth, None, b"");
+    assert_eq!(vaults.json(), serde_json::json!({ "vaults": ["Journal"] }));
+
+    // An empty file syncs like any other.
+    let empty_hash = sha256_hex(b"");
+    let put = request(
+        port,
+        "PUT",
+        "/api/v/Journal/file/Attachments/empty.png",
+        auth,
+        Some("none"),
+        b"",
+    );
+    assert_eq!(put.status, 200, "{}", put.text());
+    assert_eq!(
+        put.json(),
+        serde_json::json!({ "rev": 3, "hash": empty_hash })
+    );
+    let got = request(
+        port,
+        "GET",
+        "/api/v/Journal/file/Attachments/empty.png",
+        auth,
+        None,
+        b"",
+    );
+    assert_eq!(got.status, 200);
+    assert!(got.body.is_empty());
+    assert_eq!(
+        got.headers.get("x-hash").map(String::as_str),
+        Some(empty_hash.as_str())
+    );
 }
 
 #[test]
@@ -470,6 +600,22 @@ fn nested_and_attachment_paths() {
         b"",
     );
     assert_eq!(changes.json()["files"].as_array().unwrap().len(), 2);
+
+    // A vault name with a non-ASCII letter round-trips through percent-encoding.
+    let put = request(
+        port,
+        "PUT",
+        "/api/v/Caf%C3%A9/file/2026-12-07.whorl",
+        auth,
+        Some("none"),
+        note,
+    );
+    assert_eq!(put.status, 200, "{}", put.text());
+    let vaults = request(port, "GET", "/api/vaults", auth, None, b"");
+    assert_eq!(
+        vaults.json(),
+        serde_json::json!({ "vaults": ["Café", "My Vault"] })
+    );
 }
 
 #[test]
@@ -500,6 +646,13 @@ fn static_web_and_missing_web() {
         request(port, "GET", "/nope.js", None, None, b"").status,
         404
     );
+    // HEAD answers carry no body, even for errors.
+    let head = request(port, "HEAD", "/", None, None, b"");
+    assert_eq!(head.status, 200);
+    assert!(head.body.is_empty(), "HEAD body: {}", head.text());
+    let head = request(port, "HEAD", "/nope.js", None, None, b"");
+    assert_eq!(head.status, 404);
+    assert!(head.body.is_empty(), "HEAD body: {}", head.text());
     assert_eq!(
         request(port, "GET", "/../Cargo.toml", None, None, b"").status,
         400
@@ -516,6 +669,9 @@ fn static_web_and_missing_web() {
             .get("content-type")
             .is_some_and(|v| v.starts_with("text/plain"))
     );
+    let head = request(bare.port, "HEAD", "/", None, None, b"");
+    assert_eq!(head.status, 200);
+    assert!(head.body.is_empty(), "HEAD body: {}", head.text());
 }
 
 #[test]
@@ -540,30 +696,7 @@ fn index_is_rebuilt_from_the_log_on_restart() {
     drop(first);
 
     // Start again on the same data folder, same token file.
-    let port = free_port();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_whorl-server"))
-        .args([
-            "--data",
-            root.join("data").to_str().unwrap(),
-            "--port",
-            &port.to_string(),
-            "--listen",
-            "127.0.0.1",
-        ])
-        .env_remove("WHORL_DATA")
-        .env_remove("WHORL_PORT")
-        .env_remove("WHORL_LISTEN")
-        .env_remove("WHORL_WEB")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let (mut child, port) = spawn_server(&root.join("data"), None);
     let got = request(
         port,
         "GET",
@@ -586,6 +719,137 @@ fn index_is_rebuilt_from_the_log_on_restart() {
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn disk_divergence_is_500_until_restart_adopts_it() {
+    let server = start(None);
+    let token = server.token.clone();
+    let auth = Some(token.as_str());
+    let put = request(
+        server.port,
+        "PUT",
+        "/api/v/Journal/file/2026-12-07.whorl",
+        auth,
+        Some("none"),
+        b"# Old\n",
+    );
+    assert_eq!(put.status, 200, "{}", put.text());
+
+    // The file changes behind the server's back, as after a crash between
+    // writing a file and logging it.
+    let on_disk = server.root.join("data/vaults/Journal/2026-12-07.whorl");
+    let new = b"# New\n";
+    std::fs::write(&on_disk, new).unwrap();
+    let new_hash = sha256_hex(new);
+
+    // While running, the server will not serve bytes under the logged hash.
+    let got = request(
+        server.port,
+        "GET",
+        "/api/v/Journal/file/2026-12-07.whorl",
+        auth,
+        None,
+        b"",
+    );
+    assert_eq!(got.status, 500, "{}", got.text());
+
+    // On restart the log is corrected to the disk, as a new rev, and the
+    // vault carries on from there.
+    let root = server.root.clone();
+    let mut server = server;
+    server.keep = true;
+    drop(server);
+    let (mut child, port) = spawn_server(&root.join("data"), None);
+    let got = request(
+        port,
+        "GET",
+        "/api/v/Journal/file/2026-12-07.whorl",
+        auth,
+        None,
+        b"",
+    );
+    assert_eq!(got.status, 200, "{}", got.text());
+    assert_eq!(got.body, new);
+    assert_eq!(
+        got.headers.get("x-hash").map(String::as_str),
+        Some(new_hash.as_str())
+    );
+    let changes = request(
+        port,
+        "GET",
+        "/api/v/Journal/changes?since=0",
+        auth,
+        None,
+        b"",
+    );
+    assert_eq!(
+        changes.json(),
+        serde_json::json!({
+            "rev": 2,
+            "files": [{ "path": "2026-12-07.whorl", "hash": new_hash, "rev": 2 }]
+        })
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn concurrent_puts_with_one_base_have_one_winner() {
+    let server = start(None);
+    let token = server.token.clone();
+    let port = server.port;
+    let bodies: Vec<&[u8]> = vec![b"first\n", b"second\n"];
+    let threads: Vec<_> = bodies
+        .iter()
+        .map(|body| {
+            let body: &[u8] = body;
+            let token = token.clone();
+            std::thread::spawn(move || {
+                request(
+                    port,
+                    "PUT",
+                    "/api/v/Journal/file/2026-12-07.whorl",
+                    Some(&token),
+                    Some("none"),
+                    body,
+                )
+                .status
+            })
+        })
+        .collect();
+    let mut statuses: Vec<u16> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 409]);
+
+    // One write landed and the log agrees with it; nothing was torn.
+    let changes = request(
+        port,
+        "GET",
+        "/api/v/Journal/changes?since=0",
+        Some(&token),
+        None,
+        b"",
+    );
+    assert_eq!(changes.json()["rev"], 1);
+    let hash = changes.json()["files"][0]["hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let got = request(
+        port,
+        "GET",
+        "/api/v/Journal/file/2026-12-07.whorl",
+        Some(&token),
+        None,
+        b"",
+    );
+    assert_eq!(
+        got.headers.get("x-hash").map(String::as_str),
+        Some(hash.as_str())
+    );
+    assert!(bodies.contains(&got.body.as_slice()));
 }
 
 #[test]
@@ -613,6 +877,14 @@ fn device_commands() {
     let second = run(&["add-device", "Phone"]);
     assert!(second.status.success());
 
+    // Names with edge whitespace or newlines would corrupt the devices file.
+    for bad in [" Laptop", "Laptop ", "a\nb", "a\rb", ""] {
+        assert!(
+            !run(&["add-device", bad]).status.success(),
+            "{bad:?} was accepted"
+        );
+    }
+
     let listed = run(&["devices"]);
     assert_eq!(String::from_utf8(listed.stdout).unwrap(), "Laptop\nPhone\n");
 
@@ -629,6 +901,23 @@ fn device_commands() {
     let listed = run(&["devices"]);
     assert_eq!(String::from_utf8(listed.stdout).unwrap(), "Laptop\n");
     assert!(!run(&["remove-device", "Phone"]).status.success());
+
+    // Empty WHORL_* variables count as unset, not as a bad port or host.
+    let listed = Command::new(bin)
+        .args(["--data", data.to_str().unwrap()])
+        .arg("devices")
+        .env("WHORL_PORT", "")
+        .env("WHORL_LISTEN", "")
+        .env("WHORL_DATA", "")
+        .env("WHORL_WEB", "")
+        .output()
+        .unwrap();
+    assert!(
+        listed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    assert_eq!(String::from_utf8(listed.stdout).unwrap(), "Laptop\n");
 
     let _ = std::fs::remove_dir_all(&root);
 }

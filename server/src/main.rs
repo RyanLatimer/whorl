@@ -1,6 +1,6 @@
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,15 +9,18 @@ use tiny_http::{Header, Method, Response, Server};
 const MAX_BODY: u64 = 256 * 1024 * 1024;
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+/// Lock, recovering from a poisoned mutex so one bad request cannot wedge
+/// a vault (or every vault) for the life of the process.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn percent_decode(s: &str, plus_as_space: bool) -> Result<String, ()> {
@@ -65,10 +68,14 @@ fn syncable(path: &str) -> bool {
         return false;
     }
     let parts: Vec<&str> = path.split('/').collect();
-    if parts
-        .iter()
-        .any(|p| p.is_empty() || *p == "." || *p == ".." || *p == ".sync" || *p == ".history")
-    {
+    if parts.iter().any(|p| {
+        p.is_empty()
+            || p.len() > 255
+            || *p == "."
+            || *p == ".."
+            || *p == ".sync"
+            || *p == ".history"
+    }) {
         return false;
     }
     if path == ".whorl-lock" {
@@ -80,7 +87,6 @@ fn syncable(path: &str) -> bool {
     path.ends_with(".whorl")
 }
 
-#[derive(Clone)]
 struct Entry {
     rev: u64,
     path: String,
@@ -89,9 +95,8 @@ struct Entry {
 
 struct VaultState {
     rev: u64,
-    entries: Vec<Entry>,
-    // Latest hash per path; a key with None is a tombstone.
-    files: HashMap<String, Option<String>>,
+    // Latest entry per path; its hash is None after a delete.
+    latest: HashMap<String, Entry>,
 }
 
 struct Device {
@@ -113,7 +118,7 @@ impl State {
     /// The state for a vault, loaded from its log. With `create`, the vault's
     /// folders are made if they are not there yet.
     fn vault(&self, name: &str, create: bool) -> Option<Arc<Mutex<VaultState>>> {
-        let mut vaults = self.vaults.lock().unwrap();
+        let mut vaults = lock(&self.vaults);
         if let Some(v) = vaults.get(name) {
             return Some(v.clone());
         }
@@ -130,7 +135,7 @@ impl State {
     }
 
     fn vault_names(&self) -> Vec<String> {
-        let mut names: HashSet<String> = self.vaults.lock().unwrap().keys().cloned().collect();
+        let mut names: HashSet<String> = lock(&self.vaults).keys().cloned().collect();
         let root = self.data.join("vaults");
         if let Ok(entries) = std::fs::read_dir(&root) {
             for entry in entries.flatten() {
@@ -150,37 +155,90 @@ impl State {
     }
 }
 
-/// Rebuild a vault's index from its `.sync/log`.
+/// Hash a file by streaming it, so a big attachment loads in constant memory.
+fn file_hash(path: &Path) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            return Some(hex(&hasher.finalize()));
+        }
+        hasher.update(&buffer[..read]);
+    }
+}
+
+/// Rebuild a vault's index from its `.sync/log`, then make the log match the
+/// files that are actually there. A crash between the log and the file write
+/// (either order a crash can land) leaves the two disagreeing; the disk is
+/// what can be served, so a corrective entry is logged for each such path.
 fn load_vault(dir: &Path) -> VaultState {
     let mut state = VaultState {
         rev: 0,
-        entries: Vec::new(),
-        files: HashMap::new(),
+        latest: HashMap::new(),
     };
-    let Ok(log) = std::fs::read_to_string(dir.join(".sync").join("log")) else {
-        return state;
-    };
-    for line in log.lines() {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+    if let Ok(bytes) = std::fs::read(dir.join(".sync").join("log")) {
+        // Per line, as bytes: a torn last line (even one split inside a
+        // multi-byte character) is skipped, not allowed to lose the log.
+        for line in bytes.split(|b| *b == b'\n') {
+            let Ok(line) = std::str::from_utf8(line) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            let (Some(rev), Some(path)) = (
+                value.get("rev").and_then(|v| v.as_u64()),
+                value.get("path").and_then(|v| v.as_str()),
+            ) else {
+                continue;
+            };
+            if !syncable(path) {
+                continue;
+            }
+            let hash = match value.get("hash") {
+                Some(serde_json::Value::String(h)) => Some(h.clone()),
+                Some(serde_json::Value::Null) => None,
+                _ => continue,
+            };
+            state.rev = state.rev.max(rev);
+            state.latest.insert(
+                path.to_owned(),
+                Entry {
+                    rev,
+                    path: path.to_owned(),
+                    hash,
+                },
+            );
+        }
+    }
+    let mut paths: Vec<String> = state.latest.keys().cloned().collect();
+    paths.sort();
+    for path in paths {
+        let on_disk = dir.join(&path);
+        // The hash of what is on disk, or None if nothing is there.
+        let disk_hash = if on_disk.is_file() {
+            match file_hash(&on_disk) {
+                Some(hash) => Some(hash),
+                None => continue,
+            }
+        } else if on_disk.exists() {
             continue;
+        } else {
+            None
         };
-        let (Some(rev), Some(path)) = (
-            value.get("rev").and_then(|v| v.as_u64()),
-            value.get("path").and_then(|v| v.as_str()),
-        ) else {
+        if disk_hash == state.latest[&path].hash {
             continue;
+        }
+        state.rev += 1;
+        let entry = Entry {
+            rev: state.rev,
+            path: path.clone(),
+            hash: disk_hash,
         };
-        let hash = match value.get("hash") {
-            Some(serde_json::Value::String(h)) => Some(h.clone()),
-            _ => None,
-        };
-        state.rev = state.rev.max(rev);
-        state.files.insert(path.to_owned(), hash.clone());
-        state.entries.push(Entry {
-            rev,
-            path: path.to_owned(),
-            hash,
-        });
+        let _ = append_log(dir, &entry);
+        state.latest.insert(path, entry);
     }
     state
 }
@@ -195,6 +253,13 @@ fn tmp_path(dir: &Path) -> PathBuf {
         n,
         hex(&random)
     ))
+}
+
+/// Best effort: make a rename or a new file in this folder survive a crash.
+fn sync_dir(dir: &Path) {
+    if let Ok(dir) = std::fs::File::open(dir) {
+        let _ = dir.sync_all();
+    }
 }
 
 /// Write a file beside its target and rename it over, so a reader never
@@ -213,7 +278,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
                 let result = file
                     .write_all(bytes)
                     .and_then(|()| file.sync_all())
-                    .and_then(|()| std::fs::rename(&tmp, path));
+                    .and_then(|()| std::fs::rename(&tmp, path))
+                    .map(|()| sync_dir(parent));
                 if result.is_err() {
                     let _ = std::fs::remove_file(&tmp);
                 }
@@ -227,21 +293,33 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 fn append_log(dir: &Path, entry: &Entry) -> std::io::Result<()> {
-    let sync_dir = dir.join(".sync");
-    std::fs::create_dir_all(&sync_dir)?;
-    let line = serde_json::json!({
+    let folder = dir.join(".sync");
+    std::fs::create_dir_all(&folder)?;
+    let mut text = serde_json::json!({
         "rev": entry.rev,
         "path": entry.path,
         "hash": entry.hash,
     })
     .to_string();
+    text.push('\n');
     let mut file = std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
-        .open(sync_dir.join("log"))?;
-    file.write_all(line.as_bytes())?;
-    file.write_all(b"\n")?;
-    file.sync_all()
+        .open(folder.join("log"))?;
+    // A crash can leave a torn last line with no newline; start this entry
+    // on its own line instead of gluing it to the torn one.
+    if file.metadata()?.len() > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0u8; 1];
+        if file.read(&mut last)? == 1 && last[0] != b'\n' {
+            file.write_all(b"\n")?;
+        }
+    }
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    sync_dir(&folder);
+    Ok(())
 }
 
 /// A trash path that does not overwrite a file already trashed.
@@ -272,13 +350,15 @@ fn devices_path(data: &Path) -> PathBuf {
 }
 
 fn load_devices(data: &Path) -> Vec<Device> {
-    let Ok(text) = std::fs::read_to_string(devices_path(data)) else {
+    let Ok(bytes) = std::fs::read(devices_path(data)) else {
         return Vec::new();
     };
+    // Lossy on purpose: one bad byte in a name must not lock every device out.
+    let text = String::from_utf8_lossy(&bytes);
     text.lines()
         .filter_map(|line| line.split_once(' '))
         .map(|(hash, name)| Device {
-            hash: hash.trim().to_owned(),
+            hash: hash.trim().to_ascii_lowercase(),
             name: name.trim().to_owned(),
         })
         .filter(|d| !d.hash.is_empty() && !d.name.is_empty())
@@ -302,7 +382,10 @@ fn authorized(headers: &[(String, String)], data: &Path) -> bool {
         return false;
     };
     let value = value.trim();
-    if value.len() < 7 || !value[..7].eq_ignore_ascii_case("bearer ") {
+    let Some(scheme) = value.get(..7) else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("bearer ") {
         return false;
     }
     let hash = sha256_hex(value[7..].trim().as_bytes());
@@ -370,14 +453,12 @@ fn handle_changes(state: &State, vault: &str, since: u64) -> Response<std::io::C
     let Some(arc) = state.vault(vault, false) else {
         return json_response(200, serde_json::json!({ "rev": 0, "files": [] }));
     };
-    let vault_state = arc.lock().unwrap();
-    let mut latest: HashMap<String, Entry> = HashMap::new();
-    for entry in &vault_state.entries {
-        if entry.rev > since {
-            latest.insert(entry.path.clone(), entry.clone());
-        }
-    }
-    let mut files: Vec<Entry> = latest.into_values().collect();
+    let vault_state = lock(&arc);
+    let mut files: Vec<&Entry> = vault_state
+        .latest
+        .values()
+        .filter(|e| e.rev > since)
+        .collect();
     files.sort_by(|a, b| a.rev.cmp(&b.rev).then_with(|| a.path.cmp(&b.path)));
     let files: Vec<serde_json::Value> = files
         .iter()
@@ -393,24 +474,52 @@ fn handle_get_file(state: &State, vault: &str, path: &str) -> Response<std::io::
     let Some(arc) = state.vault(vault, false) else {
         return not_found();
     };
-    let vault_state = arc.lock().unwrap();
-    match vault_state.files.get(path) {
-        Some(Some(_)) => {}
-        _ => return not_found(),
-    }
+    let vault_state = lock(&arc);
+    let Some(expected) = vault_state.latest.get(path).and_then(|e| e.hash.clone()) else {
+        return not_found();
+    };
     match std::fs::read(state.vault_dir(vault).join(path)) {
         Ok(bytes) => {
             let hash = sha256_hex(&bytes);
+            if hash != expected {
+                // The disk and the log disagree (edited outside the server,
+                // say). Do not hand out bytes under the wrong hash.
+                return server_error();
+            }
             Response::from_data(bytes)
                 .with_header(Header::from_bytes(b"X-Hash", hash.as_bytes()).unwrap())
                 .with_header(
                     Header::from_bytes(b"Content-Type", b"application/octet-stream").unwrap(),
                 )
         }
-        Err(_) => not_found(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => not_found(),
+        Err(_) => server_error(),
     }
 }
 
+/// The hash the log last recorded for a path, if it is present.
+fn current_hash(vault_state: &VaultState, path: &str) -> Option<String> {
+    vault_state.latest.get(path).and_then(|e| e.hash.clone())
+}
+
+/// The log entry was appended but the file side failed, so log the old hash
+/// again and leave memory matching the log.
+fn roll_back(vault_state: &mut VaultState, dir: &Path, committed: Entry, current: Option<String>) {
+    let back = Entry {
+        rev: committed.rev + 1,
+        path: committed.path.clone(),
+        hash: current,
+    };
+    if append_log(dir, &back).is_ok() {
+        vault_state.rev = back.rev;
+        vault_state.latest.insert(back.path.clone(), back);
+    } else {
+        vault_state.rev = committed.rev;
+        vault_state.latest.insert(committed.path.clone(), committed);
+    }
+}
+
+/// Err(0) is an IO error; Err(MAX_BODY + 1) means the body was too large.
 fn read_body(reader: &mut dyn Read) -> Result<Vec<u8>, u64> {
     let mut body = Vec::new();
     match reader.take(MAX_BODY + 1).read_to_end(&mut body) {
@@ -436,11 +545,18 @@ fn handle_put(
         Err(_) => return text_response(413, "too large\n"),
     };
     let base = base_hash(headers);
-    let Some(arc) = state.vault(vault, true) else {
-        return server_error();
+    // A conflict on a vault that does not exist is still just a conflict:
+    // do not create the vault for a write that is not going to happen.
+    let arc = match state.vault(vault, false) {
+        Some(arc) => arc,
+        None if base.is_none() => match state.vault(vault, true) {
+            Some(arc) => arc,
+            None => return server_error(),
+        },
+        None => return conflict(&None),
     };
-    let mut vault_state = arc.lock().unwrap();
-    let current = vault_state.files.get(path).cloned().unwrap_or_default();
+    let mut vault_state = lock(&arc);
+    let current = current_hash(&vault_state, path);
     if current != base {
         return conflict(&current);
     }
@@ -453,22 +569,22 @@ fn handle_put(
         );
     }
     let dir = state.vault_dir(vault);
-    if write_atomic(&dir.join(path), &body).is_err() {
-        return server_error();
-    }
     let entry = Entry {
         rev: vault_state.rev + 1,
         path: path.to_owned(),
         hash: Some(hash.clone()),
     };
+    // Log first, then write the file. A crash in between is rolled back
+    // against the disk when the vault next loads (see load_vault).
     if append_log(&dir, &entry).is_err() {
         return server_error();
     }
+    if write_atomic(&dir.join(path), &body).is_err() {
+        roll_back(&mut vault_state, &dir, entry, current);
+        return server_error();
+    }
     vault_state.rev = entry.rev;
-    vault_state
-        .files
-        .insert(path.to_owned(), Some(hash.clone()));
-    vault_state.entries.push(entry);
+    vault_state.latest.insert(path.to_owned(), entry);
     json_response(
         200,
         serde_json::json!({ "rev": vault_state.rev, "hash": hash }),
@@ -490,8 +606,8 @@ fn handle_delete(
             conflict(&None)
         };
     };
-    let mut vault_state = arc.lock().unwrap();
-    let current = vault_state.files.get(path).cloned().unwrap_or_default();
+    let mut vault_state = lock(&arc);
+    let current = current_hash(&vault_state, path);
     if current != base {
         return conflict(&current);
     }
@@ -503,6 +619,15 @@ fn handle_delete(
         );
     }
     let dir = state.vault_dir(vault);
+    let entry = Entry {
+        rev: vault_state.rev + 1,
+        path: path.to_owned(),
+        hash: None,
+    };
+    // Log first, then move the file (see handle_put).
+    if append_log(&dir, &entry).is_err() {
+        return server_error();
+    }
     let src = dir.join(path);
     if src.is_file() {
         let dest = trash_path(&dir.join(".sync").join("trash"), path);
@@ -510,20 +635,12 @@ fn handle_delete(
             let _ = std::fs::create_dir_all(parent);
         }
         if std::fs::rename(&src, &dest).is_err() {
+            roll_back(&mut vault_state, &dir, entry, current);
             return server_error();
         }
     }
-    let entry = Entry {
-        rev: vault_state.rev + 1,
-        path: path.to_owned(),
-        hash: None,
-    };
-    if append_log(&dir, &entry).is_err() {
-        return server_error();
-    }
     vault_state.rev = entry.rev;
-    vault_state.files.insert(path.to_owned(), None);
-    vault_state.entries.push(entry);
+    vault_state.latest.insert(path.to_owned(), entry);
     json_response(
         200,
         serde_json::json!({ "rev": vault_state.rev, "hash": null }),
@@ -556,6 +673,15 @@ fn content_type(path: &Path) -> &'static str {
     }
 }
 
+/// A text answer for the web side, with no body on HEAD.
+fn static_text(method: &Method, status: u16, body: &str) -> Response<std::io::Cursor<Vec<u8>>> {
+    if *method == Method::Head {
+        text_response(status, "")
+    } else {
+        text_response(status, body)
+    }
+}
+
 fn handle_static(
     state: &State,
     method: &Method,
@@ -566,10 +692,10 @@ fn handle_static(
     }
     let decoded = match percent_decode(path_raw, false) {
         Ok(d) => d,
-        Err(()) => return bad_request(),
+        Err(()) => return static_text(method, 400, "bad request\n"),
     };
     if decoded.contains('\\') || decoded.contains('\0') {
-        return bad_request();
+        return static_text(method, 400, "bad request\n");
     }
     let rel = decoded.trim_start_matches('/');
     let mut parts: Vec<&str> = Vec::new();
@@ -578,7 +704,7 @@ fn handle_static(
             continue;
         }
         if part == ".." {
-            return bad_request();
+            return static_text(method, 400, "bad request\n");
         }
         parts.push(part);
     }
@@ -588,9 +714,9 @@ fn handle_static(
             state.web.display()
         );
         return if parts.is_empty() {
-            text_response(200, &note)
+            static_text(method, 200, &note)
         } else {
-            text_response(404, &note)
+            static_text(method, 404, &note)
         };
     }
     let mut dest = state.web.clone();
@@ -600,14 +726,15 @@ fn handle_static(
     if dest.is_dir() {
         dest.push("index.html");
     }
-    if parts.is_empty() {
-        dest = state.web.join("index.html");
-    }
     if !dest.is_file() {
-        return not_found();
+        return static_text(method, 404, "not found\n");
     }
-    let Ok(bytes) = std::fs::read(&dest) else {
-        return server_error();
+    let bytes = match std::fs::read(&dest) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return static_text(method, 404, "not found\n");
+        }
+        Err(_) => return static_text(method, 500, "server error\n"),
     };
     let type_ = content_type(&dest);
     if *method == Method::Head {
@@ -756,19 +883,28 @@ fn parse_args() -> Result<(Options, Command), String> {
         }
         i += 1;
     }
+    // An empty WHORL_* variable counts as unset.
     let data = data
-        .or_else(|| std::env::var_os("WHORL_DATA").map(PathBuf::from))
+        .or_else(|| {
+            std::env::var_os("WHORL_DATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
         .unwrap_or_else(|| PathBuf::from("data"));
     let port_text = port
-        .or_else(|| std::env::var("WHORL_PORT").ok())
+        .or_else(|| std::env::var("WHORL_PORT").ok().filter(|v| !v.is_empty()))
         .unwrap_or_else(|| "8080".to_owned());
     let port: u16 = port_text
         .parse()
         .map_err(|_| format!("bad port {port_text}\n{USAGE}"))?;
     let listen = listen
-        .or_else(|| std::env::var("WHORL_LISTEN").ok())
+        .or_else(|| std::env::var("WHORL_LISTEN").ok().filter(|v| !v.is_empty()))
         .unwrap_or_else(|| "127.0.0.1".to_owned());
-    let web = web.or_else(|| std::env::var_os("WHORL_WEB").map(PathBuf::from));
+    let web = web.or_else(|| {
+        std::env::var_os("WHORL_WEB")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
     let options = Options {
         data,
         port,
@@ -793,7 +929,7 @@ fn default_web(data: &Path) -> PathBuf {
 }
 
 fn valid_device_name(name: &str) -> bool {
-    !name.trim().is_empty() && !name.contains('\n') && !name.contains('\r')
+    !name.is_empty() && name.trim() == name && !name.contains('\n') && !name.contains('\r')
 }
 
 fn add_device(data: &Path, name: &str) -> i32 {
@@ -813,10 +949,8 @@ fn add_device(data: &Path, name: &str) -> i32 {
         hash: sha256_hex(token.as_bytes()),
     };
     // A name that is already there gets a new token, and the old one stops working.
-    match devices.iter_mut().find(|d| d.name == name) {
-        Some(existing) => existing.hash = device.hash,
-        None => devices.push(device),
-    }
+    devices.retain(|d| d.name != name);
+    devices.push(device);
     match save_devices(data, &devices) {
         Ok(()) => {
             println!("{token}");
@@ -935,6 +1069,9 @@ mod tests {
         assert!(!syncable(""));
         assert!(!syncable(".whorl-lock/extra"));
         assert!(!syncable("sub/.whorl-lock"));
+        // A component longer than any filesystem allows is a 400, not a 500.
+        assert!(!syncable(&format!("Notes/{}.whorl", "a".repeat(300))));
+        assert!(!syncable(&format!("Attachments/{}", "a".repeat(300))));
     }
 
     #[test]
@@ -960,5 +1097,176 @@ mod tests {
         assert_eq!(percent_decode("a+b", true).unwrap(), "a b");
         assert!(percent_decode("%zz", false).is_err());
         assert!(percent_decode("%2", false).is_err());
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "whorl-server-unit-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn non_ascii_authorization_does_not_panic() {
+        // Bytes 0..7 of this value cut a multi-byte character in half.
+        let headers = vec![("authorization".to_owned(), "éééé".to_owned())];
+        assert!(!authorized(&headers, Path::new("no-such-data-dir")));
+        let headers = vec![("authorization".to_owned(), "Béarer x".to_owned())];
+        assert!(!authorized(&headers, Path::new("no-such-data-dir")));
+    }
+
+    #[test]
+    fn authorized_tolerates_a_messy_devices_file() {
+        let data = temp_dir("devices");
+        let laptop = sha256_hex(b"laptop-token");
+        let phone = sha256_hex(b"phone-token");
+        let mut bytes = format!(
+            "{laptop_upper} Test laptop\n",
+            laptop_upper = laptop.to_uppercase()
+        )
+        .into_bytes();
+        // A name with invalid UTF-8 must not lock every other device out.
+        bytes.extend_from_slice(phone.as_bytes());
+        bytes.push(b' ');
+        bytes.push(0xff);
+        bytes.push(b'\n');
+        std::fs::write(data.join("devices"), bytes).unwrap();
+        for token in ["laptop-token", "phone-token"] {
+            let headers = vec![("authorization".to_owned(), format!("Bearer {token}"))];
+            assert!(authorized(&headers, &data), "{token}");
+        }
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn torn_last_log_line_keeps_the_log_and_the_next_append() {
+        let dir = temp_dir("tornlog");
+        std::fs::create_dir_all(dir.join(".sync")).unwrap();
+        std::fs::create_dir_all(dir.join("Notes")).unwrap();
+        std::fs::write(dir.join("Notes/Café.whorl"), "# Café\n".as_bytes()).unwrap();
+        let hash = sha256_hex("# Café\n".as_bytes());
+        let mut bytes =
+            format!("{{\"rev\":1,\"path\":\"Notes/Café.whorl\",\"hash\":\"{hash}\"}}\n")
+                .into_bytes();
+        // A crash halfway through writing rev 2: invalid UTF-8, no newline.
+        bytes.extend_from_slice(b"{\"rev\":2,\"path\":\"Notes/\xc3");
+        std::fs::write(dir.join(".sync/log"), bytes).unwrap();
+
+        let state = load_vault(&dir);
+        assert_eq!(state.rev, 1);
+        assert_eq!(
+            state.latest["Notes/Café.whorl"].hash.as_deref(),
+            Some(hash.as_str())
+        );
+
+        // The next append lands on its own line and survives a reload.
+        let day_hash = sha256_hex(b"day\n");
+        std::fs::write(dir.join("2026-12-07.whorl"), b"day\n").unwrap();
+        append_log(
+            &dir,
+            &Entry {
+                rev: 2,
+                path: "2026-12-07.whorl".to_owned(),
+                hash: Some(day_hash.clone()),
+            },
+        )
+        .unwrap();
+        let state = load_vault(&dir);
+        assert_eq!(state.rev, 2);
+        assert_eq!(
+            state.latest["2026-12-07.whorl"].hash.as_deref(),
+            Some(day_hash.as_str())
+        );
+        assert_eq!(
+            state.latest["Notes/Café.whorl"].hash.as_deref(),
+            Some(hash.as_str())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_vault_rolls_uncommitted_entries_back_to_disk() {
+        let dir = temp_dir("diverged");
+        std::fs::create_dir_all(dir.join(".sync")).unwrap();
+        std::fs::create_dir_all(dir.join("Notes")).unwrap();
+        // The log says "old" but the disk has "new" (a write that never logged,
+        // or a logged write that never landed — either way the disk is what
+        // is actually there, so the log is corrected to match it).
+        std::fs::write(dir.join("Notes/Bread.whorl"), b"new\n").unwrap();
+        std::fs::write(dir.join("Deleted.whorl"), b"back\n").unwrap();
+        let old = sha256_hex(b"old\n");
+        let gone = sha256_hex(b"gone\n");
+        let log = format!(
+            "{{\"rev\":1,\"path\":\"Notes/Bread.whorl\",\"hash\":\"{old}\"}}\n\
+             {{\"rev\":2,\"path\":\"Gone.whorl\",\"hash\":\"{gone}\"}}\n\
+             {{\"rev\":3,\"path\":\"Deleted.whorl\",\"hash\":null}}\n\
+             {{\"rev\":4,\"path\":\"../evil.whorl\",\"hash\":\"{old}\"}}\n"
+        );
+        std::fs::write(dir.join(".sync/log"), log).unwrap();
+
+        let state = load_vault(&dir);
+        assert_eq!(
+            state.latest["Notes/Bread.whorl"].hash.as_deref(),
+            Some(sha256_hex(b"new\n").as_str())
+        );
+        // Logged as deleted but still on disk: it is back.
+        assert_eq!(
+            state.latest["Deleted.whorl"].hash.as_deref(),
+            Some(sha256_hex(b"back\n").as_str())
+        );
+        // Logged as present but missing on disk: a tombstone.
+        assert_eq!(state.latest["Gone.whorl"].hash, None);
+        // A path that could never sync is not served to clients.
+        assert!(!state.latest.contains_key("../evil.whorl"));
+
+        // Reloading is a no-op: the corrections were logged.
+        let rev = state.rev;
+        let state = load_vault(&dir);
+        assert_eq!(state.rev, rev);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_device_replaces_every_copy_of_a_name() {
+        let data = temp_dir("dedupe");
+        let file = format!(
+            "{} Laptop\n{} Laptop\n",
+            sha256_hex(b"old-one"),
+            sha256_hex(b"old-two")
+        );
+        std::fs::write(data.join("devices"), file).unwrap();
+        assert_eq!(add_device(&data, "Laptop"), 0);
+        let devices = load_devices(&data);
+        assert_eq!(devices.iter().filter(|d| d.name == "Laptop").count(), 1);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn lock_recovers_from_poison() {
+        let mutex = Arc::new(Mutex::new(1));
+        let held = mutex.clone();
+        let joined = std::thread::spawn(move || {
+            let _guard = lock(&held);
+            panic!("called out");
+        })
+        .join();
+        assert!(joined.is_err());
+        assert_eq!(*lock(&mutex), 1);
+    }
+
+    #[test]
+    fn device_name_cases() {
+        assert!(valid_device_name("Laptop"));
+        assert!(valid_device_name("Test laptop"));
+        assert!(!valid_device_name(" Laptop"));
+        assert!(!valid_device_name("Laptop "));
+        assert!(!valid_device_name(""));
+        assert!(!valid_device_name("   "));
+        assert!(!valid_device_name("a\nb"));
+        assert!(!valid_device_name("a\rb"));
     }
 }
