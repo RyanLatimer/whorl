@@ -66,13 +66,13 @@ Per vault, outside the synced files, a client keeps: server URL, token, vault na
 Each sync:
 
 1. **Pull.** `GET changes?since=rev`. For each entry, compare the local file's hash with `base`:
-   - local unchanged (`local == base`): take the server's version (download, or delete).
+   - local unchanged (`local == base`): take the server's version (download, or delete). Folders don't sync, so a delete that leaves its folder empty removes the folder too, up to but not including the top-level folders (`Notes`, `Deleted`, `Attachments`).
    - local already equals the server's: just record it.
    - both changed: **conflict**. Keep the local text as a copy, then apply the server's version; a page becomes a note in `Notes` titled `<page title> (conflict <device name> <YYYY-MM-DD HH.MM>)`, anything else is kept beside itself likewise. The page title is the ISO date for a day (`2026-12-07.whorl` at the top of the vault), the note's `# ` heading for a page that starts with one, and otherwise the file name without `.whorl`; the device name has controls and `/\:*?"<>|` replaced by spaces. Then set `base`.
 2. **Push.** Each local path differing from `base` (new and deleted included): `PUT`/`DELETE` with `X-Base: base`. On `200` set `base`; on `409` stop and sync again (the next pull resolves it).
 3. Save `rev` and `base`.
 
-Sync runs on launch, seconds after a save, on return to the front, and every 30 seconds while open. Unreachable server: carry on offline. Sync writes files; the app's outside-change watch picks them up.
+Sync runs on launch, seconds after a save or a delete, on return to the front, and every 30 seconds while open. Unreachable server: carry on offline. Sync writes files; the app's outside-change watch picks them up.
 
 If the server's rev is lower than the saved one (the server was reset or replaced), forget the saved rev and `base` and start again from rev 0, exactly like a first sync below. The last rev a client saves only ever comes from a `changes` answer, never from a push answer, so a change that landed just before our push is not skipped.
 

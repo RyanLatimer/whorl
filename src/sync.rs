@@ -446,13 +446,24 @@ pub fn write_local(folder: &Path, path: &str, bytes: &[u8]) -> std::io::Result<P
     Ok(there)
 }
 
-/// Removes `path` from the vault. Already gone is fine.
+/// Removes `path` from the vault. Already gone is fine. Folders don't sync, only the files in
+/// them, so a folder this leaves empty goes too: a folder deleted or moved on another device
+/// would otherwise stay here, empty, for good. `Notes`, `Deleted` and `Attachments` themselves
+/// stay.
 pub fn delete_local(folder: &Path, path: &str) -> std::io::Result<()> {
     match crate::vfs::remove_file(folder.join(path)) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
+    let mut dir = folder.join(path);
+    while dir.pop() && dir.parent().is_some_and(|p| p != folder) && dir.starts_with(folder) {
+        let empty = crate::vfs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_none());
+        if !empty || crate::vfs::remove_dir(&dir).is_err() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// When it is now, as a conflict title has it: `2026-12-09 14.03`.
@@ -1752,6 +1763,34 @@ mod tests {
         let names: Vec<String> = crate::vfs::read_dir(folder.join("Notes")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         assert!(names.iter().any(|n| n.starts_with("B (conflict")), "{names:?}");
         assert!(names.iter().any(|n| n.starts_with("B (conflict")) && !names.iter().any(|n| n.starts_with("A (conflict")), "{names:?}");
+        crate::vfs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_folder_deleted_elsewhere_goes_here_too() {
+        let folder = temp("folder-gone");
+        let server = Fake::new();
+        server.seed("Notes/Kitchen/Cake.whorl", "# Cake\n");
+        server.seed("Notes/Kitchen/Tins/Big.whorl", "# Big\n");
+        server.seed("Notes/Garden/Roses.whorl", "# Roses\n");
+        let mut state = state_for(&folder);
+        sync_once(&folder, &mut state, &server).unwrap();
+        // Kept here: an empty folder someone made, and one whose files aren't all going.
+        crate::vfs::create_dir_all(folder.join("Notes/Empty")).unwrap();
+        put(&folder, "Notes/Garden/Tulips.whorl", "# Tulips\n");
+        // Deleted on another device, which moved it into Deleted.
+        server.seed_gone("Notes/Kitchen/Cake.whorl");
+        server.seed_gone("Notes/Kitchen/Tins/Big.whorl");
+        server.seed_gone("Notes/Garden/Roses.whorl");
+        server.seed("Deleted/Kitchen/Cake.whorl", "# Cake\n");
+        sync_once(&folder, &mut state, &server).unwrap();
+        assert!(!folder.join("Notes/Kitchen").exists());
+        assert!(folder.join("Deleted/Kitchen/Cake.whorl").exists());
+        assert!(folder.join("Notes/Garden/Tulips.whorl").exists() && folder.join("Notes/Empty").is_dir());
+        // Emptied, Notes itself stays.
+        server.seed_gone("Notes/Garden/Tulips.whorl");
+        sync_once(&folder, &mut state, &server).unwrap();
+        assert!(!folder.join("Notes/Garden").exists() && folder.join("Notes").is_dir());
         crate::vfs::remove_dir_all(folder).unwrap();
     }
 
