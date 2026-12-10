@@ -1733,6 +1733,7 @@ fn heat(t: &Theme, shade: u8) -> Color {
 fn statistics(s: &App, t: &Theme, w: f32, h: f32, year: i16) -> El {
     let today = journal::today();
     let totals = stats::Totals::of(&s.journal, today);
+    let by_day = stats::words_by_day(&s.journal);
     let (days, words) = stats::year_totals(&s.journal, year);
     let dw = 760.0f32.min(w - 32.0);
     const PAD: f32 = 24.0;
@@ -1748,12 +1749,13 @@ fn statistics(s: &App, t: &Theme, w: f32, h: f32, year: i16) -> El {
             .child(text(note).font(theme::SMALL).color(t.muted).truncate())
     };
     let page = journal::words_in(&s.tree);
-    let through = if s.journal.days.contains_key(&today) { "to today" } else if totals.current > 0 { "to yesterday" } else { "" };
+    let through = if by_day.contains_key(&today) { "to today" } else if totals.current > 0 { "to yesterday" } else { "" };
     let unit = |n: usize| if n == 1 { "day" } else { "days" };
     let average = totals.words.checked_div(totals.days).map_or(String::new(), |a| format!("about {} a day", stats::thousands(a)));
     let figures = row().w_full().gap(16.0)
         .child(figure("This page", stats::thousands(page), "words", s.name()))
         .child(figure("All words", stats::thousands(totals.words), "", average))
+        .child(figure("Notes", totals.notes.to_string(), if totals.notes == 1 { "note" } else { "notes" }, format!("{} words", stats::thousands(totals.note_words))))
         .child(figure("Days written", totals.days.to_string(), "", totals.first.map_or(String::new(), |d| format!("since {}", d.strftime("%B %Y")))))
         .child(figure("Current streak", totals.current.to_string(), unit(totals.current), through.to_owned()))
         .child(figure("Longest streak", totals.longest.to_string(), unit(totals.longest), String::new()));
@@ -1769,9 +1771,9 @@ fn statistics(s: &App, t: &Theme, w: f32, h: f32, year: i16) -> El {
         for &d in week {
             let mut square = el().size(cell, cell);
             if on(d) {
-                let day = s.journal.days.get(&d);
+                let day = by_day.get(&d).copied();
                 let what = match day {
-                    Some(day) => format!("{}   {} words", journal::long(d), stats::thousands(day.words)),
+                    Some(words) => format!("{}   {} words", journal::long(d), stats::thousands(words)),
                     None => format!("{}   Nothing written", journal::long(d)),
                 };
                 square = el().key(format!("stat-{d}")).role("button").label(what.clone()).size(cell, cell).radius(2.0).fill(heat(t, stats::shade(day))).help(what)

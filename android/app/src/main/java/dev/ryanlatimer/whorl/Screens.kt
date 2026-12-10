@@ -44,7 +44,10 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.time.DayOfWeek
+import java.time.Instant
 import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -58,11 +61,21 @@ private class Stats(
     val daysWritten: Int,
     val current: Int,
     val longest: Int,
+    val notes: Int,
+    val noteWords: Int,
 )
 
 private fun computeStats(vault: Vault): Stats {
     val today = journalToday()
-    val wordsByDay = vault.days().associateWith { vault.dayWords(it) }
+    // A note has no date of its own, so its words go on the day it was last changed.
+    val notes = vault.notes()
+    val wordsByDay = vault.days().associateWith { vault.dayWords(it) }.toMutableMap()
+    for (note in notes) {
+        if (note.changed > 0) {
+            val day = journalToday(LocalDateTime.ofInstant(Instant.ofEpochMilli(note.changed), ZoneId.systemDefault()))
+            wordsByDay[day] = (wordsByDay[day] ?: 0) + note.words
+        }
+    }
     val written = wordsByDay.filterValues { it > 0 }.keys.sorted()
     val writtenSet = written.toHashSet()
     var current = 0
@@ -81,7 +94,7 @@ private fun computeStats(vault: Vault): Stats {
         longest = maxOf(longest, run)
         previous = day
     }
-    return Stats(wordsByDay, wordsByDay.values.sum(), written.size, current, longest)
+    return Stats(wordsByDay, wordsByDay.values.sum(), written.size, current, longest, notes.size, notes.sumOf { it.words })
 }
 
 private val monthShortFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM", Locale.getDefault())
@@ -117,6 +130,11 @@ fun StatsScreen(
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Figure(colors, s?.current?.let { "$it" }, "Current streak", Modifier.weight(1f))
                 Figure(colors, s?.longest?.let { "$it" }, "Longest streak", Modifier.weight(1f))
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Figure(colors, s?.notes?.let(::grouped), "Notes", Modifier.weight(1f))
+                Figure(colors, s?.noteWords?.let(::grouped), "Words in notes", Modifier.weight(1f))
             }
             if (s != null && s.daysWritten > 0) {
                 Spacer(Modifier.height(10.dp))

@@ -20,6 +20,14 @@ pub fn today() -> Date {
     day_of(&ZonedDateTime::now())
 }
 
+/// The day a moment in time falls on, by the same four-in-the-morning turn as `today`.
+pub fn day_at(at: SystemTime) -> Date {
+    match jiff::Timestamp::try_from(at) {
+        Ok(ts) => day_of(&ts.to_zoned_datetime(jiff::tz::TimeZone::system())),
+        Err(_) => today(),
+    }
+}
+
 fn day_of(now: &ZonedDateTime) -> Date {
     // Wall-clock hours, so a clock change can't move anything to the wrong day.
     if i64::from(now.hour()) < TURNS_AT { now.date().yesterday().unwrap_or(now.date()) } else { now.date() }

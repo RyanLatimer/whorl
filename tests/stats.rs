@@ -76,13 +76,35 @@ fn a_days_shade_follows_its_words() {
         &[(date(2026, 3, 1), "—\n"), (date(2026, 3, 2), &words(150)), (date(2026, 3, 3), &words(250)), (date(2026, 3, 4), &words(500)), (date(2026, 3, 5), &words(900))],
     );
     let j = Journal::open(folder.clone());
-    let shade = |d: Date| stats::shade(j.days.get(&d));
+    let shade = |d: Date| stats::shade(j.days.get(&d).map(|day| day.words));
     assert_eq!(shade(date(2026, 3, 6)), 0);
     assert_eq!(shade(date(2026, 3, 1)), 1);
     assert_eq!(shade(date(2026, 3, 2)), 1);
     assert_eq!(shade(date(2026, 3, 3)), 2);
     assert_eq!(shade(date(2026, 3, 4)), 3);
     assert_eq!(shade(date(2026, 3, 5)), 4);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn notes_count_too_on_the_day_they_were_last_changed() {
+    let today = today();
+    let yesterday = today.checked_sub(1.days()).unwrap();
+    // A day page yesterday, and a note written just now: its title is not a word in it.
+    let folder = vault("notes-counted", &[(yesterday, &words(10))]);
+    std::fs::create_dir(folder.join("Notes")).unwrap();
+    std::fs::write(folder.join("Notes/Bread.whorl"), format!("# Bread\n\n{}", words(20))).unwrap();
+    let j = Journal::open(folder.clone());
+    let t = Totals::of(&j, today);
+    assert_eq!((t.notes, t.note_words, t.words), (1, 20, 30));
+    assert_eq!((t.days, t.current, t.first), (2, 2, Some(yesterday)));
+    let by_day = stats::words_by_day(&j);
+    assert_eq!(by_day.get(&today), Some(&20));
+    assert_eq!(by_day.get(&yesterday), Some(&10));
+    assert_eq!(stats::shade(by_day.get(&today).copied()), 1);
+    // The year holds both, unless yesterday is still last year.
+    let want = if yesterday.year() == today.year() { (2, 30) } else { (1, 20) };
+    assert_eq!(stats::year_totals(&j, today.year()), want);
     let _ = std::fs::remove_dir_all(folder);
 }
 
@@ -145,8 +167,8 @@ fn shades_thousands_and_the_year_at_their_edges() {
     let j = Journal::open(folder.clone());
     use whorl::stats::{shade, thousands, weeks, year_totals};
     assert_eq!(shade(None), 0);
-    assert_eq!(shade(j.days.get(&date(2026, 1, 1))), 1);
-    assert_eq!(shade(j.days.get(&date(2026, 1, 2))), 2);
+    assert_eq!(shade(j.days.get(&date(2026, 1, 1)).map(|d| d.words)), 1);
+    assert_eq!(shade(j.days.get(&date(2026, 1, 2)).map(|d| d.words)), 2);
     assert_eq!(year_totals(&j, 2026), (2, 399));
     assert_eq!(year_totals(&j, 1999), (0, 0));
     assert_eq!((thousands(0), thousands(999), thousands(1000), thousands(1234567)), ("0".into(), "999".into(), "1,000".into(), "1,234,567".into()));
