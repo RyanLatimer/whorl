@@ -16,6 +16,7 @@ pub mod search;
 pub mod task;
 pub mod seal;
 pub mod stats;
+pub mod sync;
 pub mod theme;
 pub mod tree;
 pub mod typing;
@@ -57,8 +58,11 @@ pub fn program(init: fn() -> App) -> rune::App<App> {
             handle.update(|s, tx| {
                 s.start_noise(tx);
                 s.arrive(tx);
+                s.sync_soon(tx);
             });
-            let handle = handle.clone();
-            update::start(move |news| handle.update(move |s, _| s.updated(news)));
+            let tell_updates = handle.clone();
+            update::start(move |news| tell_updates.update(move |s, _| s.updated(news)));
+            let tell_sync = handle.clone();
+            crate::sync::start(move |done| tell_sync.update(move |s, tx| s.sync_done(tx, done)));
         })
 }

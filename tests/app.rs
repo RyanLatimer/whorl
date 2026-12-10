@@ -808,6 +808,33 @@ fn settings_change_what_they_say() {
 }
 
 #[test]
+fn sync_is_in_the_settings_and_the_palette() {
+    let mut w = Window::day("sync-ui", "Now.\n");
+    w.click("settings-open");
+    assert!(w.rt.find("sync-server-field").is_some());
+    assert!(w.rt.find("sync-token-field").is_some());
+    assert!(w.rt.find("sync-vault-field").is_some());
+    assert!(w.rt.find("sync-now").is_some());
+    w.click("sync-server-field");
+    w.write("http://127.0.0.1:9");
+    w.settle();
+    assert_eq!(w.rt.state.sync_server.text, "http://127.0.0.1:9");
+    w.click("settings-close");
+    // In the palette, under Ctrl+K, as Sync now.
+    w.ctrl('k');
+    w.write("sync now");
+    let at = w.rt.state.palette.as_ref().unwrap().offers.iter().position(|o| o.label == "Sync now").expect("Sync now is offered");
+    for _ in 0..at {
+        w.press(Key::Down);
+    }
+    w.press(Key::Enter);
+    w.settle();
+    // With no token there's nothing to sync with, but what was typed is kept.
+    assert_eq!(w.rt.state.sync_status, whorl::app::SyncStatus::NotSet);
+    assert!(read(&w.folder.join(".whorl-sync")).contains("server\thttp://127.0.0.1:9"));
+}
+
+#[test]
 fn notes_sort_by_name_or_last_edited() {
     let mut w = Window::day("sort", "Now.\n");
     let (b, a, c) = (w.note("Bread"), w.note("apples"), w.note("Cheese"));

@@ -9,7 +9,7 @@ use rune::{
     edit_access, el, icon, row, text, text_input,
 };
 
-use crate::app::{AGAIN, Act, App, Command, FIND, Go, Item, LISTS, NAMING, Naming, On, PASS, Page, REPLACE, TITLE, UNLOCK, Updates, VaultDialog, block_key, field_key, here_key, vault_name};
+use crate::app::{AGAIN, Act, App, Command, FIND, Go, Item, LISTS, NAMING, Naming, On, PASS, Page, REPLACE, SYNC_SERVER, SYNC_TOKEN, SYNC_VAULT, SyncStatus, TITLE, UNLOCK, Updates, VaultDialog, block_key, field_key, here_key, vault_name};
 use crate::history::{self, Change};
 use crate::journal::Backlink;
 use crate::{format, icons, journal, map, map_view, search, stats, task, update};
@@ -1459,6 +1459,13 @@ fn setting(name: &str, note: Option<String>, control: El, t: &Theme) -> El {
     row().w_full().min_h(44.0).py(6.0).gap(16.0).items_center().child(words).child(control)
 }
 
+/// A sync time as the settings say it: `2026-12-09 14:03`.
+fn sync_when(at: i64) -> String {
+    jiff::Timestamp::from_second(at)
+        .map(|t| t.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default()
+}
+
 fn settings(s: &App, t: &Theme, w: f32, h: f32) -> El {
     let group = |name: &str, rows: Vec<El>| rows.into_iter().fold(col().w_full().child(text(name.to_uppercase()).font(theme::HEAD).color(t.muted).pb(4.0)), |g, r| g.child(r));
     let primary = |key: &str, label: &str, f: fn(&mut App, &mut Tx)| press(key.to_owned(), label, t, f).px(12.0).fill(t.ink).child(text(label.to_owned()).font(theme::LABEL).color(t.page));
@@ -1531,8 +1538,31 @@ fn settings(s: &App, t: &Theme, w: f32, h: f32) -> El {
         setting("Update automatically", None, off(switch("auto-update", "Update automatically", update::ON.load(std::sync::atomic::Ordering::Relaxed), t, |s, tx| s.run(Command::Updates, tx)), can), t),
     ]);
 
+    let sync_field = |key: &'static str, edit: &TextEdit, label: &'static str, hint: &'static str, access: fn(&mut App) -> &mut TextEdit, secure: bool| {
+        let input = text_input(edit, theme::LABEL).key(key).label(label).single_line().grow(1.0).min_w(0.0).color(t.ink).caret_color(t.ink).caret_style(caret())
+            .selection_color(t.selection).placeholder(hint, t.muted).no_focus_ring().on_edit(access);
+        let input = if secure { input.secure() } else { input };
+        col().w_full().gap(6.0).child(text(label).font(theme::GROUP).color(t.muted)).child(
+            row().w_full().h(36.0).px(10.0).items_center().radius(4.0).border(1.0, t.line).child(input),
+        )
+    };
+    let sync_note = match &s.sync_status {
+        SyncStatus::NotSet => "Not set up".to_owned(),
+        SyncStatus::Syncing => "Syncing…".into(),
+        SyncStatus::Synced(Some(at)) => format!("Last synced {}", sync_when(*at)),
+        SyncStatus::Synced(None) => "Not synced yet".into(),
+        SyncStatus::Offline => "Offline — will try again".into(),
+        SyncStatus::Failed(e) => e.clone(),
+    };
+    let sync = group("Sync", vec![
+        sync_field(SYNC_SERVER, &s.sync_server, "Server", "https://…:8080", App::sync_server_field, false),
+        sync_field(SYNC_TOKEN, &s.sync_token, "Token", "Token from the server", App::sync_token_field, true),
+        sync_field(SYNC_VAULT, &s.sync_vault, "Vault on server", "Folder name", App::sync_vault_field, false),
+        setting("Status", Some(sync_note), off(button("sync-now", "Sync now", t, |s, tx| s.sync_now(tx)), s.sync_status != SyncStatus::Syncing), t),
+    ]);
+
     let line = || el().a11y_hidden().w_full().h(1.0).my(12.0).fill(t.line);
-    let body = col().w_full().px(20.0).py(16.0).child(appearance).child(line()).child(vault).child(line()).child(updates);
+    let body = col().w_full().px(20.0).py(16.0).child(appearance).child(line()).child(vault).child(line()).child(updates).child(line()).child(sync);
     let dw = 480.0f32.min(w - 32.0);
     let top = (h * 0.12).max(16.0);
     floating(t).key("settings-dialog").role("dialog").label("Settings").w(dw).max_h(h - top - 16.0).absolute((w - dw) / 2.0, top)

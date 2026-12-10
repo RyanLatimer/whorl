@@ -16,6 +16,7 @@ use crate::export::{self, Format};
 use crate::history::{self, Pace};
 use crate::journal::{self, Backlink, CAME_FROM, Day, Journal, Note};
 use crate::search::{self, Query};
+use crate::sync::{self, SyncState};
 use crate::tree::{Id, ROOT, Tree, blank, slice};
 use crate::update::{self, News};
 use crate::{format, layout, map, picture, seal, task, theme, typing};
@@ -35,6 +36,9 @@ const NOISE: f64 = 0.6;
 const NOISE_STEP: f64 = 0.055;
 /// How often the files are looked at for changes made outside Whorl.
 const CHECK: f64 = 2.0;
+/// How often to sync while the app is open, and how soon after a save.
+const SYNC_EVERY: f64 = 30.0;
+const SYNC_AFTER_SAVE: f64 = 3.0;
 
 /// Text with its `[[links]]` marked, as typing would leave it.
 fn wiki_text(text: &str) -> TextEdit {
@@ -83,6 +87,19 @@ pub enum Act {
     Conflict,
     /// A file was exported: show it.
     Show(PathBuf),
+}
+
+/// Where syncing with the server stands, for the settings to say.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SyncStatus {
+    /// No server or token yet.
+    NotSet,
+    Syncing,
+    /// Finished at this time, or not yet when there's no time.
+    Synced(Option<i64>),
+    /// The server couldn't be reached: carry on and try again next time.
+    Offline,
+    Failed(String),
 }
 
 /// What's known about a newer version, for the settings to say.
@@ -304,6 +321,8 @@ pub enum Command {
     Table,
     /// A footnote where the caret is, with its note at the foot of the entry.
     Footnote,
+    /// Syncing with the server now.
+    SyncNow,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -357,6 +376,22 @@ pub struct App {
     /// Where the new version is, once there's one in place.
     update: Option<PathBuf>,
     pub updates: Updates,
+    /// The sync settings, as typed: the server and vault name go into this vault's
+    /// `.whorl-sync`, the token into prefs.
+    pub sync_server: TextEdit,
+    pub sync_token: TextEdit,
+    pub sync_vault: TextEdit,
+    pub sync_status: SyncStatus,
+    /// This vault's sync state as saved and last synced. The fields above are what's
+    /// typed, which only takes over when a sync is asked for.
+    sync_state: SyncState,
+    /// The token as prefs has it, so a change in the field is only written once.
+    sync_saved_token: String,
+    /// A sync is running on its thread.
+    syncing: bool,
+    /// When to sync next in the background, and which attempt is running.
+    sync_at: Option<f64>,
+    sync_gen: u64,
     pub naming: Option<Naming>,
     /// The folder a note is being dragged over.
     pub over: Option<PathBuf>,
@@ -450,6 +485,13 @@ pub struct App {
 impl App {
     pub fn new(prefs: Prefs, folder: PathBuf) -> App {
         let tree = Tree::default();
+        let sync_state = SyncState::load(&folder);
+        let sync_saved_token: String = prefs.get("sync_token").unwrap_or_default();
+        let sync_status = if sync_state.configured() && !sync_saved_token.trim().is_empty() {
+            SyncStatus::Synced(sync_state.last)
+        } else {
+            SyncStatus::NotSet
+        };
         App {
             math: rune_kit::math::Client::default(),
             journal: Journal::open(folder),
@@ -476,6 +518,15 @@ impl App {
             menu: None,
             update: None,
             updates: Updates::Unknown,
+            sync_server: TextEdit::new(sync_state.server.clone()),
+            sync_token: TextEdit::new(sync_saved_token.clone()),
+            sync_vault: TextEdit::new(sync_state.vault.clone()),
+            sync_status,
+            sync_state,
+            sync_saved_token,
+            syncing: false,
+            sync_at: None,
+            sync_gen: 0,
             naming: None,
             over: None,
             closed: prefs.get("closed").unwrap_or_default(),
@@ -2042,6 +2093,162 @@ impl App {
         }
     }
 
+    // ---- sync ----
+
+    pub fn sync_server_field(&mut self) -> &mut TextEdit {
+        &mut self.sync_server
+    }
+
+    pub fn sync_token_field(&mut self) -> &mut TextEdit {
+        &mut self.sync_token
+    }
+
+    pub fn sync_vault_field(&mut self) -> &mut TextEdit {
+        &mut self.sync_vault
+    }
+
+    /// The token as typed, kept in prefs. It's a device's, not this vault's, so it
+    /// isn't in `.whorl-sync`.
+    fn remember_token(&mut self) {
+        let token = self.sync_token.text.trim().to_owned();
+        if token != self.sync_saved_token {
+            let _ = if token.is_empty() { self.prefs.remove("sync_token") } else { self.prefs.set("sync_token", &token) };
+            self.sync_saved_token = token;
+        }
+    }
+
+    /// The server and vault name as typed, kept in this vault's `.whorl-sync`. Pointing
+    /// at another server or vault starts again there: rev and base are that place's,
+    /// and a first sync keeps both sides.
+    fn apply_sync_fields(&mut self) {
+        self.remember_token();
+        let mut server = self.sync_server.text.trim().trim_end_matches('/').to_owned();
+        if !server.is_empty() && !server.starts_with("http://") && !server.starts_with("https://") {
+            server = format!("http://{server}");
+        }
+        let vault = self.sync_vault.text.trim().to_owned();
+        let vault = if vault.is_empty() { vault_name(&self.journal.folder) } else { vault };
+        if server != self.sync_state.server || vault != self.sync_state.vault {
+            self.sync_state.server = server;
+            self.sync_state.vault = vault;
+            self.sync_state.rev = 0;
+            self.sync_state.base.clear();
+            self.sync_state.last = None;
+            let _ = self.sync_state.save(&self.journal.folder);
+        }
+    }
+
+    /// Whether there's a server, a token and a usable vault name to sync to.
+    fn sync_configured(&self) -> bool {
+        self.sync_state.configured() && !self.sync_saved_token.trim().is_empty()
+    }
+
+    /// Syncs soon. There's a poll every frame, so soon is the next one.
+    pub fn sync_soon(&mut self, tx: &mut Tx) {
+        let at = tx.clock();
+        self.sync_at = Some(at);
+        tx.wake_at(at);
+    }
+
+    fn schedule_sync(&mut self, tx: &mut Tx, at: f64) {
+        if self.sync_at.is_none_or(|t| at < t) {
+            self.sync_at = Some(at);
+        }
+        if let Some(at) = self.sync_at {
+            tx.wake_at(at);
+        }
+    }
+
+    /// Syncs now, with what's in the settings fields.
+    pub fn sync_now(&mut self, tx: &mut Tx) {
+        self.apply_sync_fields();
+        self.sync_at = None;
+        self.start_sync(tx);
+    }
+
+    /// Starts a sync on its own thread, unless one's running, the vault is locked, or
+    /// nothing's set up. What's open is saved first, so there's nothing unsaved for a
+    /// file sync writes to step on: if it does change the open page, the watch reads
+    /// it again, or the next save asks, as it does for any outside change.
+    fn start_sync(&mut self, tx: &mut Tx) {
+        self.remember_token();
+        if self.syncing || self.journal.is_locked() {
+            return;
+        }
+        if !self.sync_state.server.trim().is_empty() && !sync::vault_name_ok(&self.sync_state.vault) {
+            self.sync_status = SyncStatus::Failed("That vault name isn’t allowed on a server".into());
+            return;
+        }
+        if !self.sync_configured() {
+            self.sync_status = SyncStatus::NotSet;
+            return;
+        }
+        self.settle_on(None);
+        if !self.save() {
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.sync_status = SyncStatus::Failed("Sync isn’t available here".into());
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.syncing = true;
+            self.sync_status = SyncStatus::Syncing;
+            self.sync_gen += 1;
+            sync::spawn(self.journal.folder.clone(), self.sync_state.clone(), self.sync_saved_token.clone(), self.sync_gen);
+        }
+        let _ = tx;
+    }
+
+    /// A background sync finished. Its files are looked for the way any outside
+    /// change is, so what's open is read again if it can be.
+    pub fn sync_done(&mut self, tx: &mut Tx, done: sync::SyncResult) {
+        if done.attempt != self.sync_gen || done.folder != self.journal.folder {
+            return;
+        }
+        self.syncing = false;
+        match done.result {
+            Ok(out) => {
+                let conflicts = out.conflicts.len();
+                let complete = out.complete;
+                self.sync_state = out.state;
+                self.sync_status = if complete {
+                    SyncStatus::Synced(self.sync_state.last)
+                } else {
+                    SyncStatus::Failed("Changed on the server — syncing again soon".into())
+                };
+                self.outside(tx);
+                if conflicts > 0 && self.toast.is_none() && !self.settings {
+                    let what = if conflicts == 1 { "1 conflict" } else { "conflicts" };
+                    self.say(if conflicts == 1 {
+                        format!("Synced. {what} kept in Notes.")
+                    } else {
+                        format!("Synced. {conflicts} {what} kept in Notes.")
+                    });
+                }
+                if !complete {
+                    self.schedule_sync(tx, tx.clock() + 2.0);
+                }
+            }
+            Err(e) => {
+                self.sync_status = if sync::Outcome::offline(&e) { SyncStatus::Offline } else { SyncStatus::Failed(e) };
+            }
+        }
+    }
+
+    /// This vault's sync settings, shown in its fields. Used when another vault opens.
+    fn refresh_sync_fields(&mut self) {
+        self.sync_gen += 1;
+        self.syncing = false;
+        self.sync_at = None;
+        self.sync_server = TextEdit::new(self.sync_state.server.clone());
+        self.sync_vault = TextEdit::new(self.sync_state.vault.clone());
+        self.sync_token = TextEdit::new(self.sync_saved_token.clone());
+        self.sync_status = if self.sync_configured() { SyncStatus::Synced(self.sync_state.last) } else { SyncStatus::NotSet };
+    }
+
     /// Looks for a new version now, unless one's been found or it's already looking.
     pub fn check_updates(&mut self) {
         if update::can() && matches!(self.updates, Updates::Unknown | Updates::Current | Updates::Failed) {
@@ -2239,6 +2446,7 @@ impl App {
         self.lift.set([0.0, 0.0]);
         self.start_noise(tx);
         self.arrive(tx);
+        self.sync_soon(tx);
     }
 
     /// Locks an encrypted vault that hasn't been touched for a while.
@@ -2434,7 +2642,7 @@ impl App {
 
     /// What the palette offers for what's typed in it.
     fn offers(&self, typed: &str) -> Vec<Offer> {
-        let mut commands = vec![Command::New, Command::Today, Command::Home, Command::NewFolder, Command::Folder, Command::Alone, Command::Fold, Command::Map, Command::VaultMap, Command::Sidebar, Command::Dark, Command::Spelling, Command::Bigger, Command::Smaller, Command::Find, Command::Stats, Command::Keys, Command::Settings, Command::Reveal, Command::Updates];
+        let mut commands = vec![Command::New, Command::Today, Command::Home, Command::NewFolder, Command::Folder, Command::Alone, Command::Fold, Command::Map, Command::VaultMap, Command::Sidebar, Command::Dark, Command::Spelling, Command::Bigger, Command::Smaller, Command::Find, Command::Stats, Command::Keys, Command::Settings, Command::Reveal, Command::Updates, Command::SyncNow];
         if update::can() && self.update.is_none() {
             commands.push(Command::Check);
         }
@@ -3084,6 +3292,8 @@ impl App {
         let _ = self.prefs.set("vaults", &vaults);
         let _ = self.prefs.set("folder", &folder);
         self.journal = Journal::open(folder);
+        self.sync_state = SyncState::load(&self.journal.folder);
+        self.refresh_sync_fields();
         self.listed += 1;
         self.toast = None;
         self.naming = None;
@@ -3323,6 +3533,7 @@ impl App {
                 let on = !update::ON.fetch_xor(true, Ordering::Relaxed);
                 let _ = self.prefs.set("updates", &on);
             }
+            Command::SyncNow => self.sync_now(tx),
             Command::Spelling => {
                 let on = !self.spelling;
                 self.set_spelling(on);
@@ -3449,6 +3660,7 @@ impl Command {
             Command::Updates => "Turn on automatic updates",
             Command::Check => "Check for updates",
             Command::Settings => "Settings",
+            Command::SyncNow => "Sync now",
             Command::Restart => "Restart to update",
             Command::Pin if s.is_pinned(&s.page) => "Unpin this page",
             Command::Pin => "Pin this page",
@@ -3485,6 +3697,7 @@ impl Command {
             Command::Updates => &["upgrade", "version", "automatic updates"],
             Command::Check => &["upgrade", "version", "new version", "update now"],
             Command::Settings => &["preferences", "options", "config", "theme", "text size"],
+            Command::SyncNow => &["sync", "server", "upload", "download", "whorl-server"],
             Command::Spelling => &["spelling", "typos", "misspelt", "dictionary"],
             Command::Pin => &["unpin", "bookmark", "top", "favourite"],
             Command::ExportPdf => &["save", "pdf file", "share", "export as pdf"],
@@ -3560,6 +3773,11 @@ pub const AGAIN: &str = "again-field";
 /// The title of a note.
 pub const TITLE: &str = "title-field";
 
+/// The sync settings fields.
+pub const SYNC_SERVER: &str = "sync-server-field";
+pub const SYNC_TOKEN: &str = "sync-token-field";
+pub const SYNC_VAULT: &str = "sync-vault-field";
+
 /// What the find bar is looking for, and what it replaces it with.
 pub const FIND: &str = "find-query";
 pub const REPLACE: &str = "find-with";
@@ -3579,6 +3797,8 @@ pub fn setup(s: &mut App, wake: rune::Waker) {
 pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     // Starts queued renders and says whether any finished, so the page draws them.
     let mut changed = s.math.changed();
+    // A token typed in the settings is kept as it's typed.
+    s.remember_token();
     // A long page draws only the blocks near the viewport, and scrolling doesn't rebuild the
     // view by itself: once the scroll carries past the margin that was built, build again so
     // what's scrolled to gets drawn.
@@ -3627,11 +3847,21 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     }
     if s.save_at.is_some_and(|t| t <= now) {
         let quiet = s.toast.is_none();
+        let was_dirty = s.dirty;
         s.save();
         changed = true;
+        if was_dirty && !s.dirty {
+            // A few seconds after a save, so a burst of saving is one sync.
+            s.schedule_sync(tx, now + SYNC_AFTER_SAVE);
+        }
         if quiet && s.toast.is_some() {
             tx.animated();
         }
+    }
+    if s.sync_at.is_some_and(|t| t <= now) {
+        s.sync_at = Some(now + SYNC_EVERY);
+        tx.wake_at(now + SYNC_EVERY);
+        s.start_sync(tx);
     }
     if s.check_at.is_some_and(|t| t <= now) {
         s.check_at = Some(now + CHECK);
@@ -3648,6 +3878,7 @@ pub fn window_focus(s: &mut App, on: bool, tx: &mut Tx) {
         return;
     }
     s.outside(tx);
+    s.sync_soon(tx);
 }
 
 pub fn close_request(s: &mut App, _: &mut Tx) -> CloseResponse {
