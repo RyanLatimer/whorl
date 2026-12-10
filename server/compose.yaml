@@ -3,6 +3,7 @@
 # public hostname at http://whorl-server:8080 in the Cloudflare dashboard.
 services:
   whorl-server:
+    restart: unless-stopped
     # Built from the repo root, so the image includes the web app at /web.
     build:
       context: ..
@@ -19,6 +20,7 @@ services:
       - "8080"
 
   cloudflared:
+    restart: unless-stopped
     image: cloudflare/cloudflared:latest
     command: tunnel --no-autoupdate run --token ${TUNNEL_TOKEN}
     depends_on:

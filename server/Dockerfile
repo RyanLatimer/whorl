@@ -21,7 +21,7 @@ RUN rustup target add wasm32-unknown-unknown \
     && ./tools/web.sh
 
 FROM debian:bookworm-slim
-RUN useradd --system --home-directory /var/lib/whorl whorl \
+RUN useradd --system --home-dir /var/lib/whorl whorl \
     && mkdir -p /data \
     && chown whorl /data
 COPY --from=builder /whorl-server /usr/local/bin/whorl-server
