@@ -170,9 +170,12 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
+      # tomllib (tools/web.sh) is Python 3.11+, newer than 22.04's.
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
       - run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3 brotli binaryen
+          sudo apt-get install -y --no-install-recommends brotli binaryen
           rustup toolchain install 1.99.1 --profile minimal && rustup default 1.99.1
       - uses: Swatinem/rust-cache@v2
         with:
