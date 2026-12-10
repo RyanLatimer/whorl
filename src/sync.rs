@@ -1853,6 +1853,8 @@ mod tests {
         assert!(parse_changes(br#"{"files":[]}"#).is_err());
     }
 
+    // Only Unix lets a file name hold a backslash; on Windows it's the separator.
+    #[cfg(unix)]
     #[test]
     fn scanning_doesnt_turn_a_backslash_in_a_name_into_a_folder() {
         let folder = temp("backslash");
