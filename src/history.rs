@@ -47,7 +47,7 @@ fn folder(vault: &Path, page: &Path) -> Option<PathBuf> {
 /// The versions of `page`, the newest first.
 pub fn list(vault: &Path, page: &Path) -> Vec<Version> {
     let Some(dir) = folder(vault, page) else { return vec![] };
-    let mut all: Vec<Version> = std::fs::read_dir(dir)
+    let mut all: Vec<Version> = crate::vfs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
@@ -75,7 +75,7 @@ pub fn keep(journal: &crate::journal::Journal, page: &Path, text: &str, pace: Pa
         // Too soon for another version either way, so there's no need to read the newest one
         // just to find it already says this.
         if pace == Pace::Throttled {
-            let age = std::fs::metadata(&newest.path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+            let age = crate::vfs::metadata(&newest.path).and_then(|m| m.modified()).ok().and_then(|t| crate::vfs::now().duration_since(t).ok());
             if age.is_some_and(|a| a < EVERY) {
                 return;
             }
@@ -88,7 +88,7 @@ pub fn keep(journal: &crate::journal::Journal, page: &Path, text: &str, pace: Pa
     // Two kept in the same second are told apart by a number.
     let path = (1..)
         .map(|n| dir.join(if n == 1 { format!("{stamp}.whorl") } else { format!("{stamp} {n}.whorl") }))
-        .find(|p| !p.exists())
+        .find(|p| !crate::vfs::exists(p))
         .expect("a name nobody has used");
     if journal.write_page(&path, text).is_ok() {
         prune(vault, page);
@@ -112,7 +112,7 @@ fn prune(vault: &Path, page: &Path) {
             months.insert((date.year(), date.month()))
         };
         if !kept {
-            let _ = std::fs::remove_file(&v.path);
+            let _ = crate::vfs::remove_file(&v.path);
         }
     }
 }
@@ -122,24 +122,24 @@ fn prune(vault: &Path, page: &Path) {
 pub fn follow(vault: &Path, from: &Path, to: &Path) {
     let (Ok(a), Ok(b)) = (from.strip_prefix(vault), to.strip_prefix(vault)) else { return };
     let (a, b) = (vault.join(DIR).join(a), vault.join(DIR).join(b));
-    if a == b || !a.exists() {
+    if a == b || !crate::vfs::exists(&a) {
         return;
     }
-    if !b.exists() {
+    if !crate::vfs::exists(&b) {
         if let Some(parent) = b.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            let _ = crate::vfs::create_dir_all(parent);
         }
-        let _ = std::fs::rename(&a, &b);
+        let _ = crate::vfs::rename(&a, &b);
         return;
     }
     // Something's kept there already, so what's kept here goes in beside it.
-    for entry in std::fs::read_dir(&a).into_iter().flatten().flatten() {
+    for entry in crate::vfs::read_dir(&a).into_iter().flatten().flatten() {
         let there = b.join(entry.file_name());
-        if !there.exists() {
-            let _ = std::fs::rename(entry.path(), there);
+        if !crate::vfs::exists(&there) {
+            let _ = crate::vfs::rename(entry.path(), there);
         }
     }
-    let _ = std::fs::remove_dir(&a);
+    let _ = crate::vfs::remove_dir(&a);
 }
 
 /// The line a version is listed by: "Today, 14:03".
@@ -231,8 +231,8 @@ mod tests {
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("whorl-history-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _ = crate::vfs::remove_dir_all(&dir);
+        crate::vfs::create_dir_all(&dir).unwrap();
         dir
     }
 
@@ -241,7 +241,7 @@ mod tests {
         let vault = scratch("prune");
         let page = vault.join("Notes/Bread.whorl");
         let dir = vault.join(DIR).join("Notes/Bread.whorl");
-        std::fs::create_dir_all(&dir).unwrap();
+        crate::vfs::create_dir_all(&dir).unwrap();
         let today = ZonedDateTime::now().date();
         let at = |days: i64, hour: u32| {
             let date = today.checked_sub(days.days()).unwrap();
@@ -249,7 +249,7 @@ mod tests {
         };
         // Two today, two yesterday, three a week back, and two more than a year ago.
         for name in [at(0, 9), at(0, 15), at(1, 8), at(1, 20), at(7, 8), at(7, 10), at(7, 22), at(400, 9), at(400, 10)] {
-            std::fs::write(dir.join(format!("{name}.whorl")), name.as_str()).unwrap();
+            crate::vfs::write(dir.join(format!("{name}.whorl")), name.as_str()).unwrap();
         }
         assert_eq!(list(&vault, &page).len(), 9);
         prune(&vault, &page);
@@ -260,7 +260,7 @@ mod tests {
         for (name, want) in left.iter().zip(want) {
             assert!(name.starts_with(&want), "{name} is not {want}");
         }
-        let _ = std::fs::remove_dir_all(vault);
+        let _ = crate::vfs::remove_dir_all(vault);
     }
 
     #[test]
@@ -268,11 +268,11 @@ mod tests {
         let vault = scratch("prune-edge");
         let page = vault.join("Notes/Bread.whorl");
         let dir = vault.join(DIR).join("Notes/Bread.whorl");
-        std::fs::create_dir_all(&dir).unwrap();
+        crate::vfs::create_dir_all(&dir).unwrap();
         let today = ZonedDateTime::now().date();
         let at = |days: i64, hour: u32| format!("{} {hour:02}.00.00", today.checked_sub(days.days()).unwrap());
         for name in [at(29, 8), at(29, 20), at(30, 8), at(30, 21), at(31, 8), at(31, 22), at(32, 8), at(32, 23)] {
-            std::fs::write(dir.join(format!("{name}.whorl")), name.as_str()).unwrap();
+            crate::vfs::write(dir.join(format!("{name}.whorl")), name.as_str()).unwrap();
         }
         prune(&vault, &page);
         let left: Vec<String> = list(&vault, &page).iter().map(|v| v.path.file_name().unwrap().to_string_lossy().into_owned()).collect();
@@ -284,7 +284,7 @@ mod tests {
             want.push(format!("{}.whorl", at(32, 23)));
         }
         assert_eq!(left, want);
-        let _ = std::fs::remove_dir_all(vault);
+        let _ = crate::vfs::remove_dir_all(vault);
     }
 
     #[test]
@@ -299,12 +299,12 @@ mod tests {
         keep(&crate::journal::Journal::open(vault.clone()), &page, "Two.\n", Pace::Now);
         let all = list(&vault, &page);
         assert_eq!(all.len(), 2);
-        assert_eq!(std::fs::read_to_string(&all[0].path).unwrap(), "Two.\n");
+        assert_eq!(crate::vfs::read_to_string(&all[0].path).unwrap(), "Two.\n");
         // Nothing's kept for a page outside the vault, or for an empty one.
         keep(&crate::journal::Journal::open(vault.clone()), &vault.join("elsewhere.whorl"), "Nope.\n", Pace::Now);
         keep(&crate::journal::Journal::open(vault.clone()), &vault.join("Notes/Empty.whorl"), "  \n", Pace::Now);
         assert!(!vault.join(DIR).join("Notes/Empty.whorl").exists());
-        let _ = std::fs::remove_dir_all(vault);
+        let _ = crate::vfs::remove_dir_all(vault);
     }
 
     #[test]
@@ -321,6 +321,6 @@ mod tests {
         keep(&crate::journal::Journal::open(vault.clone()), &vault.join("Notes/Food/Soup.whorl"), "Hot.\n", Pace::Now);
         follow(&vault, &vault.join("Notes/Food"), &vault.join("Notes/Meals"));
         assert_eq!(list(&vault, &vault.join("Notes/Meals/Soup.whorl")).len(), 1);
-        let _ = std::fs::remove_dir_all(vault);
+        let _ = crate::vfs::remove_dir_all(vault);
     }
 }

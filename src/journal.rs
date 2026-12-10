@@ -108,7 +108,7 @@ impl Note {
             return None;
         }
         let (title, body) = titled(source, path);
-        let changed = std::fs::metadata(path).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+        let changed = crate::vfs::metadata(path).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
         Some(Note { title, text: Day::of(&Tree::parse(body)), changed })
     }
 }
@@ -131,13 +131,13 @@ pub fn titled<'a>(source: &'a str, path: &Path) -> (String, &'a str) {
 /// A file in `folder` for something called `title`, which is either `now` or not there yet.
 pub fn free(folder: &Path, title: &str, now: Option<&Path>) -> PathBuf {
     let stem = safe(title);
-    let same = |p: &Path| now.is_some_and(|n| n == p || (n.exists() && n.canonicalize().ok() == p.canonicalize().ok()));
-    numbered(&stem).map(|n| folder.join(format!("{n}.whorl"))).find(|p| same(p) || !p.exists()).expect("a name nobody has used")
+    let same = |p: &Path| now.is_some_and(|n| n == p || (crate::vfs::exists(n) && crate::vfs::canonicalize(n).ok() == crate::vfs::canonicalize(p).ok()));
+    numbered(&stem).map(|n| folder.join(format!("{n}.whorl"))).find(|p| same(p) || !crate::vfs::exists(p)).expect("a name nobody has used")
 }
 
 /// A folder in `folder` called `name`, or as near as there's room for.
 pub fn free_folder(folder: &Path, name: &str) -> PathBuf {
-    numbered(name).map(|n| folder.join(n)).find(|p| !p.exists()).expect("a name nobody has used")
+    numbered(name).map(|n| folder.join(n)).find(|p| !crate::vfs::exists(p)).expect("a name nobody has used")
 }
 
 fn numbered(name: &str) -> impl Iterator<Item = String> {
@@ -189,7 +189,7 @@ const CONVERTING: &str = ".converting";
 
 impl Journal {
     pub fn open(folder: PathBuf) -> Journal {
-        let seal = match std::fs::read(folder.join(LOCK_FILE)) {
+        let seal = match crate::vfs::read(folder.join(LOCK_FILE)) {
             Ok(bytes) => Lock::from_bytes(&bytes).map_or(Seal::Damaged, Seal::Locked),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Seal::Plain,
             Err(_) => Seal::Damaged,
@@ -197,6 +197,21 @@ impl Journal {
         let mut journal = Journal { folder, days: BTreeMap::new(), notes: BTreeMap::new(), folders: BTreeSet::new(), stamps: BTreeMap::new(), seal };
         journal.refresh();
         journal
+    }
+
+    /// Takes notice of a lock file that arrived after the vault was opened (sync brings one
+    /// in): the vault is locked from now on, and what was read from its pages is let go.
+    pub fn notice_lock(&mut self) {
+        if !matches!(self.seal, Seal::Plain) {
+            return;
+        }
+        let Ok(bytes) = crate::vfs::read(self.folder.join(LOCK_FILE)) else { return };
+        let Some(lock) = Lock::from_bytes(&bytes) else { return };
+        self.seal = Seal::Locked(lock);
+        self.days.clear();
+        self.notes.clear();
+        self.folders.clear();
+        self.stamps.clear();
     }
 
     /// Whether the pages are sealed, locked or not.
@@ -269,16 +284,24 @@ impl Journal {
         changed
     }
 
-    /// Reads and parses the given files on several threads at once, in the order given.
+    /// Reads and parses the given files on several threads at once, in the order given. In a
+    /// browser there are no threads to spread over, so it's one file after another there.
     fn load_many(&self, gone: &[PathBuf], reload: &[(PathBuf, Stamp)]) -> Vec<Loaded> {
         let paths: Vec<&PathBuf> = gone.iter().chain(reload.iter().map(|(p, _)| p)).collect();
-        let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).max(1);
-        let each = paths.len().div_ceil(cores * 4).max(1);
-        let parts: Vec<Vec<Loaded>> = std::thread::scope(|s| {
-            let parts: Vec<_> = paths.chunks(each).map(|part| s.spawn(|| part.iter().map(|p| self.load_one(p)).collect::<Vec<_>>())).collect();
-            parts.into_iter().map(|p| p.join().expect("a load that ends")).collect()
-        });
-        parts.into_iter().flatten().collect()
+        #[cfg(target_arch = "wasm32")]
+        {
+            return paths.iter().map(|p| self.load_one(p)).collect();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).max(1);
+            let each = paths.len().div_ceil(cores * 4).max(1);
+            let parts: Vec<Vec<Loaded>> = std::thread::scope(|s| {
+                let parts: Vec<_> = paths.chunks(each).map(|part| s.spawn(|| part.iter().map(|p| self.load_one(p)).collect::<Vec<_>>())).collect();
+                parts.into_iter().map(|p| p.join().expect("a load that ends")).collect()
+            });
+            parts.into_iter().flatten().collect()
+        }
     }
 
     /// One file read and parsed, without touching the lists: the reading half of `read_path`.
@@ -292,7 +315,7 @@ impl Journal {
     /// Every day and note file in the folder, with its stamp, and every folder of notes.
     fn scan(&self) -> (BTreeMap<PathBuf, Stamp>, BTreeSet<PathBuf>) {
         let (mut paths, mut folders) = (Vec::new(), BTreeSet::new());
-        for entry in std::fs::read_dir(&self.folder).into_iter().flatten().flatten() {
+        for entry in crate::vfs::read_dir(&self.folder).into_iter().flatten().flatten() {
             let path = entry.path();
             if date_of(&path).is_some() {
                 paths.push(path);
@@ -300,7 +323,7 @@ impl Journal {
         }
         let mut left = vec![self.notes_folder()];
         while let Some(folder) = left.pop() {
-            for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            for entry in crate::vfs::read_dir(folder).into_iter().flatten().flatten() {
                 let path = entry.path();
                 // Not through links, which could go round in circles.
                 if entry.file_type().is_ok_and(|t| t.is_dir()) && !entry.file_name().to_string_lossy().starts_with('.') {
@@ -313,7 +336,7 @@ impl Journal {
         }
         // Stamping a file is a stat each; on a large vault that dominates a refresh, so the
         // stats are spread over threads once there are enough of them to be worth it.
-        let stamped: Vec<(PathBuf, Stamp)> = if paths.len() > 512 {
+        let stamped: Vec<(PathBuf, Stamp)> = if paths.len() > 512 && !cfg!(target_arch = "wasm32") {
             let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).max(1);
             let each = paths.len().div_ceil(cores).max(1);
             let parts: Vec<Vec<(PathBuf, Stamp)>> = std::thread::scope(|s| {
@@ -363,7 +386,7 @@ impl Journal {
     /// it is, so a copy that came in unsealed still opens.
     pub fn read_page(&self, path: &Path) -> std::io::Result<String> {
         use std::io::{Error, ErrorKind};
-        let bytes = std::fs::read(path)?;
+        let bytes = crate::vfs::read(path)?;
         if !seal::is_sealed(&bytes) {
             return String::from_utf8(bytes).map_err(|e| Error::new(ErrorKind::InvalidData, e));
         }
@@ -417,7 +440,7 @@ impl Journal {
     fn seal_plain(&self) {
         let Some(key) = self.key() else { return };
         for path in pages_in(&self.folder) {
-            if let Ok(bytes) = std::fs::read(&path)
+            if let Ok(bytes) = crate::vfs::read(&path)
                 && !seal::is_sealed(&bytes)
                 && let Ok(text) = String::from_utf8(bytes)
             {
@@ -481,14 +504,14 @@ impl Journal {
         let mut swapped = 0;
         let swap = (|| -> std::io::Result<()> {
             if turning_on {
-                std::fs::rename(&temps[pages.len()], &lock_path)?;
+                crate::vfs::rename(&temps[pages.len()], &lock_path)?;
             }
             for (i, (path, _)) in pages.iter().enumerate() {
-                std::fs::rename(&temps[i], path)?;
+                crate::vfs::rename(&temps[i], path)?;
                 swapped = i + 1;
             }
             if !turning_on {
-                std::fs::remove_file(&lock_path)?;
+                crate::vfs::remove_file(&lock_path)?;
             }
             Ok(())
         })();
@@ -501,7 +524,7 @@ impl Journal {
         };
         // Put back what was swapped, and take the new lock away again.
         discard(&temps);
-        let lock_gone = !turning_on || std::fs::remove_file(&lock_path).is_ok() || !lock_path.exists();
+        let lock_gone = !turning_on || crate::vfs::remove_file(&lock_path).is_ok() || !crate::vfs::exists(&lock_path);
         let pages_back = pages[..swapped].iter().all(|(path, text)| write_whole(path, &form(was, text)).is_ok());
         let undone = if lock_gone && pages_back { "Nothing was changed." } else { "Partly restored — check the vault." };
         Err(format!("Couldn’t change the vault: {e}. {undone}"))
@@ -656,7 +679,7 @@ impl Journal {
         let (mut titles, mut writing, mut days) = (vec![], vec![], vec![]);
         // A long journal is shared out, so every letter typed still answers at once.
         let notes = self.recent_notes().into_iter().map(|(path, n)| {
-            let age = n.changed.elapsed().map_or(0.0, |t| t.as_secs_f32() / 86400.0);
+            let age = crate::vfs::now().duration_since(n.changed).map_or(0.0, |t| t.as_secs_f32() / 86400.0);
             (Page::Note(path.clone()), n.title.clone(), &n.text, age)
         });
         let dates = self.days.iter().rev().map(|(d, text)| {
@@ -664,12 +687,16 @@ impl Journal {
             (Page::Day(*d), d.strftime("%A, %B %-d, %Y").to_string(), text, age)
         });
         let pages: Vec<_> = notes.chain(dates).map(|(page, title, text, age)| (picked(&page), page, title, text, age)).collect();
-        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let each = pages.len().div_ceil(cores).max(64);
-        let parts: Vec<_> = std::thread::scope(|s| {
-            let parts: Vec<_> = pages.chunks(each).map(|part| s.spawn(|| search_pages(part, q, typos))).collect();
-            parts.into_iter().map(|p| p.join().expect("a search that ends")).collect()
-        });
+        let parts: Vec<_> = if cfg!(target_arch = "wasm32") {
+            vec![search_pages(&pages, q, typos)]
+        } else {
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let each = pages.len().div_ceil(cores).max(64);
+            std::thread::scope(|s| {
+                let parts: Vec<_> = pages.chunks(each).map(|part| s.spawn(|| search_pages(part, q, typos))).collect();
+                parts.into_iter().map(|p| p.join().expect("a search that ends")).collect()
+            })
+        };
         for [t, w, d] in parts {
             titles.extend(t);
             writing.extend(w);
@@ -767,7 +794,7 @@ pub struct Hit {
 }
 
 fn stamp_of(path: &Path) -> Stamp {
-    let meta = std::fs::metadata(path).ok();
+    let meta = crate::vfs::metadata(path).ok();
     (meta.as_ref().and_then(|m| m.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH), meta.map_or(0, |m| m.len()))
 }
 
@@ -785,7 +812,7 @@ fn date_of(path: &Path) -> Option<Date> {
 pub fn default_folder() -> PathBuf {
     let home = rune::dirs::home().unwrap_or_default();
     let documents = home.join("Documents");
-    if documents.is_dir() { documents.join("Journal") } else { home.join("Journal") }
+    if crate::vfs::is_dir(&documents) { documents.join("Journal") } else { home.join("Journal") }
 }
 
 /// "Today", "Yesterday", or the date.
@@ -891,12 +918,12 @@ fn rewrite_links(source: &str, key: &str, to: &str) -> Option<String> {
 /// Writes beside the file and then swaps it in, so a crash never leaves half a day.
 fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     // Through a symlink to the file itself, so the swap doesn't replace the link.
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let path = crate::vfs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     if let Some(folder) = path.parent() {
-        std::fs::create_dir_all(folder)?;
+        crate::vfs::create_dir_all(folder)?;
     }
     let part = stage(&path, ".saving", bytes)?;
-    std::fs::rename(&part, &path)
+    crate::vfs::rename(&part, &path)
 }
 
 /// Writes `bytes` to a file beside `path`, with `ext` after its name, and the same permissions.
@@ -906,16 +933,16 @@ fn stage(path: &Path, ext: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
     let part = path.with_file_name(name);
     let written = (|| -> std::io::Result<()> {
         use std::io::Write;
-        let mut file = std::fs::File::create(&part)?;
+        let mut file = crate::vfs::File::create(&part)?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        if let Ok(meta) = std::fs::metadata(path) {
-            std::fs::set_permissions(&part, meta.permissions())?;
+        if let Ok(meta) = crate::vfs::metadata(path) {
+            crate::vfs::set_permissions(&part, meta.permissions())?;
         }
         Ok(())
     })();
     if let Err(e) = written {
-        let _ = std::fs::remove_file(&part);
+        let _ = crate::vfs::remove_file(&part);
         return Err(e);
     }
     Ok(part)
@@ -924,7 +951,7 @@ fn stage(path: &Path, ext: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
 /// Throws away files that were written for a change that didn't happen.
 fn discard(temps: &[PathBuf]) {
     for temp in temps {
-        let _ = std::fs::remove_file(temp);
+        let _ = crate::vfs::remove_file(temp);
     }
 }
 
@@ -941,13 +968,13 @@ fn pages_in(folder: &Path) -> Vec<PathBuf> {
     let mut found = vec![];
     let mut left = vec![folder.to_owned()];
     while let Some(dir) = left.pop() {
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        for entry in crate::vfs::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
             // A folder reached through a link is not searched, as it could go round in circles.
             if entry.file_type().is_ok_and(|t| t.is_dir()) {
                 left.push(path);
-            } else if path.extension().is_some_and(|e| e == "whorl") && path.is_file() {
-                found.push(path.canonicalize().unwrap_or(path));
+            } else if path.extension().is_some_and(|e| e == "whorl") && crate::vfs::is_file(&path) {
+                found.push(crate::vfs::canonicalize(&path).unwrap_or(path));
             }
         }
     }

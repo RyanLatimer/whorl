@@ -1,0 +1,6 @@
+target
+server/target
+server/web
+server/.env
+android
+.git

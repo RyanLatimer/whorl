@@ -7,24 +7,37 @@
 //!
 //! The downloading and unpacking are done by tools that come with each system.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::{Command, Stdio};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::AtomicBool;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::SystemTime;
 
+#[cfg(not(target_arch = "wasm32"))]
 use sha2::{Digest, Sha256};
 
+#[cfg(not(target_arch = "wasm32"))]
 const KEY: &str = "RWRIjN2vBZobboLX9oPyPMSfY6hYfK7I4Pqsdx9l62xZdKzW6rK/H2y6";
+#[cfg(not(target_arch = "wasm32"))]
 const SITE: &str = "https://ryanlatimer.dev/whorl";
 pub const PAGE: &str = "https://ryanlatimer.dev/whorl#download";
+#[cfg(not(target_arch = "wasm32"))]
 const EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// An update that's been at it this long was cut off.
+#[cfg(not(target_arch = "wasm32"))]
 const STALE: Duration = Duration::from_secs(60 * 60);
 
 /// The name of this system in `latest.txt`, where there's a download for it.
+#[cfg(not(target_arch = "wasm32"))]
 const SYSTEM: Option<&str> = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
     Some("macos")
 } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
@@ -38,6 +51,7 @@ const SYSTEM: Option<&str> = if cfg!(all(target_os = "macos", target_arch = "aar
 /// Whether to look for updates by itself.
 pub static ON: AtomicBool = AtomicBool::new(true);
 /// A new version has been found, so there's nothing more to look for.
+#[cfg(not(target_arch = "wasm32"))]
 static FOUND: AtomicBool = AtomicBool::new(false);
 
 pub enum News {
@@ -52,16 +66,22 @@ pub enum News {
 }
 
 /// This copy, once it's known to be one that can update itself.
+#[cfg(not(target_arch = "wasm32"))]
 struct Here {
     system: &'static str,
     target: PathBuf,
     tell: Box<dyn Fn(News) + Send + Sync>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 static HERE: OnceLock<Here> = OnceLock::new();
 
 /// Looks now and every few hours, and tells `tell` once there's a new version. `tell` also hears
-/// what `look_now` finds.
+/// what `look_now` finds. In a browser there is no program to replace, so it never looks.
+#[cfg(target_arch = "wasm32")]
+pub fn start(_tell: impl Fn(News)) {}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn start(tell: impl Fn(News) + Send + Sync + 'static) {
     // Read now: once it's been replaced, Linux no longer says where it was.
     let (Some(system), Ok(exe)) = (SYSTEM.filter(|_| !cfg!(debug_assertions)), std::env::current_exe()) else { return };
@@ -87,11 +107,21 @@ pub fn start(tell: impl Fn(News) + Send + Sync + 'static) {
 }
 
 /// Whether this copy can look for updates: not one built here, or for a system with no download.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn can() -> bool {
     HERE.get().is_some()
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn can() -> bool {
+    false
+}
+
 /// Looks once, now, whether or not it looks by itself, and tells what it found either way.
+#[cfg(target_arch = "wasm32")]
+pub fn look_now() {}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn look_now() {
     let Some(here) = HERE.get() else { return };
     let _ = std::thread::Builder::new().name("update-check".into()).spawn(|| {
@@ -107,15 +137,18 @@ pub fn look_now() {
 }
 
 /// What an update replaces: the program, or on a Mac the whole app it's in.
+#[cfg(not(target_arch = "wasm32"))]
 fn replaces(exe: &Path) -> PathBuf {
     exe.ancestors().find(|p| p.extension() == Some(OsStr::new("app"))).unwrap_or(exe).to_owned()
 }
 
 /// Where an update is got ready: next to what it replaces, so that putting it in place is a move.
+#[cfg(not(target_arch = "wasm32"))]
 fn staging(target: &Path) -> PathBuf {
     target.with_file_name(".whorl-update")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn clear(staging: &Path) {
     let age = std::fs::metadata(staging).and_then(|m| m.modified()).map(|m| SystemTime::now().duration_since(m).unwrap_or_default());
     if age.is_ok_and(|a| a > STALE) {
@@ -124,6 +157,7 @@ fn clear(staging: &Path) {
 }
 
 /// Anything that goes wrong on the way is worth another go later, so it's only an error.
+#[cfg(not(target_arch = "wasm32"))]
 fn look(system: &str, target: &Path) -> io::Result<Option<News>> {
     let list = String::from_utf8(get("latest.txt", None)?).map_err(io::Error::other)?;
     let signature = String::from_utf8(get("latest.txt.minisig", None)?).map_err(io::Error::other)?;
@@ -152,6 +186,7 @@ fn look(system: &str, target: &Path) -> io::Result<Option<News>> {
 }
 
 #[derive(Debug, PartialEq)]
+#[cfg(not(target_arch = "wasm32"))]
 struct New {
     version: String,
     file: String,
@@ -160,6 +195,7 @@ struct New {
 
 /// What `list` has for `system`, if it's signed and newer than `now`. It's a line for the version
 /// and then one for each system: `linux <sha256> <file>`.
+#[cfg(not(target_arch = "wasm32"))]
 fn newer(list: &str, signature: &str, key: &str, system: &str, now: &str) -> io::Result<Option<New>> {
     let key = minisign_verify::PublicKey::from_base64(key).map_err(io::Error::other)?;
     let signature = minisign_verify::Signature::decode(signature).map_err(io::Error::other)?;
@@ -179,12 +215,14 @@ fn newer(list: &str, signature: &str, key: &str, system: &str, now: &str) -> io:
     Ok(Some(New { version: version.into(), file: file.into(), sha256: sha256.into() }))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn check(file: &Path, sha256: &str) -> io::Result<()> {
     let hash: String = Sha256::digest(std::fs::read(file)?).iter().map(|b| format!("{b:02x}")).collect();
     if hash == sha256 { Ok(()) } else { Err(io::Error::other("the download isn't the one that was signed")) }
 }
 
 /// One of the tools that come with Windows, or what it's called elsewhere.
+#[cfg(not(target_arch = "wasm32"))]
 fn tool(name: &str) -> Command {
     #[cfg(windows)]
     {
@@ -199,12 +237,14 @@ fn tool(name: &str) -> Command {
     Command::new(name)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn run(c: &mut Command) -> io::Result<Vec<u8>> {
     let out = c.stdin(Stdio::null()).stderr(Stdio::null()).output()?;
     if out.status.success() { Ok(out.stdout) } else { Err(io::Error::other(format!("{:?} ended with {}", c.get_program(), out.status))) }
 }
 
 /// A file from the site, to `to` or as it is.
+#[cfg(not(target_arch = "wasm32"))]
 fn get(file: &str, to: Option<&Path>) -> io::Result<Vec<u8>> {
     let mut c = tool("curl");
     c.args(["--disable", "--fail", "--silent", "--location", "--proto", "=https", "--max-time", "900", "--max-filesize", "200000000"]);
@@ -215,6 +255,7 @@ fn get(file: &str, to: Option<&Path>) -> io::Result<Vec<u8>> {
 }
 
 /// Unpacks `archive` in `staging` and swaps what's in it with `target`.
+#[cfg(not(target_arch = "wasm32"))]
 fn install(archive: &Path, staging: &Path, target: &Path) -> io::Result<()> {
     let (out, old) = (staging.join("new"), staging.join("old"));
     std::fs::create_dir(&out)?;

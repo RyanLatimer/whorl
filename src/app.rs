@@ -507,7 +507,8 @@ impl App {
             side_w: prefs.get("side_width").unwrap_or(crate::view::SIDE_W),
             split: prefs.get("split"),
             dark: prefs.get("dark"),
-            spelling: prefs.get("spellcheck").unwrap_or(true),
+            // A browser has no spell checker to ask, here.
+            spelling: prefs.get("spellcheck").unwrap_or(true) && !cfg!(target_arch = "wasm32"),
             by_name: prefs.get("sort_by_name").unwrap_or(false),
             zoom: prefs.get("zoom").unwrap_or(1.0),
             pinch: 0.0,
@@ -581,9 +582,28 @@ impl App {
 
     /// Opens on home, with nothing open, or on the file named on the command line.
     pub fn launch(prefs: Prefs, file: Option<PathBuf>) -> App {
+        // In a browser the vault is the server's: one in-memory folder, filled by sync.
+        #[cfg(target_arch = "wasm32")]
+        let folder = PathBuf::from("vault");
+        #[cfg(not(target_arch = "wasm32"))]
         let folder = std::env::var_os("WHORL_DIR").map(PathBuf::from).or_else(|| prefs.get("folder")).unwrap_or_else(journal::default_folder);
+        #[cfg(target_arch = "wasm32")]
+        crate::web::restore_state(&folder);
         update::ON.store(prefs.get("updates").unwrap_or(true), Ordering::Relaxed);
         let mut app = App::new(prefs, folder);
+        // The web app syncs with the server it was served from, and until a token is written
+        // in the settings (kept in localStorage with the other prefs) it asks for one there.
+        #[cfg(target_arch = "wasm32")]
+        {
+            if app.sync_state.server.trim().is_empty() {
+                let origin = crate::web::origin();
+                app.sync_state.server = origin.clone();
+                app.sync_server = TextEdit::new(origin);
+            }
+            if app.sync_saved_token.trim().is_empty() {
+                app.settings = true;
+            }
+        }
         let opens_file = file.is_some();
         let page = match file {
             Some(f) => app.page_of(&f),
@@ -1255,7 +1275,7 @@ impl App {
     /// the block it was pasted into.
     pub fn paste(&mut self, id: Id, content: &ClipboardContent, tx: &mut Tx) -> bool {
         if let Some(image) = content.image() {
-            if let Some(kept) = self.keep("png", |to| std::fs::write(to, image.png())) {
+            if let Some(kept) = self.keep("png", |to| crate::vfs::write(to, image.png())) {
                 self.insert_pictures(Some(id), vec![kept], tx);
             }
             return true;
@@ -1345,11 +1365,11 @@ impl App {
     /// wrong now, so a picture is found by its name in the attachments folder too.
     pub fn picture_file(&self, src: &str) -> Option<PathBuf> {
         let here = picture::resolve(&self.page_dir(), src);
-        if here.exists() {
+        if crate::vfs::exists(&here) {
             return Some(here);
         }
         let found = self.in_attachments(src);
-        found.exists().then_some(found)
+        crate::vfs::exists(&found).then_some(found)
     }
 
     fn in_attachments(&self, src: &str) -> PathBuf {
@@ -1382,7 +1402,7 @@ impl App {
         let mut kept = vec![];
         for &from in files {
             let ext = from.extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase();
-            kept.extend(self.keep(&ext, |to| std::fs::copy(from, to).map(drop)));
+            kept.extend(self.keep(&ext, |to| crate::vfs::copy(from, to).map(drop)));
         }
         kept
     }
@@ -1417,11 +1437,11 @@ impl App {
         let dir = self.page_dir();
         for id in self.tree.order() {
             let Some((alt, src)) = self.tree.picture(id).map(|(a, s)| (a.to_owned(), s.to_owned())) else { continue };
-            if picture::resolve(&dir, &src).exists() {
+            if crate::vfs::exists(&picture::resolve(&dir, &src)) {
                 continue;
             }
             let found = self.in_attachments(&src);
-            if found.exists()
+            if crate::vfs::exists(&found)
                 && let Some(body) = self.tree.body(id)
             {
                 *body = TextEdit::new(format!("![{alt}]({})", picture::link(&dir, &found))).rich();
@@ -1716,7 +1736,7 @@ impl App {
         {
             let name = format!("{} (thoughts).whorl", p.file_stem().unwrap_or_default().to_string_lossy());
             let copy = p.with_file_name(name);
-            let there = copy.exists();
+            let there = crate::vfs::exists(&copy);
             let copy = if matches!(self.page, Page::Note(_)) { Page::Note(copy) } else { Page::File(copy) };
             if there {
                 return self.load(copy);
@@ -1878,8 +1898,8 @@ impl App {
         if to != *from {
             let was = from.clone();
             let old = self.journal.notes.get(from).map(|n| n.name().to_owned());
-            if from.exists() {
-                std::fs::rename(from, &to)?;
+            if crate::vfs::exists(from) {
+                crate::vfs::rename(from, &to)?;
                 history::follow(&self.journal.folder, from, &to);
             }
             if let Some(note) = self.journal.notes.remove(from) {
@@ -1930,10 +1950,10 @@ impl App {
         let name = if open { self.name() } else { self.called(&page) };
         let Page::Note(from) = page else { return };
         let mut toast = None;
-        if from.exists() {
+        if crate::vfs::exists(&from) {
             let folder = self.journal.deleted_folder();
             let to = journal::free(&folder, &from.file_stem().unwrap_or_default().to_string_lossy(), None);
-            if let Err(e) = std::fs::create_dir_all(&folder).and_then(|()| std::fs::rename(&from, &to)) {
+            if let Err(e) = crate::vfs::create_dir_all(&folder).and_then(|()| crate::vfs::rename(&from, &to)) {
                 return self.say(format!("Couldn’t delete “{name}”: {e}."));
             }
             history::follow(&self.journal.folder, &from, &to);
@@ -1952,8 +1972,8 @@ impl App {
     fn restore(&mut self, from: &Path, to: &Path, open: bool, tx: &mut Tx) {
         let home = to.parent().map_or(self.journal.notes_folder(), Path::to_owned);
         let name = to.file_stem().unwrap_or_default().to_string_lossy();
-        let to = if from.is_dir() { journal::free_folder(&home, &vault_name(to)) } else { journal::free(&home, &name, None) };
-        if let Err(e) = std::fs::create_dir_all(&home).and_then(|()| std::fs::rename(from, &to)) {
+        let to = if crate::vfs::is_dir(from) { journal::free_folder(&home, &vault_name(to)) } else { journal::free(&home, &name, None) };
+        if let Err(e) = crate::vfs::create_dir_all(&home).and_then(|()| crate::vfs::rename(from, &to)) {
             return self.say(format!("Couldn’t bring it back: {e}. Still in {}.", from.display()));
         }
         history::follow(&self.journal.folder, from, &to);
@@ -1995,7 +2015,7 @@ impl App {
             (true, None) => Ok(()),
             (true, Some(was)) if !matches!(self.page, Page::File(_)) => {
                 self.keep_version(&path, was, Pace::Now);
-                std::fs::remove_file(&path)
+                crate::vfs::remove_file(&path)
             }
             _ => self.journal.write_page(&path, &source),
         };
@@ -2012,7 +2032,7 @@ impl App {
             (Page::Day(d), None) => drop(self.journal.days.remove(d)),
             (Page::Note(p), Some(text)) => {
                 let title = self.head.text.trim().to_owned();
-                self.journal.notes.insert(p.clone(), Note { title, text, changed: std::time::SystemTime::now() });
+                self.journal.notes.insert(p.clone(), Note { title, text, changed: crate::vfs::now() });
             }
             (Page::Note(p), None) => drop(self.journal.notes.remove(p)),
             (Page::File(_), _) => {}
@@ -2135,6 +2155,8 @@ impl App {
             self.sync_state.base.clear();
             self.sync_state.last = None;
             let _ = self.sync_state.save(&self.journal.folder);
+            #[cfg(target_arch = "wasm32")]
+            crate::web::remember_state(&self.journal.folder);
         }
     }
 
@@ -2187,18 +2209,10 @@ impl App {
         if !self.save() {
             return;
         }
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.sync_status = SyncStatus::Failed("Sync isn’t available here".into());
-            return;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.syncing = true;
-            self.sync_status = SyncStatus::Syncing;
-            self.sync_gen += 1;
-            sync::spawn(self.journal.folder.clone(), self.sync_state.clone(), self.sync_saved_token.clone(), self.sync_gen);
-        }
+        self.syncing = true;
+        self.sync_status = SyncStatus::Syncing;
+        self.sync_gen += 1;
+        sync::spawn(self.journal.folder.clone(), self.sync_state.clone(), self.sync_saved_token.clone(), self.sync_gen);
         let _ = tx;
     }
 
@@ -2214,6 +2228,8 @@ impl App {
                 let conflicts = out.conflicts.len();
                 let complete = out.complete;
                 self.sync_state = out.state;
+                // Sync may have brought the vault's lock file in: then it's locked now.
+                self.journal.notice_lock();
                 self.sync_status = if complete {
                     SyncStatus::Synced(self.sync_state.last)
                 } else {
@@ -2297,7 +2313,7 @@ impl App {
         let body = body.trim_start_matches(['\n', '\r']);
         let source = if body.trim().is_empty() { format!("# {label}\n") } else { format!("# {label}\n\n{body}") };
         let folder = self.journal.notes_folder();
-        std::fs::create_dir_all(&folder)?;
+        crate::vfs::create_dir_all(&folder)?;
         let file = journal::free(&folder, &label, None);
         self.journal.write_page(&file, &source)?;
         self.journal.refresh();
@@ -2664,7 +2680,10 @@ impl App {
             commands.push(Command::Pin);
         }
         if !self.tree.is_blank() {
+            #[cfg(not(target_arch = "wasm32"))]
             commands.extend([Command::ExportPdf, Command::ExportHtml, Command::Print]);
+            #[cfg(target_arch = "wasm32")]
+            commands.push(Command::ExportHtml);
         }
         if matches!(self.page, Page::Day(_) | Page::Note(_)) {
             commands.push(Command::History);
@@ -3104,10 +3123,22 @@ impl App {
             Page::Day(d) => d.to_string(),
             _ => journal::safe(&title),
         };
+        // A browser has no save dialog: HTML is offered as a download, and PDF (which a
+        // desktop makes through Ghostscript) isn't offered at all.
+        #[cfg(target_arch = "wasm32")]
+        {
+            if format == Format::Pdf {
+                return self.say("PDF export isn’t available in the browser. Export HTML instead.".into());
+            }
+            let name = format!("{stem}.{}", format.ext());
+            crate::web::download(&name, &bytes);
+            self.toast = Some(Toast { text: format!("Exported “{name}”."), act: None, until: None });
+            return;
+        }
         let mut options = rune::FileDialogOptions::new();
         options.title = format!("Export as {}", format.name());
         options.file_name = Some(format!("{stem}.{}", format.ext()));
-        options.directory = self.prefs.get::<PathBuf>("exported").filter(|d| d.is_dir());
+        options.directory = self.prefs.get::<PathBuf>("exported").filter(|d| crate::vfs::is_dir(d));
         let options = options.filter(format.name(), &[format.ext()]);
         tx.save_file(options, move |s: &mut App, answer, _| match answer {
             Ok(Some(path)) => s.exported(&path, &bytes),
@@ -3117,7 +3148,7 @@ impl App {
     }
 
     fn exported(&mut self, path: &Path, bytes: &[u8]) {
-        if let Err(e) = std::fs::write(path, bytes) {
+        if let Err(e) = crate::vfs::write(path, bytes) {
             return self.say(format!("Couldn’t export to {}: {e}.", path.display()));
         }
         if let Some(dir) = path.parent() {
@@ -3129,6 +3160,10 @@ impl App {
 
     /// Sends the page to the system's print dialog, as a PDF.
     fn print_page(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            return self.say("Printing isn’t available in the browser. Export HTML instead.".into());
+        }
         let (title, kicker) = self.heading();
         let bytes = export::render(Format::Pdf, &title, kicker, &self.tree);
         match rune::PrintJob::pdf(bytes).job_name(title.clone()).print() {
@@ -3147,7 +3182,7 @@ impl App {
         let on = if here { On::Page(self.page.clone()) } else { on };
         let items = match &on {
             On::Page(page) => {
-                let exists = self.file(page).exists();
+                let exists = crate::vfs::exists(&self.file(page));
                 let mut items = match (page, exists) {
                     (Page::Note(_), true) => vec![Item::Rename, Item::Move, Item::Copy, Item::History, Item::Reveal, Item::Delete],
                     (Page::Note(_), false) => vec![Item::Rename, Item::Delete],
@@ -3172,9 +3207,12 @@ impl App {
                 }
                 // Blank writing has nothing to print or export.
                 if !self.tree.is_blank() {
+                    #[cfg(not(target_arch = "wasm32"))]
                     items.extend([Item::Print, Item::ExportPdf, Item::ExportHtml, Item::Copy]);
+                    #[cfg(target_arch = "wasm32")]
+                    items.extend([Item::ExportHtml, Item::Copy]);
                 }
-                if self.path().exists() {
+                if crate::vfs::exists(&self.path()) {
                     items.push(Item::Reveal);
                 }
                 if items.is_empty() {
@@ -3269,7 +3307,7 @@ impl App {
     /// Every vault there is to open, by name. A vault is a folder with a journal and notes in it.
     pub fn vaults(&self) -> Vec<PathBuf> {
         let mut all: Vec<PathBuf> = self.prefs.get("vaults").unwrap_or_default();
-        all.retain(|v| v.is_dir() && *v != self.journal.folder);
+        all.retain(|v| crate::vfs::is_dir(v) && *v != self.journal.folder);
         all.push(self.journal.folder.clone());
         all.sort_by_key(|v| vault_name(v).to_lowercase());
         all
@@ -3279,7 +3317,7 @@ impl App {
         if folder == self.journal.folder {
             return;
         }
-        if !folder.is_dir() {
+        if !crate::vfs::is_dir(&folder) {
             return self.say(format!("“{}” isn’t there any more.", folder.display()));
         }
         self.settle_on(None);
@@ -3359,7 +3397,7 @@ impl App {
         let name = journal::safe(&name.text);
         let Some(was) = folder else {
             let new = self.journal.notes_folder().join(&name);
-            if let Err(e) = std::fs::create_dir_all(&new) {
+            if let Err(e) = crate::vfs::create_dir_all(&new) {
                 return self.say(format!("Couldn’t make “{name}”: {e}."));
             }
             self.journal.folders.insert(new.clone());
@@ -3373,10 +3411,10 @@ impl App {
             return;
         }
         // Only the case may be changing, which some systems say is there already.
-        if to.exists() && to.canonicalize().ok() != was.canonicalize().ok() {
+        if crate::vfs::exists(&to) && crate::vfs::canonicalize(&to).ok() != crate::vfs::canonicalize(&was).ok() {
             return self.say(format!("Folder “{name}” already exists."));
         }
-        if let Err(e) = std::fs::rename(&was, &to) {
+        if let Err(e) = crate::vfs::rename(&was, &to) {
             return self.say(format!("Couldn’t rename “{}”: {e}.", vault_name(&was)));
         }
         self.repin(&was, &to);
@@ -3400,8 +3438,8 @@ impl App {
             return;
         }
         let to = journal::free(folder, &from.file_stem().unwrap_or_default().to_string_lossy(), None);
-        if from.exists()
-            && let Err(e) = std::fs::create_dir_all(folder).and_then(|()| std::fs::rename(&from, &to))
+        if crate::vfs::exists(&from)
+            && let Err(e) = crate::vfs::create_dir_all(folder).and_then(|()| crate::vfs::rename(&from, &to))
         {
             return self.say(format!("Couldn’t move “{}”: {e}.", self.called(&Page::Note(from))));
         }
@@ -3426,7 +3464,7 @@ impl App {
         let name = vault_name(folder);
         let deleted = self.journal.deleted_folder();
         let to = journal::free_folder(&deleted, &name);
-        if let Err(e) = std::fs::create_dir_all(&deleted).and_then(|()| std::fs::rename(folder, &to)) {
+        if let Err(e) = crate::vfs::create_dir_all(&deleted).and_then(|()| crate::vfs::rename(folder, &to)) {
             return self.say(format!("Couldn’t delete “{name}”: {e}."));
         }
         self.unpin(folder);
@@ -3440,7 +3478,13 @@ impl App {
     }
 
     pub fn reveal(&mut self, path: &Path, tx: &mut Tx) {
-        let path = if path.exists() { path } else { &self.journal.folder };
+        // There's no folder to show in a browser: the vault is on the server.
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (path, tx);
+            return self.say("This vault is on your server.".into());
+        }
+        let path = if crate::vfs::exists(path) { path } else { &self.journal.folder };
         if tx.reveal_path(path).is_err() {
             self.say(format!("Journal: {}", self.journal.folder.display()));
         }
@@ -3563,6 +3607,9 @@ impl App {
             }
             Command::Find => return self.open_find(false, tx),
             Command::Folder => {
+                // No local folders to choose between in a browser.
+                #[cfg(target_arch = "wasm32")]
+                return self.say("This vault is on your server: its name is in the sync settings.".into());
                 let mut options = rune::FileDialogOptions::new();
                 options.title = "Choose a folder for the vault".into();
                 options.directory = self.journal.folder.parent().filter(|f| f.is_dir()).map(Path::to_owned);

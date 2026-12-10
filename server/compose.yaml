@@ -3,16 +3,18 @@
 # public hostname at http://whorl-server:8080 in the Cloudflare dashboard.
 services:
   whorl-server:
-    build: .
+    # Built from the repo root, so the image includes the web app at /web.
+    build:
+      context: ..
+      dockerfile: server/Dockerfile
     image: whorl-server
     environment:
       WHORL_DATA: /data
       WHORL_PORT: "8080"
       WHORL_LISTEN: 0.0.0.0
-      # WHORL_WEB: /web
+      WHORL_WEB: /web
     volumes:
       - whorl-data:/data
-      # - ./web:/web:ro
     expose:
       - "8080"
 

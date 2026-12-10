@@ -21,9 +21,18 @@ pub mod theme;
 pub mod tree;
 pub mod typing;
 pub mod update;
+pub mod vfs;
 pub mod view;
+pub mod web;
 
 use app::{App, Page};
+
+/// The browser's way in: the same app, over the same-origin server.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(start))]
+pub fn start() {
+    #[cfg(target_arch = "wasm32")]
+    web::run();
+}
 
 /// The app, ready to run in a window or headless.
 pub fn program(init: fn() -> App) -> rune::App<App> {

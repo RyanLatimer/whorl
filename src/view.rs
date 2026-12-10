@@ -1098,6 +1098,13 @@ fn shown(s: &App, body: &TextEdit) -> Option<Shown> {
 fn picture_el(s: &App, t: &Theme, id: Id, shown: &Shown, h: f32) -> El {
     match shown {
         Shown::Found(file, _) => {
+            // In a browser the file is in the vault in memory, not at a path the cache can fetch.
+            #[cfg(target_arch = "wasm32")]
+            let pixels = match crate::vfs::read(file) {
+                Ok(bytes) => s.pictures.load_scaled(bytes, PICTURE_PT, 2.0).pixels().clone(),
+                Err(_) => s.pictures.file_scaled(file, PICTURE_PT, 2.0).pixels().clone(),
+            };
+            #[cfg(not(target_arch = "wasm32"))]
             let pixels = s.pictures.file_scaled(file, PICTURE_PT, 2.0).pixels().clone();
             el().key(format!("picture-{id}")).label("Picture").w_full().h(h).radius(4.0).fill(t.hover).pixels_fit(&pixels, SurfaceFit::Fit)
                 .on_press_tx(move |s: &mut App, tx| s.focus(id, None, tx))

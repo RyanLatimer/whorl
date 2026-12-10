@@ -1,7 +1,7 @@
 //! Pictures in a journal: copied into one folder in the vault, and linked to from each page by a
 //! path from that page's own folder.
 
-use std::fs::File;
+use crate::vfs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -20,10 +20,10 @@ pub fn is_picture_file(path: &Path) -> bool {
 /// Copies a picture into `dir` under a new name from the time, and returns where it went. `write`
 /// puts the bytes there.
 pub fn store(dir: &Path, ext: &str, write: impl FnOnce(&Path) -> std::io::Result<()>) -> std::io::Result<PathBuf> {
-    std::fs::create_dir_all(dir)?;
+    crate::vfs::create_dir_all(dir)?;
     let stamp = ZonedDateTime::now().strftime("%Y-%m-%d-%H%M%S").to_string();
     let names = std::iter::once(stamp.clone()).chain((2..).map(|n| format!("{stamp}-{n}")));
-    let to = names.map(|n| dir.join(format!("{n}.{ext}"))).find(|p| !p.exists()).expect("a name nobody has used");
+    let to = names.map(|n| dir.join(format!("{n}.{ext}"))).find(|p| !crate::vfs::exists(p)).expect("a name nobody has used");
     write(&to)?;
     Ok(to)
 }
