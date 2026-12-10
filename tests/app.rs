@@ -536,7 +536,44 @@ fn a_note_in_the_sidebar_has_a_menu() {
     w.write("!");
     assert_eq!(w.rt.state.name(), "Toast!");
     w.right_click(&format!("day-{}", today()));
-    assert!(w.rt.find("menu-copy").is_some() && w.rt.find("menu-delete").is_none());
+    assert!(w.rt.find("menu-copy").is_some() && w.rt.find("menu-delete").is_some());
+}
+
+#[test]
+fn a_day_can_be_deleted_and_brought_back() {
+    let day = today().yesterday().unwrap();
+    let mut w = Window::vault("delete-day", &[(&format!("{day}.whorl"), "Rained all day.\n"), ("TODAY.whorl", "Now.\n")]);
+    let (file, gone) = (w.folder.join(format!("{day}.whorl")), w.folder.join(format!("Deleted/{day}.whorl")));
+    // From the sidebar, without opening it: you stay where you were.
+    w.right_click(&format!("day-{day}"));
+    w.click("menu-delete");
+    assert!(!file.exists() && read(&gone) == "Rained all day.\n");
+    assert!(!w.rt.state.journal.days.contains_key(&day) && w.rt.state.page == Page::Day(today()));
+    w.click("toast-undo");
+    assert!(read(&file) == "Rained all day.\n" && !gone.exists());
+    assert!(w.rt.state.journal.days.contains_key(&day));
+    // The open one, from the bar: that leaves you at home.
+    w.go(Page::Day(day));
+    w.settle();
+    w.click("delete-note");
+    assert!(!file.exists() && gone.exists() && w.rt.state.home);
+    // Written in again since, Undo leaves the deleted one where it is, rather than make a second.
+    std::fs::write(&file, "Sun later.\n").unwrap();
+    w.click("toast-undo");
+    assert!(read(&file) == "Sun later.\n" && gone.exists());
+}
+
+#[test]
+fn days_in_the_sidebar_are_just_their_dates() {
+    let day = jiff::civil::date(today().year(), today().month(), 1);
+    let day = if day == today() { today().yesterday().unwrap() } else { day };
+    let w = Window::vault("day-names", &[(&format!("{day}.whorl"), "Secret first words.\n")]);
+    let all = w.rt.elements();
+    let key = format!("day-{day}");
+    let at = all.iter().find(|e| e.key.as_deref() == Some(key.as_str())).expect("the day's row").path.clone();
+    let row: String = all.iter().filter(|e| e.path.starts_with(&at)).filter_map(|e| e.text.clone()).collect::<Vec<_>>().join(" ");
+    assert!(!row.contains("Secret"), "{row}");
+    assert!(row.contains(&day.strftime("%A %-d").to_string()), "{row}");
 }
 
 #[test]
@@ -607,6 +644,26 @@ fn notes_go_in_folders() {
     w.rt.pointer_up(tx, ty);
     w.settle();
     assert!(notes.join("Food/Bread.whorl").exists() && w.rt.state.over.is_none());
+    // Dropped on a note already in a folder, it goes in that folder too, not just on the name.
+    w.click("new-note");
+    w.settle();
+    w.write("Toast");
+    w.settle();
+    let toast = note_key(&notes.join("Toast.whorl"));
+    let inside = note_key(&notes.join("Food/Bread.whorl"));
+    let ((x, y), (tx, ty)) = (w.rt.find(&toast).unwrap(), w.rt.find(&inside).unwrap());
+    w.rt.pointer_move(x, y);
+    w.rt.pointer_down(x, y);
+    for n in 1..=10 {
+        let t = n as f32 / 10.0;
+        w.rt.pointer_move(x + (tx - x) * t, y + (ty - y) * t);
+        w.rt.frame(1.0 / 60.0);
+    }
+    w.rt.pointer_up(tx, ty);
+    w.settle();
+    assert!(notes.join("Food/Toast.whorl").exists() && !notes.join("Toast.whorl").exists());
+    w.go(Page::Note(notes.join("Food/Soup.whorl")));
+    w.settle();
     // A new title keeps the open note in its folder, and a new note joins it there.
     w.click("title-field");
     w.press(Key::End);
@@ -637,7 +694,7 @@ fn notes_go_in_folders() {
     assert_eq!(w.rt.state.page, Page::Day(today()));
     w.click("toast-undo");
     assert!(notes.join("Kitchen/Cake.whorl").exists());
-    assert_eq!(w.rt.state.journal.notes.len(), 3);
+    assert_eq!(w.rt.state.journal.notes.len(), 4);
     // Closed, its notes are out of the way.
     let cake = note_key(&notes.join("Kitchen/Cake.whorl"));
     assert!(w.rt.find(&cake).is_some());

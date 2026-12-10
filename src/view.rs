@@ -266,8 +266,15 @@ fn bar(s: &App, cx: &Cx<App>, t: &Theme, w: f32) -> El {
         left = left.child(line);
     }
     let mut right = clear("bar-right");
-    if matches!(s.page, Page::Note(_)) && !s.home {
-        right = right.child(tool("delete-note", "Delete note", "", &icons::TRASH, false, t, |s, tx| s.run(Command::Delete, tx)));
+    // A day with nothing written has no file to delete.
+    let deletable = match &s.page {
+        Page::Note(_) => true,
+        Page::Day(d) => s.journal.days.contains_key(d),
+        Page::File(_) => false,
+    };
+    if deletable && !s.home {
+        let label = if matches!(s.page, Page::Day(_)) { "Delete day" } else { "Delete note" };
+        right = right.child(tool("delete-note", label, "", &icons::TRASH, false, t, |s, tx| s.run(Command::Delete, tx)));
     }
     if !s.home {
         right = right
@@ -469,24 +476,28 @@ fn notes(s: &App, t: &Theme, branches: &Branches) -> (El, usize) {
             .child(icon(if closed { &icons::ON } else { &icons::OPEN }, 16.0).color(t.muted))
             .child(entry_name(&name, false, false, t))
             .child(text(inside.len().to_string()).font(theme::DATE).color(t.muted));
-        list = list.child(drop_in(r, folder.clone(), s, t));
+        // The folder and everything shown in it are one place to drop a note on, not just its name.
+        let mut group = col().key(format!("folder-group-{}", folder.display())).w_full().radius(4.0).child(r);
         if !closed {
             for (path, name) in inside {
                 let mut under = vec![];
                 note_rows(s, t, branches, path, name, STEP, &mut under);
                 rows += under.len();
-                list = under.into_iter().fold(list, |list, row| list.child(row));
+                group = under.into_iter().fold(group, |group, row| group.child(row));
             }
         }
+        list = list.child(drop_in(group, folder.clone(), s, t));
     }
+    // Notes in no folder: dropping one on them takes a note out of its folder.
     let home = s.journal.notes_folder();
+    let mut loose = col().key("notes-loose").w_full().radius(4.0);
     for (path, name) in all.iter().filter(|n| n.0.parent() == Some(&home) && !nested.contains(&n.0)) {
         let mut under = vec![];
         note_rows(s, t, branches, path, name, 0.0, &mut under);
         rows += under.len();
-        list = under.into_iter().fold(list, |list, row| list.child(row));
+        loose = under.into_iter().fold(loose, |loose, row| loose.child(row));
     }
-    (list, rows)
+    (list.child(drop_in(loose, home, s, t)), rows)
 }
 
 /// A note in the list, then the notes made from it, each a step further in.
@@ -540,18 +551,12 @@ fn days(s: &App, t: &Theme, branches: &Branches) -> El {
             .child(text(month[0].strftime(form).to_string()).font(theme::GROUP).color(t.muted));
         let mut group = col().w_full().child(name);
         for &d in month {
-            let title = s.journal.days.get(&d).map_or(String::new(), |day| format::unlinked(&day.title));
             let is_open = !s.home && open == Some(d);
-            let date = if is_open { t.ink } else { t.muted };
-            // The day in two columns, so the numbers line up.
-            let when = row().w(48.0).items_center();
-            let when = if d == now {
-                when.child(text("Today").font(theme::DATE).color(t.ink).w(28.0)).child(row().w(18.0).justify_end().child(text(d.day().to_string()).font(theme::DATE).color(t.ink)))
-            } else {
-                when.child(text(d.strftime("%a").to_string()).font(theme::DATE).color(date).w(28.0)).child(row().w(18.0).justify_end().child(text(d.day().to_string()).font(theme::DATE).color(date)))
-            };
-            group = group.child(entry(format!("day-{d}"), format!("{}. {title}", journal::long(d)), Page::Day(d), s, t)
-                .child(when).child(entry_name(if title.is_empty() { "Nothing yet" } else { &title }, title.is_empty(), is_open, t)));
+            // Just the date: the month is the heading above it. A day with nothing in it is faint.
+            let name = if d == now { format!("Today, {}", d.strftime("%A %-d")) } else { d.strftime("%A %-d").to_string() };
+            let written = s.journal.days.contains_key(&d);
+            group = group.child(entry(format!("day-{d}"), journal::long(d), Page::Day(d), s, t)
+                .child(entry_name(&name, !written, is_open, t)));
             // Notes made from this day sit under it.
             let mut under = vec![];
             for child in ordered(s, branches.get(&Page::Day(d))) {

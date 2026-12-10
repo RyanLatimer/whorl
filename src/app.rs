@@ -1977,7 +1977,11 @@ impl App {
         // Saving may have given this note's file another name.
         let page = if open { self.page.clone() } else { page };
         let name = if open { self.name() } else { self.called(&page) };
-        let Page::Note(from) = page else { return };
+        let from = match &page {
+            Page::Note(p) => p.clone(),
+            Page::Day(d) => self.journal.path(*d),
+            Page::File(_) => return,
+        };
         let mut toast = None;
         if crate::vfs::exists(&from) {
             let folder = self.journal.deleted_folder();
@@ -1988,28 +1992,47 @@ impl App {
             history::follow(&self.journal.folder, &from, &to);
             toast = Some(Toast { text: format!("Moved “{name}” to Deleted folder."), act: Some(Act::Restore { from: to, to: from.clone(), open }), until: None });
         }
-        self.journal.notes.remove(&from);
-        self.unpin(&from);
+        // A day stays pinned: it can be, before anything's written in it.
+        match &page {
+            Page::Day(d) => drop(self.journal.days.remove(d)),
+            _ => {
+                self.journal.notes.remove(&from);
+                self.unpin(&from);
+            }
+        }
         self.listed += 1;
         // Deleting some other note leaves you where you were; the open one leaves you at home.
         if open {
             self.go_home(tx);
         }
         self.toast = toast;
+        self.sync_after_change(tx);
     }
 
     fn restore(&mut self, from: &Path, to: &Path, open: bool, tx: &mut Tx) {
         let home = to.parent().map_or(self.journal.notes_folder(), Path::to_owned);
         let name = to.file_stem().unwrap_or_default().to_string_lossy();
-        let to = if crate::vfs::is_dir(from) { journal::free_folder(&home, &vault_name(to)) } else { journal::free(&home, &name, None) };
+        // A day goes back as that day, or not at all: under another name it wouldn't be one.
+        let day = self.journal.day_of(to);
+        if day.is_some() && crate::vfs::exists(to) {
+            return self.say(format!("That day has new writing in it, so the deleted one is still in {}.", from.display()));
+        }
+        let to = if day.is_some() {
+            to.to_owned()
+        } else if crate::vfs::is_dir(from) {
+            journal::free_folder(&home, &vault_name(to))
+        } else {
+            journal::free(&home, &name, None)
+        };
         if let Err(e) = crate::vfs::create_dir_all(&home).and_then(|()| crate::vfs::rename(from, &to)) {
             return self.say(format!("Couldn’t bring it back: {e}. Still in {}.", from.display()));
         }
         history::follow(&self.journal.folder, from, &to);
         self.journal.refresh();
         self.listed += 1;
+        self.sync_after_change(tx);
         if open {
-            self.go(Page::Note(to), tx);
+            self.go(day.map_or(Page::Note(to), Page::Day), tx);
         }
     }
 
@@ -2204,6 +2227,14 @@ impl App {
     /// Whether there's a server, a token and a usable vault name to sync to.
     fn sync_configured(&self) -> bool {
         self.sync_state.configured() && !self.sync_saved_token.trim().is_empty()
+    }
+
+    /// A page was deleted, brought back or moved: that goes to the other devices soon, as a
+    /// save does, rather than at the next poll, so a change there doesn't meet it first.
+    fn sync_after_change(&mut self, tx: &mut Tx) {
+        if self.sync_configured() {
+            self.schedule_sync(tx, tx.clock() + SYNC_AFTER_SAVE);
+        }
     }
 
     /// Syncs soon. There's a poll every frame, so soon is the next one.
@@ -2717,7 +2748,7 @@ impl App {
         if matches!(self.page, Page::Day(_) | Page::Note(_)) {
             commands.splice(1..1, [Command::Table, Command::Footnote]);
         }
-        if matches!(self.page, Page::Note(_)) {
+        if matches!(self.page, Page::Note(_)) || (matches!(self.page, Page::Day(_)) && crate::vfs::exists(&self.path())) {
             commands.push(Command::Delete);
         }
         if pinnable(&self.page) {
@@ -3237,7 +3268,7 @@ impl App {
                 let mut items = match (page, exists) {
                     (Page::Note(_), true) => vec![Item::Rename, Item::Move, Item::Copy, Item::History, Item::Reveal, Item::Delete],
                     (Page::Note(_), false) => vec![Item::Rename, Item::Delete],
-                    (Page::Day(_), true) => vec![Item::Copy, Item::History, Item::Reveal],
+                    (Page::Day(_), true) => vec![Item::Copy, Item::History, Item::Reveal, Item::Delete],
                     (_, true) => vec![Item::Copy, Item::Reveal],
                     _ => vec![],
                 };
@@ -3526,6 +3557,7 @@ impl App {
             self.go(Page::Day(journal::today()), tx);
         }
         self.toast = Some(Toast { text: format!("Moved “{name}” and its notes to Deleted folder."), act: Some(Act::Restore { from: to, to: folder.to_owned(), open: false }), until: None });
+        self.sync_after_change(tx);
     }
 
     pub fn reveal(&mut self, path: &Path, tx: &mut Tx) {
@@ -3741,6 +3773,7 @@ impl Command {
             Command::Fold if s.fold => "Unfold thoughts",
             Command::Fold => "Fold thoughts",
             Command::New => "New note",
+            Command::Delete if matches!(s.page, Page::Day(_)) => "Delete day",
             Command::Delete => "Delete note",
             Command::Sidebar if s.sidebar => "Hide sidebar",
             Command::Sidebar => "Show sidebar",
@@ -3785,7 +3818,7 @@ impl Command {
     fn also(self) -> &'static [&'static str] {
         match self {
             Command::New => &["create", "add"],
-            Command::Delete => &["remove", "trash", "delete this note"],
+            Command::Delete => &["remove", "trash", "delete this note", "delete this day"],
             Command::Fold => &["collapse", "expand", "unfold", "show every thought in full", "fold long thoughts"],
             Command::Dark => &["theme", "appearance", "night mode", "light and dark", "switch between light and dark"],
             Command::Folder => &["switch", "change location", "directory", "workspace", "open or create a vault"],

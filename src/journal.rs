@@ -350,6 +350,11 @@ impl Journal {
         (stamped.into_iter().collect(), folders)
     }
 
+    /// The day `path` is the page for, if it's one of this journal's days.
+    pub fn day_of(&self, path: &Path) -> Option<Date> {
+        date_of(path).filter(|_| path.parent() == Some(&self.folder))
+    }
+
     fn is_listed(&self, path: &Path) -> bool {
         match date_of(path).filter(|_| path.parent() == Some(&self.folder)) {
             Some(date) => self.days.contains_key(&date),
