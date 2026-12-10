@@ -1,6 +1,8 @@
 package dev.ryanlatimer.whorl
 
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.text.input.TextFieldValue
 import java.io.File
 import java.text.Normalizer
@@ -188,6 +190,137 @@ data class NoteInfo(
 class Vault(val root: File) {
     val notesDir: File get() = File(root, "Notes")
 
+    // Whether the pages are sealed, and if so whether they can be read. A plain vault is
+    // neither. While locked the key is gone and no page is read as text; the file names,
+    // which sealing leaves as they are, are all a locked vault shows.
+    private var lock: Seal.Lock? = null
+    private var lockBytes: ByteArray? = null
+    private var key: Seal.Key? = null
+    /** Its lock file can't be read, so nothing is read or written. */
+    var lockDamaged by mutableStateOf(false)
+        private set
+    /** Sealed, and not open yet: the lock screen stands in for everything else. */
+    var locked by mutableStateOf(false)
+        private set
+
+    init {
+        refreshSeal()
+    }
+
+    /** Re-reads the lock file, for when a sync or the desktop put one there (or took it away). */
+    fun refreshSeal() {
+        val file = File(root, Seal.LOCK_FILE)
+        if (!file.isFile) {
+            if (lock != null || lockDamaged) {
+                lock = null
+                lockBytes = null
+                lockDamaged = false
+                key?.wipe()
+                key = null
+            }
+            locked = false
+            return
+        }
+        val bytes = runCatching { file.readBytes() }.getOrNull()
+        if (bytes != null && lockBytes.contentEquals(bytes)) {
+            locked = (lock != null || lockDamaged) && key == null
+            return
+        }
+        lockBytes = bytes
+        val parsed = bytes?.let { Seal.lockFromBytes(it) }
+        // A different lock opens with a different key, so the old one is no use.
+        if (parsed?.sameAs(lock) != true) {
+            key?.wipe()
+            key = null
+        }
+        lock = parsed
+        lockDamaged = parsed == null
+        locked = (lock != null || lockDamaged) && key == null
+    }
+
+    /** Whether the pages are sealed, locked or not. */
+    fun isSealedVault(): Boolean {
+        refreshSeal()
+        return lock != null || lockDamaged
+    }
+
+    /** Whether the pages are sealed and can't be read until the passphrase is given. */
+    fun isLocked(): Boolean {
+        refreshSeal()
+        return locked
+    }
+
+    /** Opens a locked vault with its passphrase, and seals any plain page copied in. False if wrong. */
+    fun unlock(passphrase: String): Boolean {
+        refreshSeal()
+        val opened = lock?.unlock(passphrase) ?: return false
+        key?.wipe()
+        key = opened
+        locked = false
+        sealPlainPages()
+        return true
+    }
+
+    /** Takes the vault's pages out of reach, until its passphrase is given again. The key is wiped. */
+    fun lock() {
+        key?.wipe()
+        key = null
+        refreshSeal()
+        locked = lock != null || lockDamaged
+    }
+
+    /** A page copied in plain while the vault was sealed is sealed now. */
+    private fun sealPlainPages() {
+        val opened = key ?: return
+        if (!root.isDirectory) return
+        for (file in root.walkTopDown()) {
+            if (!file.isFile || !file.name.endsWith(".whorl")) continue
+            val bytes = runCatching { file.readBytes() }.getOrNull() ?: continue
+            if (Seal.isSealedPage(bytes)) continue
+            val text = Seal.decodeUtf8(bytes) ?: continue
+            runCatching { writeBytesWhole(file, opened.seal(text)) }
+        }
+    }
+
+    /**
+     * What a page says. A sealed page is opened with the vault's key, and a plain one is read
+     * as it is, so a copy that came in unsealed still opens. Empty while the vault is sealed
+     * and locked, never the sealed bytes read as text.
+     */
+    fun readPageText(file: File): String {
+        refreshSeal()
+        val bytes = file.readBytes()
+        if (Seal.isSealedPage(bytes)) return key?.open(bytes) ?: ""
+        return String(bytes, Charsets.UTF_8)
+    }
+
+    fun readPageTextOrEmpty(file: File): String =
+        runCatching { readPageText(file) }.getOrDefault("")
+
+    /** Saves a page's text, sealed if the vault is. False — and nothing written — while locked. */
+    fun writePageText(file: File, text: String): Boolean {
+        refreshSeal()
+        if (lock != null || lockDamaged) {
+            val opened = key ?: return false
+            writeBytesWhole(file, opened.seal(text))
+            return true
+        }
+        file.parentFile?.mkdirs()
+        file.writeText(text)
+        return true
+    }
+
+    /** Writes beside the file and then swaps it in, so a crash never leaves half a page. */
+    private fun writeBytesWhole(file: File, bytes: ByteArray) {
+        file.parentFile?.mkdirs()
+        val part = File(file.parentFile ?: root, file.name + ".saving")
+        part.writeBytes(bytes)
+        if (!part.renameTo(file)) {
+            file.writeBytes(bytes)
+            part.delete()
+        }
+    }
+
     fun dayFile(date: LocalDate): File = File(root, "$date.whorl")
     fun noteFile(fileName: String): File = File(notesDir, fileName)
 
@@ -227,16 +360,20 @@ class Vault(val root: File) {
         return null
     }
 
-    fun notes(): List<NoteInfo> = noteFiles().map { file ->
-        val source = runCatching { file.readText() }.getOrDefault("")
-        val blocks = WhorlFormat.parse(bodyOf(source))
-        NoteInfo(
-            file = file,
-            title = noteTitle(source, file),
-            cameFrom = cameFrom(blocks),
-            changed = file.lastModified(),
-            words = blocks.sumOf { it.wordCount() },
-        )
+    fun notes(): List<NoteInfo> {
+        refreshSeal()
+        if (locked) return emptyList()
+        return noteFiles().map { file ->
+            val source = readPageTextOrEmpty(file)
+            val blocks = WhorlFormat.parse(bodyOf(source))
+            NoteInfo(
+                file = file,
+                title = noteTitle(source, file),
+                cameFrom = cameFrom(blocks),
+                changed = file.lastModified(),
+                words = blocks.sumOf { it.wordCount() },
+            )
+        }
     }
 
     fun bodyOf(source: String): String {
@@ -251,10 +388,11 @@ class Vault(val root: File) {
     fun readDay(date: LocalDate): MutableList<Block> {
         val file = dayFile(date)
         if (!file.exists()) return mutableListOf(Block(""))
-        return WhorlFormat.parse(file.readText())
+        return WhorlFormat.parse(readPageTextOrEmpty(file))
     }
 
     fun save(date: LocalDate, paragraphs: List<Block>) {
+        if (isLocked()) return
         root.mkdirs()
         val file = dayFile(date)
         // A day with nothing written on it is no day at all: don't leave an empty file.
@@ -262,20 +400,21 @@ class Vault(val root: File) {
             if (file.exists()) file.delete()
             return
         }
-        file.writeText(WhorlFormat.serialize(paragraphs))
+        writePageText(file, WhorlFormat.serialize(paragraphs))
     }
 
     fun readNote(fileName: String): Pair<String, MutableList<Block>> {
         val file = noteFile(fileName)
         if (!file.exists()) return "Untitled" to mutableListOf(Block(""))
-        val source = file.readText()
+        val source = readPageTextOrEmpty(file)
         return noteTitle(source, file) to WhorlFormat.parse(bodyOf(source))
     }
 
     fun saveNote(fileName: String, title: String, paragraphs: List<Block>) {
+        if (isLocked()) return
         notesDir.mkdirs()
         val heading = if (title.isNotBlank()) "# $title\n\n" else ""
-        noteFile(fileName).writeText(heading + WhorlFormat.serialize(paragraphs))
+        writePageText(noteFile(fileName), heading + WhorlFormat.serialize(paragraphs))
     }
 
     fun newNoteFile(): File {
@@ -286,7 +425,7 @@ class Vault(val root: File) {
             candidate = File(notesDir, "Untitled $n.whorl")
             n++
         }
-        candidate.writeText("")
+        if (!writePageText(candidate, "")) candidate.writeBytes(ByteArray(0))
         return candidate
     }
 
@@ -317,6 +456,7 @@ class Vault(val root: File) {
      * rewritten, as on desktop. Returns the file name it now has.
      */
     fun renameNote(fileName: String, oldTitle: String, newTitle: String): String {
+        if (isLocked()) return fileName
         val newName = freeNoteName(newTitle, except = fileName)
         if (newName == fileName) return fileName
         val from = noteFile(fileName)
@@ -325,9 +465,9 @@ class Vault(val root: File) {
         if (old.isNotEmpty() && !old.equals(newTitle.trim(), ignoreCase = true)) {
             val link = Regex("""\[\[\s*${Regex.escape(old)}\s*]]""", RegexOption.IGNORE_CASE)
             for (file in dayFiles() + noteFiles()) {
-                val text = runCatching { file.readText() }.getOrNull() ?: continue
+                val text = runCatching { readPageText(file) }.getOrNull() ?: continue
                 val rewritten = link.replace(text) { "[[${newTitle.trim()}]]" }
-                if (rewritten != text) runCatching { file.writeText(rewritten) }
+                if (rewritten != text) runCatching { writePageText(file, rewritten) }
             }
         }
         return newName
@@ -336,12 +476,13 @@ class Vault(val root: File) {
     /** Every page's folded text, for search and backlinks. */
     fun allTexts(): List<Pair<PageRef, String>> {
         val out = mutableListOf<Pair<PageRef, String>>()
+        if (isLocked()) return out
         for (date in days()) {
-            val blocks = WhorlFormat.parse(dayFile(date).readText())
+            val blocks = WhorlFormat.parse(readPageTextOrEmpty(dayFile(date)))
             out.add(PageRef.Day(date) to blocks.flatMap { flatten(it) }.joinToString("\n") { it.text })
         }
         for (note in notes()) {
-            val blocks = WhorlFormat.parse(bodyOf(note.file.readText()))
+            val blocks = WhorlFormat.parse(bodyOf(readPageTextOrEmpty(note.file)))
             out.add(
                 PageRef.Note(note.file.name) to
                     (note.title + "\n" + blocks.flatMap { flatten(it) }.joinToString("\n") { it.text }),
@@ -353,13 +494,14 @@ class Vault(val root: File) {
     /** Every page with its title and text, read once, for search and backlinks. */
     fun index(): List<PageText> {
         val out = mutableListOf<PageText>()
+        if (isLocked()) return out
         for (date in days()) {
-            val text = runCatching { dayFile(date).readText() }.getOrDefault("")
+            val text = readPageTextOrEmpty(dayFile(date))
             val body = WhorlFormat.parse(text).flatMap { flatten(it) }.joinToString("\n") { it.text }
             out.add(PageText(PageRef.Day(date), dayDisplayName(date), body))
         }
         for (file in noteFiles()) {
-            val source = runCatching { file.readText() }.getOrDefault("")
+            val source = readPageTextOrEmpty(file)
             val body = WhorlFormat.parse(bodyOf(source)).flatMap { flatten(it) }.joinToString("\n") { it.text }
             out.add(PageText(PageRef.Note(file.name), noteTitle(source, file), body))
         }
@@ -376,6 +518,6 @@ class Vault(val root: File) {
     fun dayWords(date: LocalDate): Int {
         val file = dayFile(date)
         if (!file.exists()) return 0
-        return WhorlFormat.parse(file.readText()).sumOf { it.wordCount() }
+        return WhorlFormat.parse(readPageTextOrEmpty(file)).sumOf { it.wordCount() }
     }
 }

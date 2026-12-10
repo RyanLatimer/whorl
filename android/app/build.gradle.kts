@@ -35,6 +35,15 @@ android {
     buildFeatures {
         compose = true
     }
+    packaging {
+        resources {
+            // Bouncy Castle and jspecify both ship this manifest.
+            excludes += "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
+            excludes += "META-INF/*.SF"
+            excludes += "META-INF/*.DSA"
+            excludes += "META-INF/*.RSA"
+        }
+    }
 }
 
 dependencies {
@@ -49,5 +58,7 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
+    // Argon2id and ChaCha20-Poly1305 in pure Java, for sealed vaults (minSdk 26 has no ChaCha).
+    implementation("org.bouncycastle:bcprov-jdk18on:1.80.2")
     testImplementation("junit:junit:4.13.2")
 }

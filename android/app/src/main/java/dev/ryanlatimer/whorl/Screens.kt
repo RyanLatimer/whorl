@@ -23,6 +23,8 @@ import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.Search
@@ -36,18 +38,24 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.DayOfWeek
 import java.time.Instant
@@ -299,6 +307,7 @@ fun SettingsScreen(
     syncing: Boolean,
     onSyncConfig: (url: String, token: String, vaultName: String) -> Unit,
     onSyncNow: () -> Unit,
+    onLockVault: () -> Unit = {},
 ) {
     val scroll = rememberScrollState()
     val context = LocalContext.current
@@ -405,8 +414,24 @@ fun SettingsScreen(
                         fontFamily = GeistMono, fontSize = 12.sp, lineHeight = 18.sp, color = colors.soft,
                     )
                 }
+                if (vault.isSealedVault()) {
+                    Spacer(Modifier.height(10.dp))
+                    Box(
+                        Modifier.fillMaxWidth().height(44.dp)
+                            .clip(RoundedCornerShape(Metrics.corner))
+                            .border(1.dp, colors.line, RoundedCornerShape(Metrics.corner))
+                            .clickable { onLockVault() },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("Lock vault", fontFamily = Geist, fontSize = 14.sp, color = colors.ink)
+                    }
+                }
                 Text(
-                    "Plain .whorl Markdown files, readable by the desktop app. A day runs until 4am, so a late night still counts.",
+                    if (vault.isSealedVault()) {
+                        "Pages sealed with a passphrase, readable only by Whorl. A day runs until 4am, so a late night still counts."
+                    } else {
+                        "Plain .whorl Markdown files, readable by the desktop app. A day runs until 4am, so a late night still counts."
+                    },
                     fontFamily = Geist, fontSize = 14.sp, lineHeight = 21.sp, color = colors.muted,
                     modifier = Modifier.padding(top = 10.dp),
                 )
@@ -467,6 +492,103 @@ private fun SettingsSection(colors: WhorlColors, title: String, content: @Compos
     Column(Modifier.padding(top = 20.dp, bottom = 8.dp)) {
         SectionLabel(colors, title, Modifier.padding(bottom = 10.dp))
         content()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The lock screen: a sealed vault, waiting for its passphrase. Nothing else
+// from the vault is shown until it opens.
+
+@Composable
+fun LockScreen(
+    colors: WhorlColors,
+    vault: Vault,
+    onUnlocked: () -> Unit,
+) {
+    var passphrase by remember { mutableStateOf(TextFieldValue("")) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+
+    fun submit() {
+        if (busy || passphrase.text.isEmpty()) return
+        busy = true
+        error = null
+        val entered = passphrase.text
+        passphrase = TextFieldValue("")
+        scope.launch {
+            // Deriving the key takes a moment: never on the main thread.
+            val opened = withContext(Dispatchers.IO) { vault.unlock(entered) }
+            busy = false
+            if (opened) onUnlocked() else error = "That passphrase doesn’t open this vault."
+        }
+    }
+
+    Column(
+        Modifier.fillMaxSize().background(colors.page).statusBarsPadding()
+            .padding(horizontal = Metrics.gutter),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        DotField(colors, Modifier.fillMaxWidth().height(80.dp))
+        Spacer(Modifier.height(16.dp))
+        Text("Whorl", fontFamily = GeistPixel, fontSize = 40.sp, color = colors.ink)
+        Spacer(Modifier.height(10.dp))
+        SectionLabel(colors, "Sealed vault")
+        Spacer(Modifier.height(10.dp))
+        if (vault.lockDamaged) {
+            Text(
+                "This vault’s lock file can’t be read, so its pages stay sealed.",
+                fontFamily = Geist, fontSize = 14.sp, lineHeight = 21.sp, color = colors.muted,
+            )
+        } else {
+            BasicTextField(
+                value = passphrase,
+                onValueChange = { passphrase = it },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { submit() }),
+                textStyle = androidx.compose.ui.text.TextStyle(
+                    fontFamily = GeistMono, fontSize = 15.sp, color = colors.ink,
+                ),
+                cursorBrush = SolidColor(colors.ink),
+                modifier = Modifier.fillMaxWidth().widthIn(max = 440.dp)
+                    .clip(RoundedCornerShape(Metrics.corner))
+                    .background(colors.surface)
+                    .border(1.dp, colors.line, RoundedCornerShape(Metrics.corner))
+                    .focusRequester(focus)
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+            )
+            Spacer(Modifier.height(10.dp))
+            Box(
+                Modifier.fillMaxWidth().widthIn(max = 440.dp).height(44.dp)
+                    .clip(RoundedCornerShape(Metrics.corner))
+                    .background(colors.ink)
+                    .then(if (busy) Modifier else Modifier.clickable { submit() }),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    if (busy) "Opening…" else "Unlock",
+                    fontFamily = Geist, fontSize = 14.sp,
+                    color = if (busy) colors.page.copy(alpha = 0.6f) else colors.page,
+                )
+            }
+            if (error != null) {
+                Text(
+                    error!!,
+                    fontFamily = Geist, fontSize = 13.sp, color = colors.soft,
+                    modifier = Modifier.padding(top = 10.dp),
+                )
+            }
+            Text(
+                "Encryption can be turned on or off in the desktop app.",
+                fontFamily = Geist, fontSize = 12.sp, color = colors.muted,
+                modifier = Modifier.padding(top = 16.dp),
+            )
+        }
     }
 }
 

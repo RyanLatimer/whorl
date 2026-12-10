@@ -106,6 +106,39 @@ class EditorState(val vault: Vault) {
         focusTitle = focusTitleField
     }
 
+    /**
+     * Locks the vault: what is waiting is written first (sealed, while it is still open),
+     * then the key and every word on screen go out of memory until it is unlocked again.
+     */
+    fun lockVault() {
+        flush()
+        vault.lock()
+        paragraphs.clear()
+        paragraphs.add(Block(""))
+        title = ""
+        titleAtOpen = ""
+        titleField = TextFieldValue("")
+        focusedId = null
+        deleted = null
+        dirty = false
+        structural++
+        sidebarTick++
+    }
+
+    /** A sync brought a lock file: drop what is on screen without writing it back. */
+    fun clearForLock() {
+        paragraphs.clear()
+        paragraphs.add(Block(""))
+        title = ""
+        titleAtOpen = ""
+        titleField = TextFieldValue("")
+        focusedId = null
+        deleted = null
+        dirty = false
+        structural++
+        sidebarTick++
+    }
+
     /** Write the page now if anything is waiting to be written. */
     fun flush() {
         if (!dirty) return

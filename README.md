@@ -43,7 +43,7 @@ Sync runs through one small server you host yourself, on a machine that stays on
    - Android: Settings → Sync → Server, Token, Vault → **Sync now**.
    - Browser: open your URL.
 
-If the same page changed on two devices before the first sync, both versions are kept: the local one becomes a `(conflict …)` note in `Notes`. Android can't open sealed vaults yet.
+If the same page changed on two devices before the first sync, both versions are kept: the local one becomes a `(conflict …)` note in `Notes`.
 
 No Docker? Build the server and use the systemd unit in `server/` (route your hostname to `http://127.0.0.1:8080` instead):
 

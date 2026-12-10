@@ -10,7 +10,7 @@ The same files, in the same format ([../FORMAT.md](../FORMAT.md)): plain `.whorl
 
 Settings → Sync takes a server URL, a token and a vault name — set up a server as in "Sync your devices" in [../README.md](../README.md#sync-your-devices). Use the same vault name on every device. The URL must be `https://` (plain `http://` is only allowed to localhost). Sync runs on launch, after writing settles, on return to the app, and every 30 seconds while it's in front; offline, it just tries again next time.
 
-Sealed (encrypted) vaults sync as sealed bytes, but Android can't open them yet.
+Sealed (encrypted) vaults open with their passphrase and lock after ten minutes in the background. Turning encryption on or off is desktop-only.
 
 ## What's here
 
@@ -21,7 +21,7 @@ Sealed (encrypted) vaults sync as sealed bytes, but Android can't open them yet.
 - Search over the whole vault, Statistics (words, streaks, a year grid), and Settings → theme and text size.
 - Everything autosaves, and saves again the moment you leave the app or the page.
 
-Not yet: opening sealed vaults, the map, pins, export/print, version history, pictures and tables drawn in place (they stay as written), and updating itself. Those are desktop-only for now.
+Not yet: the map, pins, export/print, version history, pictures and tables drawn in place (they stay as written), and updating itself. Those are desktop-only for now.
 
 ## Build it
 

@@ -15,7 +15,7 @@
 - **A thought into its own note**, linked back to where it came from.
 - **Pinned notes** at the top of the sidebar, per vault.
 - **Export and print.** PDF, HTML and printing, thoughts nested under what they came from.
-- **Android app** in `android/`: the same vault and look, thoughts nested under a rail. Encryption, the map, pins, export and history are still desktop-only (see [android/README.md](android/README.md)).
+- **Android app** in `android/`: the same vault and look, thoughts nested under a rail. The map, pins, export and history are still desktop-only (see [android/README.md](android/README.md)).
 - **A home page.** Whorl opens with nothing open: the day, actions and recent notes.
 
 ## Maybe

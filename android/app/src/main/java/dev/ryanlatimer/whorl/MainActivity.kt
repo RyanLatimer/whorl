@@ -24,6 +24,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -89,6 +90,8 @@ fun WhorlApp(activity: ComponentActivity) {
     val sync = remember { SyncController(context, vault) }
     var syncJob by remember { mutableStateOf<Job?>(null) }
     var foreground by remember { mutableStateOf(true) }
+    /** When the app last went into the background: a sealed vault locks again after ten minutes there. */
+    var stoppedAt by remember { mutableLongStateOf(0L) }
 
     /**
      * Sync in the background, never overlapping. The page is written first,
@@ -102,7 +105,12 @@ fun WhorlApp(activity: ComponentActivity) {
             val edited = state.focusedId != null || state.isDirty
             state.flush()
             val editedPath = if (edited) vaultPathOf(state.page) else null
+            val wasLocked = vault.isLocked()
             val changed = sync.syncNow(editedPath)
+            // A sync may have brought the lock file (or taken it away): say so, and take
+            // what is on screen out of memory if the vault has just locked.
+            vault.refreshSeal()
+            if (!wasLocked && vault.locked) state.clearForLock()
             if (changed.isNotEmpty()) {
                 state.sidebarTick++
                 val stillEdited = state.focusedId != null || state.isDirty
@@ -134,10 +142,19 @@ fun WhorlApp(activity: ComponentActivity) {
     // Never lose the last few words: write as soon as the app leaves the screen.
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
         state.flush()
+        stoppedAt = System.currentTimeMillis()
         foreground = false
     }
-    // The files may have changed while away (a sync, the desktop): read again.
+    // The files may have changed while away (a sync, the desktop): read again. A sealed
+    // vault left in the background for ten minutes locks again before anything is read.
     LifecycleEventEffect(Lifecycle.Event.ON_START) {
+        vault.refreshSeal()
+        if (!vault.locked && stoppedAt > 0 && vault.isSealedVault() &&
+            System.currentTimeMillis() - stoppedAt >= 10 * 60 * 1000L
+        ) {
+            state.lockVault()
+        }
+        stoppedAt = 0
         state.sidebarTick++
         foreground = true
         triggerSync()
@@ -177,10 +194,25 @@ fun WhorlApp(activity: ComponentActivity) {
         atHome = true
         go(Route.Page)
     }
+    /** Lock now, from the drawer or Settings: the page is written (sealed) first. */
+    fun lockVault() {
+        state.lockVault()
+        atHome = true
+        go(Route.Page)
+    }
+    /** The passphrase opened the vault: read the page that was open again, decrypted. */
+    fun unlocked() {
+        state.open(state.page)
+    }
 
     WhorlTheme(colors) {
         BackHandler(enabled = route != Route.Page) { route = Route.Page }
 
+        if (vault.locked) {
+            // A sealed vault, locked: the passphrase screen, and nothing else from the vault.
+            // Sync still runs (its triggers are above), moving the sealed bytes as they are.
+            LockScreen(colors = colors, vault = vault, onUnlocked = ::unlocked)
+        } else {
         ModalNavigationDrawer(
             drawerState = drawerState,
             gesturesEnabled = route == Route.Page,
@@ -197,6 +229,7 @@ fun WhorlApp(activity: ComponentActivity) {
                     onNewNote = ::newNote,
                     onStats = { go(Route.Stats) },
                     onSettings = { go(Route.Settings) },
+                    onLockVault = ::lockVault,
                 )
             },
         ) {
@@ -262,6 +295,7 @@ fun WhorlApp(activity: ComponentActivity) {
                                 sync.saveConfig(SyncConfig(url, token, vaultName))
                             },
                             onSyncNow = { triggerSync() },
+                            onLockVault = ::lockVault,
                         )
                     }
                 }
@@ -270,5 +304,6 @@ fun WhorlApp(activity: ComponentActivity) {
 
         // Registered last, so back closes the drawer before anything else.
         BackHandler(enabled = drawerState.isOpen) { scope.launch { drawerState.close() } }
+        }
     }
 }

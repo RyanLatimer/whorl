@@ -521,9 +521,11 @@ class SyncController(private val context: Context, val vault: Vault) {
             val name = vault.freeNoteName(title)
             val target = vault.noteFile(name)
             target.parentFile?.mkdirs()
-            if (text != null && !isSealed(bytes)) {
+            if (text != null && !Seal.isSealedPage(bytes)) {
                 val body = if (path.startsWith("Notes/")) vault.bodyOf(text) else text
-                target.writeBytes(("# $title\n\n$body").toByteArray(Charsets.UTF_8))
+                // In a sealed vault the copy is sealed too, never plain text on disk;
+                // locked, the bytes go across as they came and are sealed at unlock.
+                if (!vault.writePageText(target, "# $title\n\n$body")) target.writeBytes(bytes)
             } else {
                 target.writeBytes(bytes)
             }
@@ -547,11 +549,6 @@ class SyncController(private val context: Context, val vault: Vault) {
         target.writeBytes(bytes)
         return if (dir.isEmpty()) candidate else "$dir/$candidate"
     }
-
-    private fun isSealed(bytes: ByteArray): Boolean =
-        bytes.size >= 6 && bytes[0] == 'W'.code.toByte() && bytes[1] == 'H'.code.toByte() &&
-            bytes[2] == 'O'.code.toByte() && bytes[3] == 'R'.code.toByte() &&
-            bytes[4] == 'L'.code.toByte() && bytes[5] == 0.toByte()
 
     /** The bytes as text, or null when they are not valid UTF-8 text. */
     private fun decodeText(bytes: ByteArray): String? {

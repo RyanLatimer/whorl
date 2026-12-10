@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BarChart
 import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.Add
@@ -71,13 +72,14 @@ fun DrawerSheet(
     onNewNote: () -> Unit,
     onStats: () -> Unit,
     onSettings: () -> Unit,
+    onLockVault: (() -> Unit)? = null,
 ) {
     // Read off the main thread: a long journal is a lot of files.
     val data by produceState<DrawerData?>(null, state.sidebarTick) {
         value = withContext(Dispatchers.IO) {
             DrawerData(
                 notes = state.vault.notes(),
-                days = state.vault.days().map { it to firstContentLine(state.vault.dayFile(it)) },
+                days = state.vault.days().map { it to firstContentLine(state.vault, state.vault.dayFile(it)) },
             )
         }
     }
@@ -206,6 +208,9 @@ fun DrawerSheet(
                 Column(Modifier.navigationBarsPadding().padding(8.dp)) {
                     IconRow(colors, "Statistics", Icons.Outlined.BarChart, onStats)
                     IconRow(colors, "Settings", Icons.Outlined.Settings, onSettings)
+                    if (onLockVault != null && state.vault.isSealedVault()) {
+                        IconRow(colors, "Lock vault", Icons.Outlined.Lock, onLockVault)
+                    }
                 }
             }
             VerticalHairline(colors)
@@ -247,9 +252,9 @@ private fun DrawerItem(
 }
 
 /** The first thing written on a page, as it reads, for the drawer. */
-fun firstContentLine(file: File): String {
+fun firstContentLine(vault: Vault, file: File): String {
     if (!file.exists()) return ""
-    val text = runCatching { file.readText() }.getOrDefault("")
+    val text = vault.readPageTextOrEmpty(file)
     for (line in text.lineSequence()) {
         if (line.isBlank() || line.trimStart().startsWith("# ")) continue
         val plain = plainLine(line)
