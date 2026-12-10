@@ -8,13 +8,13 @@ RUN cargo build --release --locked \
     && cp target/release/whorl-server /whorl-server
 
 FROM rust:1-slim-bookworm AS web
-RUN apt-get update && apt-get install -y --no-install-recommends python3 \
+RUN apt-get update && apt-get install -y --no-install-recommends python3 brotli binaryen \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
 COPY assets ./assets
-COPY tools/web.sh ./tools/web.sh
+COPY tools/web.sh tools/index.html tools/sw.js ./tools/
 RUN rustup target add wasm32-unknown-unknown \
     && version=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("Cargo.lock","rb"))["package"] if p["name"]=="wasm-bindgen"))') \
     && cargo install wasm-bindgen-cli --version "$version" --locked \

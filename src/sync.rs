@@ -113,6 +113,48 @@ pub struct RemoteFile {
 pub struct Changes {
     pub rev: u64,
     pub files: Vec<RemoteFile>,
+    /// The vault rev as an ETag (`"rev-M"`), when the server sent one:
+    /// sent back as `If-None-Match` on the next poll.
+    pub etag: String,
+    /// The server answered 304: `since` already was its rev, nothing changed.
+    pub not_modified: bool,
+}
+
+/// One file to write in a batch (`bytes` None is a delete), with the hash
+/// it is based on (None for a new file), as SYNC.md's batched write takes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WriteOp {
+    pub path: String,
+    pub base: Option<String>,
+    pub bytes: Option<Vec<u8>>,
+}
+
+/// About how many file bytes one batched request carries (SYNC.md): one
+/// larger file still goes, alone.
+pub const BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+/// How many pulled files are fetched in one go before they're written down.
+const PULL_CHUNK: usize = 128;
+
+/// Greedy slices of `ops` totalling at most `limit` file bytes each; one op
+/// over the limit gets a slice of its own.
+pub fn chunk_ops(ops: &[WriteOp], limit: usize) -> Vec<&[WriteOp]> {
+    let mut chunks = vec![];
+    let mut start = 0;
+    let mut total = 0usize;
+    for (i, op) in ops.iter().enumerate() {
+        let size = op.bytes.as_ref().map_or(0, Vec::len);
+        if i > start && total + size > limit {
+            chunks.push(&ops[start..i]);
+            start = i;
+            total = 0;
+        }
+        total += size;
+    }
+    if start < ops.len() {
+        chunks.push(&ops[start..]);
+    }
+    chunks
 }
 
 /// What a `PUT` or `DELETE` answers.
@@ -124,11 +166,28 @@ pub enum WriteOutcome {
 }
 
 /// Talking to one server. The real one is over HTTP; tests can be anything.
+/// The batched calls default to one-at-a-time, which is also the fallback
+/// when a server has no batch endpoints (SYNC.md).
 pub trait Server {
-    fn changes(&self, vault: &str, since: u64) -> Result<Changes, String>;
+    fn changes(&self, vault: &str, since: u64, etag: &str) -> Result<Changes, String>;
     fn fetch(&self, vault: &str, path: &str) -> Result<Option<Vec<u8>>, String>;
     fn put(&self, vault: &str, path: &str, bytes: &[u8], base: Option<&str>) -> Result<WriteOutcome, String>;
     fn erase(&self, vault: &str, path: &str, base: Option<&str>) -> Result<WriteOutcome, String>;
+
+    /// Every path's bytes, in the order asked (None where the server hasn't got it).
+    fn fetch_many(&self, vault: &str, paths: &[String]) -> Result<Vec<Option<Vec<u8>>>, String> {
+        paths.iter().map(|p| self.fetch(vault, p)).collect()
+    }
+
+    /// One outcome per op, in order; a conflict doesn't stop the rest.
+    fn write_many(&self, vault: &str, ops: &[WriteOp]) -> Result<Vec<WriteOutcome>, String> {
+        ops.iter()
+            .map(|op| match &op.bytes {
+                Some(bytes) => self.put(vault, &op.path, bytes, op.base.as_deref()),
+                None => self.erase(vault, &op.path, op.base.as_deref()),
+            })
+            .collect()
+    }
 }
 
 /// This vault's place on a server: where it is, what it's called there, the last rev
@@ -140,6 +199,8 @@ pub struct SyncState {
     pub vault: String,
     pub device: String,
     pub rev: u64,
+    /// The last changes ETag (`"rev-M"`), for the next poll's `If-None-Match`.
+    pub etag: String,
     pub base: BTreeMap<String, String>,
     /// When the last sync finished, as seconds since the epoch.
     pub last: Option<i64>,
@@ -154,6 +215,7 @@ impl SyncState {
             vault: crate::app::vault_name(folder),
             device: device_name(),
             rev: 0,
+            etag: String::new(),
             base: BTreeMap::new(),
             last: None,
         };
@@ -169,6 +231,7 @@ impl SyncState {
                 (Some("vault"), Some(v), _) => state.vault = value(v, escaped),
                 (Some("device"), Some(v), _) => state.device = value(v, escaped),
                 (Some("rev"), Some(v), _) => state.rev = v.trim().parse().unwrap_or(0),
+                (Some("etag"), Some(v), _) => state.etag = value(v, escaped),
                 (Some("last"), Some(v), _) => state.last = v.trim().parse().ok(),
                 (Some("base"), Some(h), Some(p)) => {
                     let path = value(p, escaped);
@@ -195,6 +258,9 @@ impl SyncState {
             escape_field(&self.device),
             self.rev
         );
+        if !self.etag.is_empty() {
+            out.push_str(&format!("etag\t{}\n", escape_field(&self.etag)));
+        }
         if let Some(last) = self.last {
             out.push_str(&format!("last\t{last}\n"));
         }
@@ -303,6 +369,36 @@ pub fn device_name() -> String {
     }
 }
 
+/// A file's hash for `scan`. In a browser the in-memory vault stamps every
+/// write with a strictly later time, so a file unchanged since it was last
+/// hashed (same time, same length) needn't be read and hashed again: after
+/// a save, only the edited file is re-hashed.
+fn scan_hash(path: &Path) -> Option<String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use std::cell::RefCell;
+        use std::time::SystemTime;
+        thread_local! {
+            static CACHE: RefCell<BTreeMap<String, (u64, SystemTime, String)>> = RefCell::new(BTreeMap::new());
+        }
+        let meta = crate::vfs::metadata(path).ok()?;
+        let (len, modified) = (meta.len(), meta.modified().ok()?);
+        let key = path.to_string_lossy().into_owned();
+        let hit = CACHE.with(|c| c.borrow().get(&key).filter(|(l, t, _)| *l == len && *t == modified).map(|(_, _, h)| h.clone()));
+        if let Some(h) = hit {
+            return Some(h);
+        }
+        let bytes = crate::vfs::read(path).ok()?;
+        let h = hash(&bytes);
+        CACHE.with(|c| c.borrow_mut().insert(key, (len, modified, h.clone())));
+        Some(h)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::vfs::read(path).ok().map(|b| hash(&b))
+    }
+}
+
 /// Every syncable file in the vault and its hash, by its path with `/` between parts.
 pub fn scan(folder: &Path) -> BTreeMap<String, String> {
     let mut found = BTreeMap::new();
@@ -320,9 +416,9 @@ pub fn scan(folder: &Path) -> BTreeMap<String, String> {
                 let Ok(rel) = path.strip_prefix(folder) else { continue };
                 let name = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/");
                 if is_syncable(&name)
-                    && let Ok(bytes) = crate::vfs::read(&path)
+                    && let Some(h) = scan_hash(&path)
                 {
-                    found.insert(name, hash(&bytes));
+                    found.insert(name, h);
                 }
             }
         }
@@ -473,7 +569,10 @@ pub fn sync_once(folder: &Path, state: &mut SyncState, server: &dyn Server) -> R
     let mut since = state.rev;
     for _ in 0..4 {
         out.complete = true;
-        let changes = server.changes(&state.vault, since)?;
+        let changes = server.changes(&state.vault, since, &state.etag)?;
+        if !changes.etag.is_empty() {
+            state.etag = changes.etag.clone();
+        }
         if changes.rev < since {
             // The server's rev went backwards (it was reset or replaced):
             // forget ours and start again, so nothing there is skipped for good.
@@ -483,6 +582,8 @@ pub fn sync_once(folder: &Path, state: &mut SyncState, server: &dyn Server) -> R
             save_state(folder, state);
             continue;
         }
+        // Files to fetch, in batches; a 304 answer has none to fetch.
+        let mut pending: Vec<Pending> = vec![];
         for remote in &changes.files {
             if !is_syncable(&remote.path) {
                 continue;
@@ -495,74 +596,75 @@ pub fn sync_once(folder: &Path, state: &mut SyncState, server: &dyn Server) -> R
                 Pull::Already => record(&mut state.base, &remote.path, &remote.hash),
                 Pull::Apply | Pull::Conflict => {
                     let force = action == Pull::Conflict;
-                    let kept;
                     match &remote.hash {
-                        Some(want) => {
-                            let bytes = server.fetch(&state.vault, &remote.path)?.ok_or_else(|| format!("{} is on the server's list but not there", remote.path))?;
-                            if hash(&bytes) != *want {
-                                return Err(format!("{} came down different from its hash", remote.path));
+                        Some(_) => {
+                            pending.push(Pending { remote: remote.clone(), local_bytes, force });
+                            if pending.len() >= PULL_CHUNK {
+                                apply_pending(folder, state, server, &mut pending, &when, &mut out)?;
                             }
-                            kept = keep_copy(folder, &remote.path, &local_bytes, &remote.hash, force, &state.device, &when)?;
-                            write_local(folder, &remote.path, &bytes).map_err(|e| format!("couldn't write {}: {e}", remote.path))?;
                         }
                         None => {
-                            kept = keep_copy(folder, &remote.path, &local_bytes, &remote.hash, force, &state.device, &when)?;
+                            let kept = keep_copy(folder, &remote.path, &local_bytes, &remote.hash, force, &state.device, &when)?;
                             delete_local(folder, &remote.path).map_err(|e| format!("couldn't delete {}: {e}", remote.path))?;
+                            record(&mut state.base, &remote.path, &remote.hash);
+                            out.pulled += 1;
+                            if force || kept {
+                                out.conflicts.push(remote.path.clone());
+                            }
                         }
-                    }
-                    record(&mut state.base, &remote.path, &remote.hash);
-                    out.pulled += 1;
-                    if force || kept {
-                        out.conflicts.push(remote.path.clone());
                     }
                 }
             }
         }
+        apply_pending(folder, state, server, &mut pending, &when, &mut out)?;
         state.rev = changes.rev;
         since = changes.rev;
         save_state(folder, state);
 
-        // Push whatever's here that the base doesn't have.
+        // Push whatever's here that the base doesn't have, in batches.
         let here = scan(folder);
         let mut paths: Vec<String> = here.keys().chain(state.base.keys()).cloned().collect();
         paths.sort();
         paths.dedup();
-        let mut stopped = false;
-        let mut pushed = false;
+        let mut ops: Vec<WriteOp> = vec![];
+        let mut mines: Vec<Option<String>> = vec![];
         for path in &paths {
             let base = state.base.get(path).cloned();
             match decide_push(here.get(path).map(String::as_str), base.as_deref()) {
                 None => {}
                 Some(Push::Put) => {
                     let Some(bytes) = read_local(folder, path) else { continue };
-                    let mine = hash(&bytes);
-                    match server.put(&state.vault, path, &bytes, base.as_deref())? {
-                        WriteOutcome::Done { .. } => {
-                            state.base.insert(path.clone(), mine);
-                            out.pushed += 1;
-                            pushed = true;
-                        }
-                        WriteOutcome::Conflict { .. } => {
-                            stopped = true;
-                            break;
-                        }
-                    }
+                    mines.push(Some(hash(&bytes)));
+                    ops.push(WriteOp { path: path.clone(), base, bytes: Some(bytes) });
                 }
-                Some(Push::Delete) => match server.erase(&state.vault, path, base.as_deref())? {
-                    WriteOutcome::Done { .. } => {
-                        state.base.remove(path);
-                        out.pushed += 1;
-                        pushed = true;
+                Some(Push::Delete) => {
+                    mines.push(None);
+                    ops.push(WriteOp { path: path.clone(), base, bytes: None });
+                }
+            }
+        }
+        let mut stopped = false;
+        let mut pushed = false;
+        // A push answer's rev/hash never moves the saved rev (see the rounds
+        // above); the base only takes the hash we sent, which landed (or was
+        // already there). A conflict stops this sync: the next pull sorts it.
+        let outcomes = if ops.is_empty() { vec![] } else { server.write_many(&state.vault, &ops)? };
+        for ((op, mine), outcome) in ops.iter().zip(&mines).zip(outcomes) {
+            match outcome {
+                WriteOutcome::Done { .. } => {
+                    match mine {
+                        Some(h) => drop(state.base.insert(op.path.clone(), h.clone())),
+                        None => drop(state.base.remove(&op.path)),
                     }
-                    WriteOutcome::Conflict { .. } => {
-                        stopped = true;
-                        break;
-                    }
-                },
+                    out.pushed += 1;
+                    pushed = true;
+                }
+                WriteOutcome::Conflict { .. } => stopped = true,
             }
         }
         if stopped {
             out.complete = false;
+            save_state(folder, state);
             continue;
         }
         if !pushed {
@@ -577,6 +679,52 @@ pub fn sync_once(folder: &Path, state: &mut SyncState, server: &dyn Server) -> R
     save_state(folder, state);
     out.state = state.clone();
     Ok(out)
+}
+
+/// A pulled file waiting for its bytes: what the server says, what was here
+/// when it was decided, and whether keeping a copy is forced (a conflict).
+struct Pending {
+    remote: RemoteFile,
+    local_bytes: Option<Vec<u8>>,
+    force: bool,
+}
+
+/// Fetches a batch of pending files in one round trip (or a few, past the
+/// server's cap) and applies them: conflict copies kept from what's here
+/// now, then the server's bytes written in.
+fn apply_pending(
+    folder: &Path,
+    state: &mut SyncState,
+    server: &dyn Server,
+    pending: &mut Vec<Pending>,
+    when: &str,
+    out: &mut Outcome,
+) -> Result<(), String> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let paths: Vec<String> = pending.iter().map(|p| p.remote.path.clone()).collect();
+    let fetched = server.fetch_many(&state.vault, &paths)?;
+    if fetched.len() != pending.len() {
+        return Err("the server sent the wrong number of files".into());
+    }
+    for (item, bytes) in pending.drain(..).zip(fetched) {
+        let want = item.remote.hash.as_deref().unwrap_or_default();
+        let Some(bytes) = bytes else {
+            return Err(format!("{} is on the server's list but not there", item.remote.path));
+        };
+        if hash(&bytes) != want {
+            return Err(format!("{} came down different from its hash", item.remote.path));
+        }
+        let kept = keep_copy(folder, &item.remote.path, &item.local_bytes, &item.remote.hash, item.force, &state.device, when)?;
+        write_local(folder, &item.remote.path, &bytes).map_err(|e| format!("couldn't write {}: {e}", item.remote.path))?;
+        record(&mut state.base, &item.remote.path, &item.remote.hash);
+        out.pulled += 1;
+        if item.force || kept {
+            out.conflicts.push(item.remote.path.clone());
+        }
+    }
+    Ok(())
 }
 
 fn record(base: &mut BTreeMap<String, String>, path: &str, hash: &Option<String>) {
@@ -673,6 +821,14 @@ pub fn spawn(folder: PathBuf, state: SyncState, token: String, attempt: u64) {
 /// the browser couldn't reach it, as the desktop client says the same.
 #[cfg(target_arch = "wasm32")]
 pub(crate) async fn http(method: &str, url: &str, token: &str, base: Option<&str>, body: Option<&[u8]>) -> Result<(u16, Vec<u8>), String> {
+    let (status, bytes, _) = http_h(method, url, token, base, body, &[]).await?;
+    Ok((status, bytes))
+}
+
+/// As `http`, with extra headers (an `If-None-Match` poll). The browser
+/// itself adds `Accept-Encoding` and undoes the server's gzip; see web.rs.
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn http_h(method: &str, url: &str, token: &str, base: Option<&str>, body: Option<&[u8]>, extra: &[(&str, &str)]) -> Result<(u16, Vec<u8>, String), String> {
     use wasm_bindgen::JsCast;
     use wasm_bindgen_futures::JsFuture;
     let window = web_sys::window().ok_or_else(|| "offline: no window".to_owned())?;
@@ -680,6 +836,9 @@ pub(crate) async fn http(method: &str, url: &str, token: &str, base: Option<&str
     headers.set("Authorization", &format!("Bearer {}", token.trim())).map_err(|e| format!("offline: {e:?}"))?;
     if let Some(base) = base {
         headers.set("X-Base", base).map_err(|e| format!("offline: {e:?}"))?;
+    }
+    for (name, value) in extra {
+        headers.set(name, value).map_err(|e| format!("offline: {e:?}"))?;
     }
     let init = web_sys::RequestInit::new();
     init.set_method(method);
@@ -691,14 +850,138 @@ pub(crate) async fn http(method: &str, url: &str, token: &str, base: Option<&str
     let fetched = JsFuture::from(promise).await.map_err(|e| format!("offline: {e:?}"))?;
     let resp: web_sys::Response = fetched.dyn_into().map_err(|_| "offline: the answer wasn't a response".to_owned())?;
     let status = resp.status();
+    let etag = resp.headers().get("ETag").ok().flatten().unwrap_or_default();
     let buffered = resp.array_buffer().map_err(|e| format!("offline: {e:?}"))?;
     let bytes = JsFuture::from(buffered).await.map_err(|e| format!("offline: {e:?}"))?;
-    Ok((status, js_sys::Uint8Array::new(&bytes).to_vec()))
+    Ok((status, js_sys::Uint8Array::new(&bytes).to_vec(), etag))
 }
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn url_for(state: &SyncState, rest: &str) -> String {
     format!("{}/api/v/{}/{rest}", state.server.trim_end_matches('/'), encode_segment(&state.vault))
+}
+
+/// One file in a browser, or None where the server hasn't got it.
+#[cfg(target_arch = "wasm32")]
+async fn fetch_one_web(state: &SyncState, token: &str, path: &str) -> Result<Option<Vec<u8>>, String> {
+    let url = url_for(state, &format!("file/{}", encode_path(path)));
+    let (status, bytes) = http("GET", &url, token, None, None).await?;
+    match status {
+        200 => Ok(Some(bytes)),
+        404 => Ok(None),
+        401 => Err("the server said the token isn't one of its devices".into()),
+        code => Err(format!("the server answered {code} for {path}")),
+    }
+}
+
+/// Many files in a browser, paging past the server's cap; one file at a
+/// time where the server has no batch endpoint (404), as on desktop.
+#[cfg(target_arch = "wasm32")]
+async fn fetch_many_web(state: &SyncState, token: &str, paths: &[String]) -> Result<Vec<Option<Vec<u8>>>, String> {
+    let mut out: Vec<Option<Vec<u8>>> = vec![None; paths.len()];
+    let mut remaining: Vec<usize> = (0..paths.len()).collect();
+    while !remaining.is_empty() {
+        let ask: Vec<String> = remaining.iter().map(|&i| paths[i].clone()).collect();
+        let url = url_for(state, "files");
+        let (status, bytes) = http("POST", &url, token, None, Some(&batch_read_body(&ask))).await?;
+        match status {
+            404 => {
+                for &i in &remaining {
+                    out[i] = fetch_one_web(state, token, &paths[i]).await?;
+                }
+                break;
+            }
+            401 => return Err("the server said the token isn't one of its devices".into()),
+            200 => {}
+            code => return Err(format!("the server answered {code} for its files")),
+        }
+        let got = parse_batch_read(&bytes)?;
+        if got.is_empty() {
+            let i = remaining[0];
+            out[i] = fetch_one_web(state, token, &paths[i]).await?;
+            remaining.remove(0);
+            continue;
+        }
+        if got.len() > remaining.len() || got.iter().zip(&remaining).any(|(f, &i)| f.path != paths[i]) {
+            return Err("the server sent files that weren't asked, or out of order".into());
+        }
+        let n = got.len();
+        for (f, &i) in got.into_iter().zip(&remaining) {
+            out[i] = f.body;
+        }
+        remaining.drain(..n);
+    }
+    Ok(out)
+}
+
+/// Several writes in a browser, in batches; one at a time on a 404.
+#[cfg(target_arch = "wasm32")]
+async fn write_many_web(state: &SyncState, token: &str, ops: &[WriteOp]) -> Result<Vec<WriteOutcome>, String> {
+    let mut outcomes = vec![];
+    for chunk in chunk_ops(ops, BATCH_BYTES) {
+        let url = url_for(state, "writes");
+        let (status, bytes) = http("POST", &url, token, None, Some(&batch_write_body(chunk))).await?;
+        match status {
+            404 => {
+                for op in chunk {
+                    let url = url_for(state, &format!("file/{}", encode_path(&op.path)));
+                    let base = op.base.as_deref().unwrap_or("none");
+                    let (status, body) = match &op.bytes {
+                        Some(bytes) => http("PUT", &url, token, Some(base), Some(bytes)).await?,
+                        None => http("DELETE", &url, token, Some(base), None).await?,
+                    };
+                    outcomes.push(parse_write(status, &body)?);
+                }
+            }
+            401 => return Err("the server said the token isn't one of its devices".into()),
+            200 => {
+                let got = parse_batch_write(&bytes)?;
+                if got.len() != chunk.len() {
+                    return Err("the server sent the wrong number of write results".into());
+                }
+                outcomes.extend(got);
+            }
+            code => return Err(format!("the server answered {code} for its writes")),
+        }
+    }
+    Ok(outcomes)
+}
+
+/// Applies one batch of fetched files in a browser, as `apply_pending` does.
+#[cfg(target_arch = "wasm32")]
+async fn apply_pending_web(
+    folder: &Path,
+    state: &mut SyncState,
+    token: &str,
+    pending: &mut Vec<Pending>,
+    when: &str,
+    out: &mut Outcome,
+) -> Result<(), String> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let paths: Vec<String> = pending.iter().map(|p| p.remote.path.clone()).collect();
+    let fetched = fetch_many_web(state, token, &paths).await?;
+    if fetched.len() != pending.len() {
+        return Err("the server sent the wrong number of files".into());
+    }
+    for (item, bytes) in pending.drain(..).zip(fetched) {
+        let want = item.remote.hash.as_deref().unwrap_or_default();
+        let Some(bytes) = bytes else {
+            return Err(format!("{} is on the server's list but not there", item.remote.path));
+        };
+        if hash(&bytes) != want {
+            return Err(format!("{} came down different from its hash", item.remote.path));
+        }
+        let kept = keep_copy(folder, &item.remote.path, &item.local_bytes, &item.remote.hash, item.force, &state.device, when)?;
+        write_local(folder, &item.remote.path, &bytes).map_err(|e| format!("couldn't write {}: {e}", item.remote.path))?;
+        record(&mut state.base, &item.remote.path, &item.remote.hash);
+        out.pulled += 1;
+        if item.force || kept {
+            out.conflicts.push(item.remote.path.clone());
+        }
+    }
+    Ok(())
 }
 
 /// One sync in a browser: `sync_once`'s decisions, with each request awaited instead of
@@ -711,12 +994,23 @@ async fn sync_web(folder: &Path, mut state: SyncState, token: &str) -> Result<Ou
     for _ in 0..4 {
         out.complete = true;
         let url = url_for(&state, &format!("changes?since={since}"));
-        let (status, bytes) = http("GET", &url, token, None, None).await?;
+        let extra: Vec<(&str, &str)> = if state.etag.is_empty() { vec![] } else { vec![("If-None-Match", state.etag.as_str())] };
+        let was_etag = state.etag.clone();
+        let (status, bytes, got_etag) = http_h("GET", &url, token, None, None, &extra).await?;
         let changes = match status {
-            200 => parse_changes(&bytes)?,
+            // A 304's rev is the `since` we polled with, the server's rev by SYNC.md.
+            304 => Changes { rev: since, files: vec![], etag: if got_etag.is_empty() { was_etag } else { got_etag }, not_modified: true },
+            200 => {
+                let mut c = parse_changes(&bytes)?;
+                c.etag = if got_etag.is_empty() { format!("\"rev-{}\"", c.rev) } else { got_etag };
+                c
+            }
             401 => return Err("the server said the token isn't one of its devices".into()),
             code => return Err(format!("the server answered {code} for its changes")),
         };
+        if !changes.etag.is_empty() {
+            state.etag = changes.etag.clone();
+        }
         if changes.rev < since {
             state.rev = 0;
             state.base.clear();
@@ -724,6 +1018,7 @@ async fn sync_web(folder: &Path, mut state: SyncState, token: &str) -> Result<Ou
             save_state(folder, &state);
             continue;
         }
+        let mut pending: Vec<Pending> = vec![];
         for remote in &changes.files {
             if !is_syncable(&remote.path) {
                 continue;
@@ -736,36 +1031,27 @@ async fn sync_web(folder: &Path, mut state: SyncState, token: &str) -> Result<Ou
                 Pull::Already => record(&mut state.base, &remote.path, &remote.hash),
                 Pull::Apply | Pull::Conflict => {
                     let force = action == Pull::Conflict;
-                    let kept;
                     match &remote.hash {
-                        Some(want) => {
-                            let url = url_for(&state, &format!("file/{}", encode_path(&remote.path)));
-                            let (status, bytes) = http("GET", &url, token, None, None).await?;
-                            match status {
-                                200 => {}
-                                404 => return Err(format!("{} is on the server's list but not there", remote.path)),
-                                401 => return Err("the server said the token isn't one of its devices".into()),
-                                code => return Err(format!("the server answered {code} for {}", remote.path)),
+                        Some(_) => {
+                            pending.push(Pending { remote: remote.clone(), local_bytes, force });
+                            if pending.len() >= PULL_CHUNK {
+                                apply_pending_web(folder, &mut state, token, &mut pending, &when, &mut out).await?;
                             }
-                            if hash(&bytes) != *want {
-                                return Err(format!("{} came down different from its hash", remote.path));
-                            }
-                            kept = keep_copy(folder, &remote.path, &local_bytes, &remote.hash, force, &state.device, &when)?;
-                            write_local(folder, &remote.path, &bytes).map_err(|e| format!("couldn't write {}: {e}", remote.path))?;
                         }
                         None => {
-                            kept = keep_copy(folder, &remote.path, &local_bytes, &remote.hash, force, &state.device, &when)?;
+                            let kept = keep_copy(folder, &remote.path, &local_bytes, &remote.hash, force, &state.device, &when)?;
                             delete_local(folder, &remote.path).map_err(|e| format!("couldn't delete {}: {e}", remote.path))?;
+                            record(&mut state.base, &remote.path, &remote.hash);
+                            out.pulled += 1;
+                            if force || kept {
+                                out.conflicts.push(remote.path.clone());
+                            }
                         }
-                    }
-                    record(&mut state.base, &remote.path, &remote.hash);
-                    out.pulled += 1;
-                    if force || kept {
-                        out.conflicts.push(remote.path.clone());
                     }
                 }
             }
         }
+        apply_pending_web(folder, &mut state, token, &mut pending, &when, &mut out).await?;
         state.rev = changes.rev;
         since = changes.rev;
         save_state(folder, &state);
@@ -774,48 +1060,42 @@ async fn sync_web(folder: &Path, mut state: SyncState, token: &str) -> Result<Ou
         let mut paths: Vec<String> = here.keys().chain(state.base.keys()).cloned().collect();
         paths.sort();
         paths.dedup();
-        let mut stopped = false;
-        let mut pushed = false;
+        let mut ops: Vec<WriteOp> = vec![];
+        let mut mines: Vec<Option<String>> = vec![];
         for path in &paths {
             let base = state.base.get(path).cloned();
             match decide_push(here.get(path).map(String::as_str), base.as_deref()) {
                 None => {}
                 Some(Push::Put) => {
                     let Some(bytes) = read_local(folder, path) else { continue };
-                    let mine = hash(&bytes);
-                    let url = url_for(&state, &format!("file/{}", encode_path(path)));
-                    let (status, body) = http("PUT", &url, token, Some(base.as_deref().unwrap_or("none")), Some(&bytes)).await?;
-                    match parse_write(status, &body)? {
-                        WriteOutcome::Done { .. } => {
-                            state.base.insert(path.clone(), mine);
-                            out.pushed += 1;
-                            pushed = true;
-                        }
-                        WriteOutcome::Conflict { .. } => {
-                            stopped = true;
-                            break;
-                        }
-                    }
+                    mines.push(Some(hash(&bytes)));
+                    ops.push(WriteOp { path: path.clone(), base, bytes: Some(bytes) });
                 }
                 Some(Push::Delete) => {
-                    let url = url_for(&state, &format!("file/{}", encode_path(path)));
-                    let (status, body) = http("DELETE", &url, token, Some(base.as_deref().unwrap_or("none")), None).await?;
-                    match parse_write(status, &body)? {
-                        WriteOutcome::Done { .. } => {
-                            state.base.remove(path);
-                            out.pushed += 1;
-                            pushed = true;
-                        }
-                        WriteOutcome::Conflict { .. } => {
-                            stopped = true;
-                            break;
-                        }
-                    }
+                    mines.push(None);
+                    ops.push(WriteOp { path: path.clone(), base, bytes: None });
                 }
+            }
+        }
+        let mut stopped = false;
+        let mut pushed = false;
+        let outcomes = if ops.is_empty() { vec![] } else { write_many_web(&state, token, &ops).await? };
+        for (index, outcome) in outcomes.into_iter().enumerate() {
+            match outcome {
+                WriteOutcome::Done { .. } => {
+                    match &mines[index] {
+                        Some(h) => drop(state.base.insert(ops[index].path.clone(), h.clone())),
+                        None => drop(state.base.remove(&ops[index].path)),
+                    }
+                    out.pushed += 1;
+                    pushed = true;
+                }
+                WriteOutcome::Conflict { .. } => stopped = true,
             }
         }
         if stopped {
             out.complete = false;
+            save_state(folder, &state);
             continue;
         }
         if !pushed {
@@ -849,7 +1129,88 @@ fn parse_changes(bytes: &[u8]) -> Result<Changes, String> {
         };
         files.push(RemoteFile { path: path.to_owned(), hash, rev: entry.get("rev").and_then(|v| v.as_u64()).unwrap_or(0) });
     }
-    Ok(Changes { rev, files })
+    Ok(Changes { rev, files, etag: String::new(), not_modified: false })
+}
+
+/// One entry of a batched read answer (SYNC.md): `body` None where the
+/// entry's `hash` is also None means absent; hash with no body is logged
+/// but missing on the server.
+pub struct BatchFile {
+    pub path: String,
+    pub hash: Option<String>,
+    pub body: Option<Vec<u8>>,
+}
+
+fn parse_batch_read(bytes: &[u8]) -> Result<Vec<BatchFile>, String> {
+    use base64::Engine as _;
+    let bad = |what: &str| format!("the server's files didn't read: {what}");
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("the server's files didn't read: {e}"))?;
+    let list = value.get("files").and_then(|v| v.as_array()).ok_or_else(|| bad("no files"))?;
+    let mut files = vec![];
+    for entry in list {
+        let path = entry.get("path").and_then(|v| v.as_str()).ok_or_else(|| bad("a file with no path"))?;
+        let hash = match entry.get("hash") {
+            Some(serde_json::Value::String(h)) => Some(h.to_ascii_lowercase()),
+            Some(serde_json::Value::Null) => None,
+            _ => return Err(bad("a file with no hash")),
+        };
+        let body = match entry.get("body") {
+            Some(serde_json::Value::String(s)) => Some(
+                base64::engine::general_purpose::STANDARD
+                    .decode(s)
+                    .map_err(|_| bad("a file whose body isn't base64"))?,
+            ),
+            Some(serde_json::Value::Null) => None,
+            _ => return Err(bad("a file with no body")),
+        };
+        files.push(BatchFile { path: path.to_owned(), hash, body });
+    }
+    Ok(files)
+}
+
+/// A batched write answer (SYNC.md): one outcome per op, in order.
+fn parse_batch_write(bytes: &[u8]) -> Result<Vec<WriteOutcome>, String> {
+    let bad = |what: &str| format!("the server's write results didn't read: {what}");
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("the server's write results didn't read: {e}"))?;
+    let list = value.get("results").and_then(|v| v.as_array()).ok_or_else(|| bad("no results"))?;
+    let mut outcomes = vec![];
+    for entry in list {
+        let hash = match entry.get("hash") {
+            Some(serde_json::Value::String(h)) => Some(h.to_ascii_lowercase()),
+            Some(serde_json::Value::Null) => None,
+            _ => return Err(bad("a result with no hash")),
+        };
+        let rev = entry.get("rev").and_then(|v| v.as_u64()).unwrap_or(0);
+        match entry.get("status").and_then(|v| v.as_str()) {
+            Some("ok") => outcomes.push(WriteOutcome::Done { rev, hash }),
+            Some("conflict") => outcomes.push(WriteOutcome::Conflict { hash }),
+            _ => return Err(bad("a result with no status")),
+        }
+    }
+    Ok(outcomes)
+}
+
+/// The JSON body of a batched read: `{"paths":[…]}`.
+fn batch_read_body(paths: &[String]) -> Vec<u8> {
+    serde_json::json!({ "paths": paths }).to_string().into_bytes()
+}
+
+/// The JSON body of a batched write (SYNC.md).
+fn batch_write_body(ops: &[WriteOp]) -> Vec<u8> {
+    use base64::Engine as _;
+    let ops: Vec<serde_json::Value> = ops
+        .iter()
+        .map(|op| {
+            serde_json::json!({
+                "path": op.path,
+                "base": op.base,
+                "body": op.bytes.as_ref().map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
+            })
+        })
+        .collect();
+    serde_json::json!({ "ops": ops }).to_string().into_bytes()
 }
 
 fn parse_write(status: u16, bytes: &[u8]) -> Result<WriteOutcome, String> {
@@ -887,8 +1248,22 @@ impl UreqServer {
         format!("{}/api/v/{}/{rest}", self.base, encode_segment(vault))
     }
 
-    fn send(&self, req: ureq::RequestBuilder<ureq::typestate::WithoutBody>) -> Result<(u16, Vec<u8>), String> {
+    fn send(&self, req: ureq::RequestBuilder<ureq::typestate::WithoutBody>) -> Result<(u16, Vec<u8>, String), String> {
         let resp = req.header("Authorization", format!("Bearer {}", self.token)).call().map_err(|e| format!("offline: {e}"))?;
+        let status = resp.status().as_u16();
+        let etag = resp.headers().get("etag").and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
+        let bytes = resp.into_body().read_to_vec().map_err(|e| format!("offline: {e}"))?;
+        Ok((status, bytes, etag))
+    }
+
+    /// A POST with a JSON body, answered (status, bytes).
+    fn post(&self, url: &str, body: &[u8]) -> Result<(u16, Vec<u8>), String> {
+        let req = self
+            .agent
+            .post(url)
+            .header("Authorization", format!("Bearer {}", self.token))
+            .header("Content-Type", "application/json");
+        let resp = req.send(body).map_err(|e| format!("offline: {e}"))?;
         let status = resp.status().as_u16();
         let bytes = resp.into_body().read_to_vec().map_err(|e| format!("offline: {e}"))?;
         Ok((status, bytes))
@@ -897,23 +1272,72 @@ impl UreqServer {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Server for UreqServer {
-    fn changes(&self, vault: &str, since: u64) -> Result<Changes, String> {
-        let (status, bytes) = self.send(self.agent.get(&self.url(vault, &format!("changes?since={since}"))))?;
+    fn changes(&self, vault: &str, since: u64, etag: &str) -> Result<Changes, String> {
+        let mut req = self.agent.get(&self.url(vault, &format!("changes?since={since}")));
+        if !etag.is_empty() {
+            req = req.header("If-None-Match", etag);
+        }
+        let (status, bytes, got_etag) = self.send(req)?;
         match status {
-            200 => parse_changes(&bytes),
+            200 => {
+                let mut changes = parse_changes(&bytes)?;
+                changes.etag = got_etag;
+                Ok(changes)
+            }
+            304 => Ok(Changes { rev: since, files: vec![], etag: etag.to_owned(), not_modified: true }),
             401 => Err("the server said the token isn't one of its devices".into()),
             code => Err(format!("the server answered {code} for its changes")),
         }
     }
 
     fn fetch(&self, vault: &str, path: &str) -> Result<Option<Vec<u8>>, String> {
-        let (status, bytes) = self.send(self.agent.get(&self.url(vault, &format!("file/{}", encode_path(path))))) ?;
+        let (status, bytes, _) = self.send(self.agent.get(&self.url(vault, &format!("file/{}", encode_path(path)))))?;
         match status {
             200 => Ok(Some(bytes)),
             404 => Ok(None),
             401 => Err("the server said the token isn't one of its devices".into()),
             code => Err(format!("the server answered {code} for {path}")),
         }
+    }
+
+    fn fetch_many(&self, vault: &str, paths: &[String]) -> Result<Vec<Option<Vec<u8>>>, String> {
+        let mut out: Vec<Option<Vec<u8>>> = vec![None; paths.len()];
+        let mut remaining: Vec<usize> = (0..paths.len()).collect();
+        while !remaining.is_empty() {
+            let ask: Vec<String> = remaining.iter().map(|&i| paths[i].clone()).collect();
+            let (status, bytes) = self.post(&self.url(vault, "files"), &batch_read_body(&ask))?;
+            match status {
+                404 => {
+                    // An older server, with no batch endpoint: one at a time.
+                    for &i in &remaining {
+                        out[i] = self.fetch(vault, &paths[i])?;
+                    }
+                    break;
+                }
+                401 => return Err("the server said the token isn't one of its devices".into()),
+                200 => {}
+                code => return Err(format!("the server answered {code} for its files")),
+            }
+            let got = parse_batch_read(&bytes)?;
+            if got.is_empty() {
+                // The first file alone is over the server's cap: fetch it singly.
+                let i = remaining[0];
+                out[i] = self.fetch(vault, &paths[i])?;
+                remaining.remove(0);
+                continue;
+            }
+            if got.len() > remaining.len()
+                || got.iter().zip(&remaining).any(|(f, &i)| f.path != paths[i])
+            {
+                return Err("the server sent files that weren't asked, or out of order".into());
+            }
+            let n = got.len();
+            for (f, &i) in got.into_iter().zip(&remaining) {
+                out[i] = f.body;
+            }
+            remaining.drain(..n);
+        }
+        Ok(out)
     }
 
     fn put(&self, vault: &str, path: &str, bytes: &[u8], base: Option<&str>) -> Result<WriteOutcome, String> {
@@ -930,8 +1354,36 @@ impl Server for UreqServer {
 
     fn erase(&self, vault: &str, path: &str, base: Option<&str>) -> Result<WriteOutcome, String> {
         let req = self.agent.delete(&self.url(vault, &format!("file/{}", encode_path(path)))).header("X-Base", base.unwrap_or("none"));
-        let (status, body) = self.send(req)?;
+        let (status, body, _) = self.send(req)?;
         parse_write(status, &body)
+    }
+
+    fn write_many(&self, vault: &str, ops: &[WriteOp]) -> Result<Vec<WriteOutcome>, String> {
+        let mut outcomes = vec![];
+        for chunk in chunk_ops(ops, BATCH_BYTES) {
+            let (status, bytes) = self.post(&self.url(vault, "writes"), &batch_write_body(chunk))?;
+            match status {
+                404 => {
+                    // An older server: write them one at a time.
+                    for op in chunk {
+                        outcomes.push(match &op.bytes {
+                            Some(bytes) => self.put(vault, &op.path, bytes, op.base.as_deref())?,
+                            None => self.erase(vault, &op.path, op.base.as_deref())?,
+                        });
+                    }
+                }
+                401 => return Err("the server said the token isn't one of its devices".into()),
+                200 => {
+                    let got = parse_batch_write(&bytes)?;
+                    if got.len() != chunk.len() {
+                        return Err("the server sent the wrong number of write results".into());
+                    }
+                    outcomes.extend(got);
+                }
+                code => return Err(format!("the server answered {code} for its writes")),
+            }
+        }
+        Ok(outcomes)
     }
 }
 
@@ -1137,8 +1589,12 @@ mod tests {
     }
 
     impl Server for Fake {
-        fn changes(&self, _vault: &str, since: u64) -> Result<Changes, String> {
+        fn changes(&self, _vault: &str, since: u64, etag: &str) -> Result<Changes, String> {
             let inner = self.inner.lock().unwrap();
+            let mine = format!("\"rev-{}\"", inner.rev);
+            if since == inner.rev && etag == mine {
+                return Ok(Changes { rev: since, files: vec![], etag: mine, not_modified: true });
+            }
             let mut latest: BTreeMap<String, RemoteFile> = BTreeMap::new();
             for entry in &inner.log {
                 if entry.rev > since {
@@ -1147,7 +1603,7 @@ mod tests {
             }
             let mut files: Vec<_> = latest.into_values().collect();
             files.sort_by_key(|f| f.rev);
-            Ok(Changes { rev: inner.rev, files })
+            Ok(Changes { rev: inner.rev, files, etag: mine, not_modified: false })
         }
 
         fn fetch(&self, _vault: &str, path: &str) -> Result<Option<Vec<u8>>, String> {
@@ -1195,8 +1651,8 @@ mod tests {
     }
 
     impl Server for EditOnFetch {
-        fn changes(&self, vault: &str, since: u64) -> Result<Changes, String> {
-            self.server.changes(vault, since)
+        fn changes(&self, vault: &str, since: u64, etag: &str) -> Result<Changes, String> {
+            self.server.changes(vault, since, etag)
         }
         fn fetch(&self, vault: &str, path: &str) -> Result<Option<Vec<u8>>, String> {
             if self.edited.take() {
@@ -1219,12 +1675,12 @@ mod tests {
     }
 
     impl Server for ChangeSettingsOnChanges {
-        fn changes(&self, vault: &str, since: u64) -> Result<Changes, String> {
+        fn changes(&self, vault: &str, since: u64, etag: &str) -> Result<Changes, String> {
             let mut other = state_for(&self.folder);
             other.server = "http://new.test".into();
             other.vault = "Other".into();
             other.save(&self.folder).unwrap();
-            self.server.changes(vault, since)
+            self.server.changes(vault, since, etag)
         }
         fn fetch(&self, vault: &str, path: &str) -> Result<Option<Vec<u8>>, String> {
             self.server.fetch(vault, path)
@@ -1497,6 +1953,96 @@ mod tests {
         let saved = SyncState::load(&folder);
         assert_eq!(saved.server, "http://new.test");
         assert_eq!(saved.vault, "Other");
+        crate::vfs::remove_dir_all(folder).unwrap();
+    }
+    #[test]
+    fn write_ops_chunk_by_bytes() {
+        let op = |n| WriteOp { path: "Notes/A.whorl".into(), base: None, bytes: Some(vec![0u8; n]) };
+        let del = WriteOp { path: "Notes/B.whorl".into(), base: Some("x".into()), bytes: None };
+        let ops = vec![op(6), op(6), op(6), del, op(100), op(1)];
+        let chunks = chunk_ops(&ops, 12);
+        let sizes: Vec<Vec<usize>> = chunks.iter().map(|c| c.iter().map(|o| o.bytes.as_ref().map_or(0, Vec::len)).collect()).collect();
+        assert_eq!(sizes, vec![vec![6, 6], vec![6, 0], vec![100], vec![1]]);
+        assert!(chunk_ops(&[], 12).is_empty());
+    }
+
+    #[test]
+    fn batch_answers_read_back() {
+        use base64::Engine as _;
+        let body = base64::engine::general_purpose::STANDARD.encode(b"# Bread\n");
+        let text = format!(r#"{{"files":[{{"path":"Notes/Bread.whorl","hash":"ABC","body":"{body}"}},{{"path":"Notes/Gone.whorl","hash":null,"body":null}}]}}"#);
+        let files = parse_batch_read(text.as_bytes()).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].hash.as_deref(), Some("abc"));
+        assert_eq!(files[0].body.as_deref(), Some(b"# Bread\n".as_slice()));
+        assert_eq!(files[1].body, None);
+        assert!(parse_batch_read(br#"{"files":[{"path":"x"}]}"#).is_err());
+        assert!(parse_batch_read(br#"{"files":[{"path":"x","hash":null,"body":"!!"}]}"#).is_err());
+
+        let outcomes = parse_batch_write(br#"{"rev":9,"results":[{"path":"a","status":"ok","rev":8,"hash":"h"},{"path":"b","status":"conflict","hash":null}]}"#).unwrap();
+        assert_eq!(outcomes, vec![WriteOutcome::Done { rev: 8, hash: Some("h".into()) }, WriteOutcome::Conflict { hash: None }]);
+        assert!(parse_batch_write(br#"{"results":[{"path":"a","status":"weird"}]}"#).is_err());
+    }
+
+    /// Counts round trips at the trait: batched calls must come in ones.
+    struct Counting {
+        inner: Fake,
+        fetches: std::cell::Cell<usize>,
+        fetch_batches: std::cell::Cell<usize>,
+        puts: std::cell::Cell<usize>,
+        write_batches: std::cell::Cell<usize>,
+    }
+
+    impl Server for Counting {
+        fn changes(&self, vault: &str, since: u64, etag: &str) -> Result<Changes, String> {
+            self.inner.changes(vault, since, etag)
+        }
+        fn fetch(&self, vault: &str, path: &str) -> Result<Option<Vec<u8>>, String> {
+            self.fetches.set(self.fetches.get() + 1);
+            self.inner.fetch(vault, path)
+        }
+        fn put(&self, vault: &str, path: &str, bytes: &[u8], base: Option<&str>) -> Result<WriteOutcome, String> {
+            self.puts.set(self.puts.get() + 1);
+            self.inner.put(vault, path, bytes, base)
+        }
+        fn erase(&self, vault: &str, path: &str, base: Option<&str>) -> Result<WriteOutcome, String> {
+            self.inner.erase(vault, path, base)
+        }
+        fn fetch_many(&self, vault: &str, paths: &[String]) -> Result<Vec<Option<Vec<u8>>>, String> {
+            self.fetch_batches.set(self.fetch_batches.get() + 1);
+            paths.iter().map(|p| self.inner.fetch(vault, p)).collect()
+        }
+        fn write_many(&self, vault: &str, ops: &[WriteOp]) -> Result<Vec<WriteOutcome>, String> {
+            self.write_batches.set(self.write_batches.get() + 1);
+            <Fake as Server>::write_many(&self.inner, vault, ops)
+        }
+    }
+
+    #[test]
+    fn a_sync_fetches_and_writes_in_batches_then_polls_quietly() {
+        let folder = temp("batch");
+        put(&folder, "Notes/Mine1.whorl", "# One\n\nMine.\n");
+        put(&folder, "Notes/Mine2.whorl", "# Two\n\nMine.\n");
+        let inner = Fake::new();
+        inner.seed("Notes/Theirs1.whorl", "# T1\n\nTheirs.\n");
+        inner.seed("Notes/Theirs2.whorl", "# T2\n\nTheirs.\n");
+        inner.seed("Notes/Theirs3.whorl", "# T3\n\nTheirs.\n");
+        let server = Counting { inner, fetches: 0.into(), fetch_batches: 0.into(), puts: 0.into(), write_batches: 0.into() };
+        let mut state = state_for(&folder);
+        let out = sync_once(&folder, &mut state, &server).unwrap();
+        assert!(out.complete, "{out:?}");
+        assert_eq!((out.pulled, out.pushed), (3, 2));
+        // Three files down in one batch, two up in one batch: no singles.
+        assert_eq!(server.fetch_batches.get(), 1);
+        assert_eq!(server.fetches.get(), 0);
+        assert_eq!(server.write_batches.get(), 1);
+        assert_eq!(server.puts.get(), 0);
+        assert_eq!(state.etag, format!("\"rev-{}\"", server.inner.rev()));
+        assert_eq!(SyncState::load(&folder).etag, state.etag);
+        // An idle sync polls with that ETag and moves nothing.
+        let again = sync_once(&folder, &mut state, &server).unwrap();
+        assert_eq!((again.pulled, again.pushed), (0, 0));
+        assert_eq!(server.fetch_batches.get(), 1);
         crate::vfs::remove_dir_all(folder).unwrap();
     }
 }

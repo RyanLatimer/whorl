@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
@@ -153,6 +154,51 @@ object SyncLogic {
     /** A vault-relative path as a URL path, each part encoded. */
     fun encodePath(path: String): String = path.split("/").joinToString("/") { encodeSegment(it) }
 
+    /** About how many file bytes one batched request carries (SYNC.md). */
+    const val BATCH_BYTES: Int = 4 * 1024 * 1024
+
+    /**
+     * Greedy groups of op indexes totalling at most [limit] file bytes;
+     * one op over the limit gets a group of its own.
+     */
+    fun writeChunks(sizes: List<Int>, limit: Int = BATCH_BYTES): List<List<Int>> {
+        val chunks = mutableListOf<MutableList<Int>>()
+        var total = 0
+        for ((index, size) in sizes.withIndex()) {
+            if (chunks.isEmpty() || (chunks.last().isNotEmpty() && total + size > limit)) {
+                chunks.add(mutableListOf())
+                total = 0
+            }
+            chunks.last().add(index)
+            total += size
+        }
+        return chunks
+    }
+
+    /** The vault rev as an ETag (`"rev-M"`, SYNC.md). */
+    fun etagOf(rev: Long): String = "\"rev-$rev\""
+
+    /** The rev an ETag names, or null if it isn't one. */
+    fun revOfEtag(etag: String?): Long? {
+        val unquoted = etag?.trim()?.removeSurrounding("\"") ?: return null
+        return unquoted.removePrefix("rev-").toLongOrNull()
+    }
+
+    /** Whether polling with [sentEtag] at [since] is the server's 304 case. */
+    fun pollNotModified(since: Long, sentEtag: String?): Boolean = revOfEtag(sentEtag) == since
+
+    fun encodeBase64(bytes: ByteArray): String = java.util.Base64.getEncoder().encodeToString(bytes)
+
+    fun decodeBase64(text: String): ByteArray = java.util.Base64.getDecoder().decode(text)
+
+    /** [bytes] gunzipped when [encoding] says so, as they are otherwise. */
+    fun gunzipIfGzip(bytes: ByteArray, encoding: String?): ByteArray {
+        if (encoding == null || !encoding.split(',').any { it.trim().substringBefore(';').equals("gzip", true) }) {
+            return bytes
+        }
+        return java.util.zip.GZIPInputStream(bytes.inputStream()).use { it.readBytes() }
+    }
+
     /** Letters and digits in any script, spaces, `-` and `_`, with a letter or digit somewhere. */
     fun isValidVaultName(name: String): Boolean =
         name.any { it.isLetterOrDigit() } &&
@@ -286,7 +332,7 @@ class SyncController(private val context: Context, val vault: Vault) {
             .putString("token", config.token.trim())
             .putString("vault_name", vaultName)
         if (oldUrl.trim().trimEnd('/') != config.url.trim().trimEnd('/')) {
-            edit.remove("rev_$vaultName").remove("base_$vaultName")
+            edit.remove("rev_$vaultName").remove("base_$vaultName").remove("etag_$vaultName")
         }
         edit.apply()
     }
@@ -387,39 +433,50 @@ class SyncController(private val context: Context, val vault: Vault) {
         }
         var deferred = false
 
+        // Decide everything first (hashes taken now), then fetch the files
+        // that need fetching in batches, then apply them in order.
+        val pending = mutableListOf<Triple<String, String?, PullAction>>()
         for (change in changes.files) {
             val path = change.path
             if (!SyncLogic.isSafeRelativePath(path) || !SyncLogic.isSyncPath(path)) continue
             val file = File(vault.root, path)
-            // Gone or unreadable since the check above: read as absent, as on desktop.
             val localHash = if (file.isFile) runCatching { SyncLogic.sha256Hex(file) }.getOrNull() else null
-            val action = SyncLogic.pullDecision(base[path], localHash, change.hash, path == editedPath)
-            when (action) {
+            when (val action = SyncLogic.pullDecision(base[path], localHash, change.hash, path == editedPath)) {
                 PullAction.AlreadyEqual -> setBase(base, path, change.hash)
                 PullAction.Defer -> deferred = true
+                else -> pending += Triple(path, change.hash, action)
+            }
+            saveState(config, rev, base)
+        }
+        val bodies = batchDownload(
+            config,
+            pending.filter { it.second != null }.map { it.first },
+            pending.associate { it.first to it.second },
+        )
+        for ((path, hash, action) in pending) {
+            val file = File(vault.root, path)
+            when (action) {
                 PullAction.ApplyServer -> {
-                    applyServer(config, path, change.hash)
-                    setBase(base, path, change.hash)
+                    applyBytes(file, hash, bodies[path])
+                    setBase(base, path, hash)
                     changed += path
                 }
                 PullAction.Conflict -> {
-                    // The local text is kept as a copy before the server's takes its place.
                     if (file.isFile) {
                         runCatching { file.readBytes() }.getOrNull()?.let { bytes ->
                             writeConflictCopy(path, bytes)?.let { changed += it }
                         }
                     }
-                    applyServer(config, path, change.hash)
-                    setBase(base, path, change.hash)
+                    applyBytes(file, hash, bodies[path])
+                    setBase(base, path, hash)
                     changed += path
                 }
                 PullAction.ProtectedConflict -> {
-                    // The page is being written in: their text stays and goes up,
-                    // and the server's version is kept as the copy.
-                    val serverBytes = download(config, path, change.hash)
+                    val serverBytes = if (hash == null) null else bodies[path]
                     if (serverBytes != null) writeConflictCopy(path, serverBytes)?.let { changed += it }
-                    setBase(base, path, change.hash)
+                    setBase(base, path, hash)
                 }
+                else -> {}
             }
             saveState(config, rev, base)
         }
@@ -431,31 +488,28 @@ class SyncController(private val context: Context, val vault: Vault) {
         // confirming round's pull does that, and also brings in any change that
         // landed while these pushes were in flight.
         val local = SyncLogic.localHashes(vault.root)
-        var pushed = false
-        var stoppedByConflict = false
+        val ops = mutableListOf<Triple<String, String?, ByteArray?>>()
         for (path in (base.keys + local.keys).sorted()) {
             when (SyncLogic.pushDecision(base[path], local[path])) {
                 PushAction.None -> continue
                 PushAction.Put -> {
-                    // Gone or unreadable since the scan: leave it for the next sync.
                     val bytes = runCatching { File(vault.root, path).readBytes() }.getOrNull() ?: continue
-                    val uploaded = upload(config, path, bytes, base[path])
-                    if (uploaded == null) {
-                        stoppedByConflict = true
-                        break
-                    }
-                    base[path] = uploaded.first
-                    pushed = true
+                    ops += Triple(path, base[path], bytes)
                 }
-                PushAction.Delete -> {
-                    if (deleteRemote(config, path, base[path]) == null) {
-                        stoppedByConflict = true
-                        break
-                    }
-                    base.remove(path)
-                    pushed = true
-                }
+                PushAction.Delete -> ops += Triple(path, base[path], null)
             }
+        }
+        val outcomes = batchUpload(config, ops)
+        var pushed = false
+        var stoppedByConflict = false
+        for ((op, ok) in ops.zip(outcomes)) {
+            val (path, _, bytes) = op
+            if (!ok) {
+                stoppedByConflict = true
+                continue
+            }
+            if (bytes != null) base[path] = SyncLogic.sha256Hex(bytes) else base.remove(path)
+            pushed = true
             saveState(config, rev, base)
         }
         saveState(config, rev, base)
@@ -466,13 +520,20 @@ class SyncController(private val context: Context, val vault: Vault) {
         if (hash == null) base.remove(path) else base[path] = hash
     }
 
-    private data class Changes(val rev: Long, val files: List<ServerChange>)
+    private data class Changes(val rev: Long, val files: List<ServerChange>, val etag: String = "")
 
     private fun getChanges(config: SyncConfig, since: Long): Changes {
+        val sentEtag = prefs.getString("etag_${config.vaultName}", "") ?: ""
         val url = "${config.url.trimEnd('/')}/api/v/${SyncLogic.encodeSegment(config.vaultName)}" +
             "/changes?since=$since"
-        val (code, body, _) = request(config, "GET", url)
+        val extra = if (sentEtag.isEmpty()) emptyMap() else mapOf("If-None-Match" to sentEtag)
+        val (code, body, headers) = request(config, "GET", url, extra = extra)
+        if (code == 304) {
+            // Nothing new: the server's rev is the one we polled with.
+            return Changes(since, emptyList(), headers["etag"] ?: sentEtag)
+        }
         if (code != 200) throw failure(code)
+        headers["etag"]?.let { prefs.edit().putString("etag_${config.vaultName}", it).apply() }
         val json = runCatching { JSONObject(body.toString(Charsets.UTF_8)) }
             .getOrElse { throw SyncFailure("The server sent something Whorl couldn’t read. Sync again.") }
         val files = mutableListOf<ServerChange>()
@@ -485,7 +546,130 @@ class SyncController(private val context: Context, val vault: Vault) {
                 if (path.isNotEmpty()) files += ServerChange(path, hash)
             }
         }
-        return Changes(json.optLong("rev", since), files)
+        return Changes(json.optLong("rev", since), files, headers["etag"] ?: sentEtag)
+    }
+
+    private fun filesUrl(config: SyncConfig): String =
+        "${config.url.trimEnd('/')}/api/v/${SyncLogic.encodeSegment(config.vaultName)}/files"
+
+    private fun writesUrl(config: SyncConfig): String =
+        "${config.url.trimEnd('/')}/api/v/${SyncLogic.encodeSegment(config.vaultName)}/writes"
+
+    /**
+     * The bytes for every path in [paths] (checked against [expected]), in
+     * batches past the server's cap; one file at a time on a 404 (an older
+     * server), as [download] alone before.
+     */
+    private fun batchDownload(
+        config: SyncConfig,
+        paths: List<String>,
+        expected: Map<String, String?>,
+    ): Map<String, ByteArray?> {
+        val out = mutableMapOf<String, ByteArray?>()
+        var remaining = paths
+        while (remaining.isNotEmpty()) {
+            val ask = JSONObject().put("paths", JSONArray(remaining))
+            val (code, body, _) = request(
+                config, "POST", filesUrl(config), ask.toString().toByteArray(Charsets.UTF_8),
+                extra = mapOf("Content-Type" to "application/json"),
+            )
+            if (code == 404) {
+                for (path in remaining) out[path] = download(config, path, expected[path])
+                break
+            }
+            if (code != 200) throw failure(code)
+            val json = runCatching { JSONObject(body.toString(Charsets.UTF_8)) }
+                .getOrElse { throw SyncFailure("The server sent something Whorl couldn’t read. Sync again.") }
+            val files = json.optJSONArray("files")
+                ?: throw SyncFailure("The server sent something Whorl couldn’t read. Sync again.")
+            if (files.length() == 0) {
+                // The first file alone is over the server's cap: fetch it singly.
+                val path = remaining.first()
+                out[path] = download(config, path, expected[path])
+                remaining = remaining.drop(1)
+                continue
+            }
+            if (files.length() > remaining.size) {
+                throw SyncFailure("The server sent something Whorl couldn’t read. Sync again.")
+            }
+            for (i in 0 until files.length()) {
+                val item = files.optJSONObject(i)
+                    ?: throw SyncFailure("The server sent something Whorl couldn’t read. Sync again.")
+                val path = item.optString("path", "")
+                if (path != remaining[i]) {
+                    throw SyncFailure("The server sent something Whorl couldn’t read. Sync again.")
+                }
+                val hash = if (item.isNull("hash")) null else item.optString("hash").ifEmpty { null }
+                val bytes = if (item.isNull("body")) null else runCatching {
+                    SyncLogic.decodeBase64(item.optString("body"))
+                }.getOrElse { throw SyncFailure("Something arrived damaged from the server. Sync again.") }
+                val want = expected[path]
+                if (want != null) {
+                    if (hash != want || bytes == null) {
+                        throw SyncFailure("The server listed a page but didn’t send it. Sync again.")
+                    }
+                    if (SyncLogic.sha256Hex(bytes) != want) {
+                        throw SyncFailure("Something arrived damaged from the server. Sync again.")
+                    }
+                }
+                out[path] = bytes
+            }
+            remaining = remaining.drop(files.length())
+        }
+        return out
+    }
+
+    /** Writes [bytes] at [file], or deletes it when [hash] is null. */
+    private fun applyBytes(file: File, hash: String?, bytes: ByteArray?) {
+        if (hash == null) {
+            if (file.exists() && !file.delete()) throw SyncFailure("Whorl couldn’t delete a page that’s gone from the server.")
+            return
+        }
+        writeAtomic(file, bytes ?: throw SyncFailure("The server listed a page but didn’t send it. Sync again."))
+    }
+
+    /**
+     * One outcome per op (true = landed): batches of about 4 MiB, one file
+     * at a time on a 404. A conflict doesn't stop the rest (SYNC.md).
+     */
+    private fun batchUpload(config: SyncConfig, ops: List<Triple<String, String?, ByteArray?>>): List<Boolean> {
+        val out = mutableListOf<Boolean>()
+        for (chunk in SyncLogic.writeChunks(ops.map { it.third?.size ?: 0 })) {
+            val batch = chunk.map { ops[it] }
+            val ask = JSONObject().put("ops", JSONArray().apply {
+                for ((path, base, bytes) in batch) {
+                    put(JSONObject()
+                        .put("path", path)
+                        .put("base", base ?: JSONObject.NULL)
+                        .put("body", bytes?.let { SyncLogic.encodeBase64(it) } ?: JSONObject.NULL))
+                }
+            })
+            val (code, body, _) = request(
+                config, "POST", writesUrl(config), ask.toString().toByteArray(Charsets.UTF_8),
+                extra = mapOf("Content-Type" to "application/json"),
+            )
+            if (code == 404) {
+                for ((path, base, bytes) in batch) {
+                    out += if (bytes != null) upload(config, path, bytes, base) != null
+                    else deleteRemote(config, path, base) != null
+                }
+                continue
+            }
+            if (code != 200) throw failure(code)
+            val json = runCatching { JSONObject(body.toString(Charsets.UTF_8)) }
+                .getOrElse { throw SyncFailure("The server sent something Whorl couldn’t read. Sync again.") }
+            val results = json.optJSONArray("results")
+                ?: throw SyncFailure("The server sent something Whorl couldn’t read. Sync again.")
+            if (results.length() != batch.size) {
+                throw SyncFailure("The server sent something Whorl couldn’t read. Sync again.")
+            }
+            for (i in 0 until results.length()) {
+                val item = results.optJSONObject(i)
+                    ?: throw SyncFailure("The server sent something Whorl couldn’t read. Sync again.")
+                out += item.optString("status") == "ok"
+            }
+        }
+        return out
     }
 
     /** The server's bytes for [path], checked against [expectedHash]; null when absent. */
@@ -505,17 +689,6 @@ class SyncController(private val context: Context, val vault: Vault) {
             throw SyncFailure("Something arrived damaged from the server. Sync again.")
         }
         return body
-    }
-
-    private fun applyServer(config: SyncConfig, path: String, hash: String?) {
-        val file = File(vault.root, path)
-        if (hash == null) {
-            if (file.exists() && !file.delete()) throw SyncFailure("Whorl couldn’t delete a page that’s gone from the server.")
-            return
-        }
-        val bytes = download(config, path, hash)
-            ?: throw SyncFailure("The server listed a page but didn’t send it. Sync again.")
-        writeAtomic(file, bytes)
     }
 
     /** The hash of the bytes sent and the server's rev, or null on a 409. */
@@ -571,21 +744,23 @@ class SyncController(private val context: Context, val vault: Vault) {
             readTimeout = 60_000
             instanceFollowRedirects = false
             setRequestProperty("Authorization", "Bearer ${config.token}")
+            setRequestProperty("Accept-Encoding", "gzip")
             for ((name, value) in extra) setRequestProperty(name, value)
             if (body != null) {
                 doOutput = true
-                setRequestProperty("Content-Type", "application/octet-stream")
+                setRequestProperty("Content-Type", extra["Content-Type"] ?: "application/octet-stream")
                 setFixedLengthStreamingMode(body.size)
             }
         }
         try {
             if (body != null) connection.outputStream.use { it.write(body) }
             val code = connection.responseCode
-            val stream = if (code in 200..399) connection.inputStream else connection.errorStream
-            val bytes = stream?.use { it.readBytes() } ?: ByteArray(0)
             val headers = connection.headerFields.entries
                 .filter { it.key != null }
                 .associate { it.key.lowercase() to it.value.firstOrNull().orEmpty() }
+            val stream = if (code in 200..399) connection.inputStream else connection.errorStream
+            val raw = stream?.use { it.readBytes() } ?: ByteArray(0)
+            val bytes = SyncLogic.gunzipIfGzip(raw, headers["content-encoding"])
             return Triple(code, bytes, headers)
         } finally {
             connection.disconnect()

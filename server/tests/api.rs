@@ -163,6 +163,18 @@ fn request(
     base: Option<&str>,
     body: &[u8],
 ) -> Response {
+    request_x(port, method, path, token, base, body, &[])
+}
+
+fn request_x(
+    port: u16,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    base: Option<&str>,
+    body: &[u8],
+    extra: &[(&str, &str)],
+) -> Response {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -173,6 +185,9 @@ fn request(
     }
     if let Some(base) = base {
         req.push_str(&format!("X-Base: {base}\r\n"));
+    }
+    for (name, value) in extra {
+        req.push_str(&format!("{name}: {value}\r\n"));
     }
     if !body.is_empty() || method == "PUT" {
         req.push_str(&format!("Content-Length: {}\r\n", body.len()));
@@ -923,4 +938,165 @@ fn device_commands() {
     assert_eq!(String::from_utf8(listed.stdout).unwrap(), "Laptop\n");
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+fn gunzip(body: &[u8]) -> Vec<u8> {
+    use std::io::Read as _;
+    let mut decoder = flate2::read::GzDecoder::new(body);
+    let mut out = Vec::new();
+    decoder.read_to_end(&mut out).unwrap();
+    out
+}
+
+fn b64(body: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(body)
+}
+
+fn unb64(text: &str) -> Vec<u8> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.decode(text).unwrap()
+}
+
+#[test]
+fn batch_read_and_write() {
+    let server = start(None);
+    let auth = Some(server.token.as_str());
+    let port = server.port;
+    let day = b"# Sunday\n\nWalked.\n";
+    let note = b"# Bread\n\nFlour.\n";
+
+    let ops = serde_json::json!({ "ops": [
+        { "path": "2026-12-07.whorl", "base": null, "body": b64(day) },
+        { "path": "Notes/Bread.whorl", "base": null, "body": b64(note) },
+        { "path": "Notes/Gone.whorl", "base": null, "body": null },
+    ]});
+    let written = request(port, "POST", "/api/v/Journal/writes", auth, None, ops.to_string().as_bytes());
+    assert_eq!(written.status, 200, "{}", written.text());
+    assert_eq!(
+        written.json(),
+        serde_json::json!({ "rev": 2, "results": [
+            { "path": "2026-12-07.whorl", "status": "ok", "rev": 1, "hash": sha256_hex(day) },
+            { "path": "Notes/Bread.whorl", "status": "ok", "rev": 2, "hash": sha256_hex(note) },
+            { "path": "Notes/Gone.whorl", "status": "ok", "rev": 2, "hash": null },
+        ]})
+    );
+
+    let ask = serde_json::json!({ "paths": ["2026-12-07.whorl", "Notes/Bread.whorl", "Notes/Nope.whorl"] });
+    let read = request(port, "POST", "/api/v/Journal/files", auth, None, ask.to_string().as_bytes());
+    assert_eq!(read.status, 200, "{}", read.text());
+    let files = read.json()["files"].as_array().unwrap().clone();
+    assert_eq!(files.len(), 3);
+    assert_eq!(files[0]["hash"], sha256_hex(day));
+    assert_eq!(unb64(files[0]["body"].as_str().unwrap()), day);
+    assert_eq!(unb64(files[1]["body"].as_str().unwrap()), note);
+    assert_eq!(files[2], serde_json::json!({ "path": "Notes/Nope.whorl", "hash": null, "body": null }));
+
+    let read = request(port, "POST", "/api/v/Ghost/files", auth, None, ask.to_string().as_bytes());
+    assert_eq!(read.status, 200);
+    assert!(read.json()["files"].as_array().unwrap().iter().all(|f| f["body"].is_null()));
+
+    let note2 = b"# Bread\n\nWater.\n";
+    let ops = serde_json::json!({ "ops": [
+        { "path": "Notes/Bread.whorl", "base": sha256_hex(note), "body": b64(note2) },
+        { "path": "2026-12-07.whorl", "base": null, "body": b64(b"other\n") },
+        { "path": "2026-12-07.whorl", "base": sha256_hex(day), "body": null },
+        { "path": "Notes/Bread.whorl", "base": sha256_hex(note), "body": null },
+        { "path": "Notes/Bread.whorl", "base": sha256_hex(note2), "body": b64(note2) },
+    ]});
+    let written = request(port, "POST", "/api/v/Journal/writes", auth, None, ops.to_string().as_bytes());
+    assert_eq!(written.status, 200, "{}", written.text());
+    let results = written.json()["results"].as_array().unwrap().clone();
+    assert_eq!(results[0]["status"], "ok");
+    assert_eq!(results[0]["hash"], sha256_hex(note2));
+    assert_eq!(results[1], serde_json::json!({ "path": "2026-12-07.whorl", "status": "conflict", "hash": sha256_hex(day) }));
+    assert_eq!(results[2]["status"], "ok");
+    assert_eq!(results[3], serde_json::json!({ "path": "Notes/Bread.whorl", "status": "conflict", "hash": sha256_hex(note2) }));
+    assert_eq!(results[4]["status"], "ok");
+    assert_eq!(results[4]["rev"], results[2]["rev"]);
+    assert_eq!(written.json()["rev"], results[2]["rev"]);
+
+    for (path, body) in [
+        ("/api/v/Journal/files", "{\"paths\":[\"notes.txt\"]}".to_string()),
+        ("/api/v/Journal/files", "not json".to_string()),
+        ("/api/v/Journal/files", "{\"paths\":\"x\"}".to_string()),
+        ("/api/v/Journal/writes", "{\"ops\":[{\"path\":\"../evil.whorl\",\"base\":null,\"body\":\"\"}]}".to_string()),
+        ("/api/v/Journal/writes", "{\"ops\":[{\"path\":\"Notes/A.whorl\",\"base\":null,\"body\":\"!!\"}]}".to_string()),
+        ("/api/v/Journal/writes", "{\"ops\":[{\"path\":\"Notes/A.whorl\",\"base\":null}]}".to_string()),
+    ] {
+        let r = request(port, "POST", path, auth, None, body.as_bytes());
+        assert_eq!(r.status, 400, "{path} {body}: {}", r.text());
+    }
+    let changes = request(port, "GET", "/api/v/Journal/changes?since=0", auth, None, b"");
+    assert_eq!(changes.json()["rev"], results[2]["rev"]);
+}
+
+#[test]
+fn batch_read_caps_and_pages() {
+    let server = start(None);
+    let auth = Some(server.token.as_str());
+    let port = server.port;
+    let chunk = [b'a'; 1024];
+    let big: Vec<u8> = chunk.repeat(2048);
+    for n in 1..=3 {
+        let put = request(port, "PUT", &format!("/api/v/Journal/file/Attachments/big{n}.png"), auth, Some("none"), &big);
+        assert_eq!(put.status, 200, "{}", put.text());
+    }
+    let ask = serde_json::json!({ "paths": ["Attachments/big1.png", "Attachments/big2.png", "Attachments/big3.png"] });
+    let read = request(port, "POST", "/api/v/Journal/files", auth, None, ask.to_string().as_bytes());
+    assert_eq!(read.status, 200);
+    let files = read.json()["files"].as_array().unwrap().clone();
+    assert_eq!(files.len(), 2, "{}", read.text());
+    let ask = serde_json::json!({ "paths": ["Attachments/big3.png"] });
+    let read = request(port, "POST", "/api/v/Journal/files", auth, None, ask.to_string().as_bytes());
+    assert_eq!(read.json()["files"].as_array().unwrap().len(), 1);
+    assert_eq!(unb64(read.json()["files"][0]["body"].as_str().unwrap()), big);
+
+    let huge: Vec<u8> = chunk.repeat(5120);
+    let put = request(port, "PUT", "/api/v/Journal/file/Attachments/huge.png", auth, Some("none"), &huge);
+    assert_eq!(put.status, 200, "{}", put.text());
+    let ask = serde_json::json!({ "paths": ["Attachments/huge.png"] });
+    let read = request(port, "POST", "/api/v/Journal/files", auth, None, ask.to_string().as_bytes());
+    assert_eq!(read.json()["files"].as_array().unwrap().len(), 0);
+    let got = request(port, "GET", "/api/v/Journal/file/Attachments/huge.png", auth, None, b"");
+    assert_eq!(got.status, 200);
+    assert_eq!(got.body, huge);
+}
+
+#[test]
+fn changes_etag_and_gzip() {
+    let server = start(None);
+    let auth = Some(server.token.as_str());
+    let port = server.port;
+    for n in 1..=30 {
+        let put = request(port, "PUT", &format!("/api/v/Journal/file/Notes/Page{n:02}.whorl"), auth, Some("none"), b"# Page\n\nSome text here.\n");
+        assert_eq!(put.status, 200, "{}", put.text());
+    }
+    let changes = request(port, "GET", "/api/v/Journal/changes?since=0", auth, None, b"");
+    assert_eq!(changes.headers.get("etag").map(String::as_str), Some("\"rev-30\""));
+    let poll = request_x(port, "GET", "/api/v/Journal/changes?since=30", auth, None, b"", &[("If-None-Match", "\"rev-30\"")]);
+    assert_eq!(poll.status, 304);
+    assert!(poll.body.is_empty());
+    assert_eq!(poll.headers.get("etag").map(String::as_str), Some("\"rev-30\""));
+    let behind = request_x(port, "GET", "/api/v/Journal/changes?since=0", auth, None, b"", &[("If-None-Match", "\"rev-30\"")]);
+    assert_eq!(behind.status, 200);
+    let stale = request_x(port, "GET", "/api/v/Journal/changes?since=30", auth, None, b"", &[("If-None-Match", "\"rev-29\"")]);
+    assert_eq!(stale.status, 200);
+    assert_eq!(stale.json()["files"].as_array().unwrap().len(), 0);
+    let poll = request_x(port, "GET", "/api/v/Ghost/changes?since=0", auth, None, b"", &[("If-None-Match", "\"rev-0\"")]);
+    assert_eq!(poll.status, 304);
+
+    let gz = request_x(port, "GET", "/api/v/Journal/changes?since=0", auth, None, b"", &[("Accept-Encoding", "gzip")]);
+    assert_eq!(gz.headers.get("content-encoding").map(String::as_str), Some("gzip"));
+    assert!(gz.body.len() < changes.body.len(), "gz {} plain {}", gz.body.len(), changes.body.len());
+    assert_eq!(gunzip(&gz.body), changes.body);
+    let plain = request_x(port, "GET", "/api/v/Journal/changes?since=0", auth, None, b"", &[("Accept-Encoding", "identity")]);
+    assert!(!plain.headers.contains_key("content-encoding"));
+    assert_eq!(plain.body, changes.body);
+
+    let ask = serde_json::json!({ "paths": (1..=30).map(|n| format!("Notes/Page{n:02}.whorl")).collect::<Vec<_>>() });
+    let gz = request_x(port, "POST", "/api/v/Journal/files", auth, None, ask.to_string().as_bytes(), &[("Accept-Encoding", "br, gzip")]);
+    assert_eq!(gz.headers.get("content-encoding").map(String::as_str), Some("gzip"));
+    let plain = request(port, "POST", "/api/v/Journal/files", auth, None, ask.to_string().as_bytes());
+    assert_eq!(gunzip(&gz.body), plain.body);
 }

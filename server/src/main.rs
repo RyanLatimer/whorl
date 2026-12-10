@@ -1,3 +1,6 @@
+use base64::Engine;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -6,7 +9,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tiny_http::{Header, Method, Response, Server};
 
+mod web;
+
 const MAX_BODY: u64 = 256 * 1024 * 1024;
+/// Total file bytes in one batched read answer (SYNC.md): past this the
+/// server stops at a whole file and the client asks again for the rest.
+const BATCH_READ_CAP: usize = 4 * 1024 * 1024;
+/// Responses smaller than this go out as they are, gzip or not.
+const GZIP_MIN: usize = 512;
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn hex(bytes: &[u8]) -> String {
@@ -411,6 +421,62 @@ fn json_response(status: u16, value: serde_json::Value) -> Response<std::io::Cur
         .with_header(Header::from_bytes(b"Content-Type", b"application/json").unwrap())
 }
 
+fn accepts_gzip(headers: &[(String, String)]) -> bool {
+    header(headers, "accept-encoding").is_some_and(|v| {
+        v.split(',')
+            .any(|t| t.trim().split(';').next().is_some_and(|t| t.eq_ignore_ascii_case("gzip")))
+    })
+}
+
+/// JSON as `json_response`, gzipped when the client accepts it and the body
+/// is worth it (changes and batch answers, mostly).
+fn json_response_h(
+    headers: &[(String, String)],
+    status: u16,
+    value: serde_json::Value,
+) -> Response<std::io::Cursor<Vec<u8>>> {
+    let body = value.to_string().into_bytes();
+    let mut response =
+        Response::from_data(body.clone())
+            .with_status_code(status)
+            .with_header(Header::from_bytes(b"Content-Type", b"application/json").unwrap());
+    if body.len() >= GZIP_MIN && accepts_gzip(headers) {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        if encoder.write_all(&body).is_ok()
+            && let Ok(gzipped) = encoder.finish()
+        {
+            response = Response::from_data(gzipped)
+                .with_status_code(status)
+                .with_header(Header::from_bytes(b"Content-Type", b"application/json").unwrap())
+                .with_header(Header::from_bytes(b"Content-Encoding", b"gzip").unwrap());
+        }
+    }
+    response
+}
+
+/// The vault rev as an ETag: `"rev-7"`.
+fn rev_etag(rev: u64) -> String {
+    format!("\"rev-{rev}\"")
+}
+
+fn etag_response(rev: u64) -> Header {
+    Header::from_bytes(b"ETag", rev_etag(rev).as_bytes()).unwrap()
+}
+
+/// Whether `If-None-Match` asks for exactly this rev.
+fn if_none_match(headers: &[(String, String)], rev: u64) -> bool {
+    header(headers, "if-none-match").is_some_and(|v| {
+        let v = v.trim();
+        v == rev_etag(rev) || v.strip_prefix("W/").is_some_and(|w| w.trim() == rev_etag(rev))
+    })
+}
+
+fn not_modified(rev: u64) -> Response<std::io::Cursor<Vec<u8>>> {
+    Response::from_data(Vec::new())
+        .with_status_code(304)
+        .with_header(etag_response(rev))
+}
+
 fn text_response(status: u16, body: &str) -> Response<std::io::Cursor<Vec<u8>>> {
     Response::from_data(body.as_bytes().to_vec())
         .with_status_code(status)
@@ -444,11 +510,26 @@ fn query_param(query: &str, key: &str) -> Option<String> {
     })
 }
 
-fn handle_changes(state: &State, vault: &str, since: u64) -> Response<std::io::Cursor<Vec<u8>>> {
+fn handle_changes(
+    state: &State,
+    vault: &str,
+    since: u64,
+    headers: &[(String, String)],
+) -> Response<std::io::Cursor<Vec<u8>>> {
     let Some(arc) = state.vault(vault, false) else {
-        return json_response(200, serde_json::json!({ "rev": 0, "files": [] }));
+        if since == 0 && if_none_match(headers, 0) {
+            return not_modified(0);
+        }
+        return json_response_h(headers, 200, serde_json::json!({ "rev": 0, "files": [] }))
+            .with_header(etag_response(0));
     };
     let vault_state = lock(&arc);
+    // Cheap poll: the client already has this rev and asks with its ETag.
+    // `since` must be the rev itself, so a reset server (rev gone backwards)
+    // still answers 200 and the client starts again.
+    if since == vault_state.rev && if_none_match(headers, vault_state.rev) {
+        return not_modified(vault_state.rev);
+    }
     let mut files: Vec<&Entry> = vault_state
         .latest
         .values()
@@ -459,10 +540,12 @@ fn handle_changes(state: &State, vault: &str, since: u64) -> Response<std::io::C
         .iter()
         .map(|e| serde_json::json!({ "path": e.path, "hash": e.hash, "rev": e.rev }))
         .collect();
-    json_response(
+    json_response_h(
+        headers,
         200,
         serde_json::json!({ "rev": vault_state.rev, "files": files }),
     )
+    .with_header(etag_response(vault_state.rev))
 }
 
 fn handle_get_file(state: &State, vault: &str, path: &str) -> Response<std::io::Cursor<Vec<u8>>> {
@@ -527,6 +610,125 @@ fn read_body(reader: &mut dyn Read) -> Result<Vec<u8>, u64> {
     Ok(body)
 }
 
+/// One write's fate, shared by the single-file endpoints and the batch one.
+enum Applied {
+    Done { rev: u64, hash: Option<String> },
+    Conflict { hash: Option<String> },
+}
+
+/// Writes `body` at `path` if the server's hash is still `base`. Err(()) is
+/// an IO failure (the entry was rolled back, as the single endpoints do).
+fn apply_put(
+    state: &State,
+    vault: &str,
+    vault_state: &mut VaultState,
+    path: &str,
+    body: &[u8],
+    base: Option<String>,
+) -> Result<Applied, ()> {
+    let current = current_hash(vault_state, path);
+    if current != base {
+        return Ok(Applied::Conflict { hash: current });
+    }
+    let hash = sha256_hex(body);
+    if current.as_deref() == Some(hash.as_str()) {
+        // Same bytes as now: no new rev.
+        return Ok(Applied::Done {
+            rev: vault_state.rev,
+            hash: Some(hash),
+        });
+    }
+    let dir = state.vault_dir(vault);
+    let entry = Entry {
+        rev: vault_state.rev + 1,
+        path: path.to_owned(),
+        hash: Some(hash.clone()),
+    };
+    // Log first, then write the file. A crash in between is rolled back
+    // against the disk when the vault next loads (see load_vault).
+    if append_log(&dir, &entry).is_err() {
+        return Err(());
+    }
+    if write_atomic(&dir.join(path), body).is_err() {
+        roll_back(vault_state, &dir, entry, current);
+        return Err(());
+    }
+    vault_state.rev = entry.rev;
+    vault_state.latest.insert(path.to_owned(), entry);
+    Ok(Applied::Done {
+        rev: vault_state.rev,
+        hash: Some(hash),
+    })
+}
+
+/// Deletes `path` if the server's hash is still `base`; moves it to trash.
+fn apply_delete(
+    state: &State,
+    vault: &str,
+    vault_state: &mut VaultState,
+    path: &str,
+    base: Option<String>,
+) -> Result<Applied, ()> {
+    let current = current_hash(vault_state, path);
+    if current != base {
+        return Ok(Applied::Conflict { hash: current });
+    }
+    if current.is_none() {
+        // Already absent or deleted: nothing to log.
+        return Ok(Applied::Done {
+            rev: vault_state.rev,
+            hash: None,
+        });
+    }
+    let dir = state.vault_dir(vault);
+    let entry = Entry {
+        rev: vault_state.rev + 1,
+        path: path.to_owned(),
+        hash: None,
+    };
+    // Log first, then move the file (see apply_put).
+    if append_log(&dir, &entry).is_err() {
+        return Err(());
+    }
+    let src = dir.join(path);
+    if src.is_file() {
+        let dest = trash_path(&dir.join(".sync").join("trash"), path);
+        if let Some(parent) = dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if std::fs::rename(&src, &dest).is_err() {
+            roll_back(vault_state, &dir, entry, current);
+            return Err(());
+        }
+    }
+    vault_state.rev = entry.rev;
+    vault_state.latest.insert(path.to_owned(), entry);
+    Ok(Applied::Done {
+        rev: vault_state.rev,
+        hash: None,
+    })
+}
+
+fn applied_response(applied: &Applied) -> Response<std::io::Cursor<Vec<u8>>> {
+    match applied {
+        Applied::Done { rev, hash } => {
+            json_response(200, serde_json::json!({ "rev": rev, "hash": hash }))
+        }
+        Applied::Conflict { hash } => conflict(hash),
+    }
+}
+
+fn applied_json(path: &str, applied: &Applied) -> serde_json::Value {
+    match applied {
+        Applied::Done { rev, hash } => {
+            serde_json::json!({ "path": path, "status": "ok", "rev": rev, "hash": hash })
+        }
+        Applied::Conflict { hash } => {
+            serde_json::json!({ "path": path, "status": "conflict", "hash": hash })
+        }
+    }
+}
+
 fn handle_put(
     state: &State,
     vault: &str,
@@ -551,39 +753,10 @@ fn handle_put(
         None => return conflict(&None),
     };
     let mut vault_state = lock(&arc);
-    let current = current_hash(&vault_state, path);
-    if current != base {
-        return conflict(&current);
+    match apply_put(state, vault, &mut vault_state, path, &body, base) {
+        Ok(applied) => applied_response(&applied),
+        Err(()) => server_error(),
     }
-    let hash = sha256_hex(&body);
-    if current.as_deref() == Some(hash.as_str()) {
-        // Same bytes as now: no new rev.
-        return json_response(
-            200,
-            serde_json::json!({ "rev": vault_state.rev, "hash": hash }),
-        );
-    }
-    let dir = state.vault_dir(vault);
-    let entry = Entry {
-        rev: vault_state.rev + 1,
-        path: path.to_owned(),
-        hash: Some(hash.clone()),
-    };
-    // Log first, then write the file. A crash in between is rolled back
-    // against the disk when the vault next loads (see load_vault).
-    if append_log(&dir, &entry).is_err() {
-        return server_error();
-    }
-    if write_atomic(&dir.join(path), &body).is_err() {
-        roll_back(&mut vault_state, &dir, entry, current);
-        return server_error();
-    }
-    vault_state.rev = entry.rev;
-    vault_state.latest.insert(path.to_owned(), entry);
-    json_response(
-        200,
-        serde_json::json!({ "rev": vault_state.rev, "hash": hash }),
-    )
 }
 
 fn handle_delete(
@@ -602,144 +775,167 @@ fn handle_delete(
         };
     };
     let mut vault_state = lock(&arc);
-    let current = current_hash(&vault_state, path);
-    if current != base {
-        return conflict(&current);
+    match apply_delete(state, vault, &mut vault_state, path, base) {
+        Ok(applied) => applied_response(&applied),
+        Err(()) => server_error(),
     }
-    if current.is_none() {
-        // Already absent or deleted: nothing to log.
-        return json_response(
-            200,
-            serde_json::json!({ "rev": vault_state.rev, "hash": null }),
-        );
-    }
-    let dir = state.vault_dir(vault);
-    let entry = Entry {
-        rev: vault_state.rev + 1,
-        path: path.to_owned(),
-        hash: None,
+}
+
+/// One validated batch-write op: `body` None is a delete, `base` None a new file.
+struct WriteOp {
+    path: String,
+    body: Option<Vec<u8>>,
+    base: Option<String>,
+}
+
+fn read_json_body(
+    reader: &mut dyn Read,
+) -> Result<serde_json::Value, Response<std::io::Cursor<Vec<u8>>>> {
+    let bytes = match read_body(reader) {
+        Ok(bytes) => bytes,
+        Err(0) => return Err(server_error()),
+        Err(_) => return Err(text_response(413, "too large\n")),
     };
-    // Log first, then move the file (see handle_put).
-    if append_log(&dir, &entry).is_err() {
-        return server_error();
-    }
-    let src = dir.join(path);
-    if src.is_file() {
-        let dest = trash_path(&dir.join(".sync").join("trash"), path);
-        if let Some(parent) = dest.parent() {
-            let _ = std::fs::create_dir_all(parent);
+    serde_json::from_slice(&bytes).map_err(|_| bad_request())
+}
+
+/// `POST /api/v/<vault>/files`: many files in one answer (see SYNC.md).
+fn handle_batch_read(
+    state: &State,
+    vault: &str,
+    headers: &[(String, String)],
+    reader: &mut dyn Read,
+) -> Response<std::io::Cursor<Vec<u8>>> {
+    let value = match read_json_body(reader) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let Some(raw_paths) = value.get("paths").and_then(|v| v.as_array()) else {
+        return bad_request();
+    };
+    let mut paths: Vec<&str> = Vec::with_capacity(raw_paths.len());
+    for path in raw_paths {
+        match path.as_str().filter(|p| syncable(p)) {
+            Some(path) => paths.push(path),
+            None => return bad_request(),
         }
-        if std::fs::rename(&src, &dest).is_err() {
-            roll_back(&mut vault_state, &dir, entry, current);
+    }
+    let absent = |path: &str| serde_json::json!({ "path": path, "hash": null, "body": null });
+    let Some(arc) = state.vault(vault, false) else {
+        let files: Vec<serde_json::Value> = paths.iter().copied().map(absent).collect();
+        return json_response_h(headers, 200, serde_json::json!({ "files": files }));
+    };
+    let vault_state = lock(&arc);
+    let dir = state.vault_dir(vault);
+    let mut files: Vec<serde_json::Value> = Vec::new();
+    let mut total = 0usize;
+    for path in &paths {
+        let Some(expected) = current_hash(&vault_state, path) else {
+            files.push(absent(path));
+            continue;
+        };
+        let bytes = match std::fs::read(dir.join(path)) {
+            Ok(bytes) => bytes,
+            // Logged but not on disk: hand out no body under its hash.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                files.push(serde_json::json!({ "path": path, "hash": expected, "body": null }));
+                continue;
+            }
+            Err(_) => return server_error(),
+        };
+        if sha256_hex(&bytes) != expected {
             return server_error();
         }
+        // Stop at a whole file past the cap; an empty answer when the first
+        // file alone is over it tells the client to fetch that one singly.
+        if total + bytes.len() > BATCH_READ_CAP {
+            break;
+        }
+        total += bytes.len();
+        let body = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        files.push(serde_json::json!({ "path": path, "hash": expected, "body": body }));
     }
-    vault_state.rev = entry.rev;
-    vault_state.latest.insert(path.to_owned(), entry);
-    json_response(
-        200,
-        serde_json::json!({ "rev": vault_state.rev, "hash": null }),
-    )
+    json_response_h(headers, 200, serde_json::json!({ "files": files }))
 }
 
-fn content_type(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("html") => "text/html; charset=utf-8",
-        Some("js" | "mjs") => "text/javascript; charset=utf-8",
-        Some("css") => "text/css; charset=utf-8",
-        Some("wasm") => "application/wasm",
-        Some("json") => "application/json",
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        Some("svg") => "image/svg+xml",
-        Some("ico") => "image/x-icon",
-        Some("txt" | "md") => "text/plain; charset=utf-8",
-        Some("woff") => "font/woff",
-        Some("woff2") => "font/woff2",
-        Some("ttf") => "font/ttf",
-        _ => "application/octet-stream",
-    }
-}
-
-/// A text answer for the web side, with no body on HEAD.
-fn static_text(method: &Method, status: u16, body: &str) -> Response<std::io::Cursor<Vec<u8>>> {
-    if *method == Method::Head {
-        text_response(status, "")
-    } else {
-        text_response(status, body)
-    }
-}
-
-fn handle_static(
+/// `POST /api/v/<vault>/writes`: several PUTs/DELETEs in one request (SYNC.md).
+fn handle_batch_write(
     state: &State,
-    method: &Method,
-    path_raw: &str,
+    vault: &str,
+    headers: &[(String, String)],
+    reader: &mut dyn Read,
 ) -> Response<std::io::Cursor<Vec<u8>>> {
-    if *method != Method::Get && *method != Method::Head {
-        return text_response(405, "method not allowed\n");
-    }
-    let decoded = match percent_decode(path_raw, false) {
-        Ok(d) => d,
-        Err(()) => return static_text(method, 400, "bad request\n"),
+    let value = match read_json_body(reader) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
-    if decoded.contains('\\') || decoded.contains('\0') {
-        return static_text(method, 400, "bad request\n");
-    }
-    let rel = decoded.trim_start_matches('/');
-    let mut parts: Vec<&str> = Vec::new();
-    for part in rel.split('/') {
-        if part.is_empty() || part == "." {
-            continue;
-        }
-        if part == ".." {
-            return static_text(method, 400, "bad request\n");
-        }
-        parts.push(part);
-    }
-    if !state.web.is_dir() {
-        let note = format!(
-            "Whorl sync server running. No web app in {} yet.\n",
-            state.web.display()
-        );
-        return if parts.is_empty() {
-            static_text(method, 200, &note)
-        } else {
-            static_text(method, 404, &note)
+    let Some(raw_ops) = value.get("ops").and_then(|v| v.as_array()) else {
+        return bad_request();
+    };
+    // Validate every op before any of them lands.
+    let mut ops: Vec<WriteOp> = Vec::with_capacity(raw_ops.len());
+    for op in raw_ops {
+        let path = match op.get("path").and_then(|v| v.as_str()).filter(|p| syncable(p)) {
+            Some(path) => path.to_owned(),
+            None => return bad_request(),
         };
+        let base = match op.get("base") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(h)) => Some(h.to_ascii_lowercase()),
+            Some(_) => return bad_request(),
+        };
+        let body = match op.get("body") {
+            None => return bad_request(),
+            Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) => {
+                match base64::engine::general_purpose::STANDARD.decode(s) {
+                    Ok(bytes) => Some(bytes),
+                    Err(_) => return bad_request(),
+                }
+            }
+            Some(_) => return bad_request(),
+        };
+        ops.push(WriteOp { path, body, base });
     }
-    let mut dest = state.web.clone();
-    for part in &parts {
-        dest.push(part);
-    }
-    if dest.is_dir() {
-        dest.push("index.html");
-    }
-    if !dest.is_file() {
-        return static_text(method, 404, "not found\n");
-    }
-    let bytes = match std::fs::read(&dest) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return static_text(method, 404, "not found\n");
+    // Like the single endpoints: a write based on nothing may create the
+    // vault; one based on a hash the empty vault hasn't got just conflicts.
+    let arc = match state.vault(vault, false) {
+        Some(arc) => arc,
+        None if ops.iter().any(|op| op.base.is_none()) => match state.vault(vault, true) {
+            Some(arc) => arc,
+            None => return server_error(),
+        },
+        None => {
+            let results: Vec<serde_json::Value> = ops
+                .iter()
+                .map(|op| applied_json(&op.path, &Applied::Conflict { hash: None }))
+                .collect();
+            return json_response_h(
+                headers,
+                200,
+                serde_json::json!({ "rev": 0, "results": results }),
+            );
         }
-        Err(_) => return static_text(method, 500, "server error\n"),
     };
-    let type_ = content_type(&dest);
-    if *method == Method::Head {
-        let len = bytes.len().to_string();
-        return Response::from_data(Vec::new())
-            .with_header(Header::from_bytes(b"Content-Type", type_.as_bytes()).unwrap())
-            .with_header(Header::from_bytes(b"Content-Length", len.as_bytes()).unwrap());
+    let mut vault_state = lock(&arc);
+    let mut results: Vec<serde_json::Value> = Vec::with_capacity(ops.len());
+    for op in &ops {
+        let applied = match &op.body {
+            Some(bytes) => apply_put(state, vault, &mut vault_state, &op.path, bytes, op.base.clone()),
+            None => apply_delete(state, vault, &mut vault_state, &op.path, op.base.clone()),
+        };
+        match applied {
+            Ok(applied) => results.push(applied_json(&op.path, &applied)),
+            // Ops before this one already landed; the client's next pull
+            // reconciles the rest (see SYNC.md).
+            Err(()) => return server_error(),
+        }
     }
-    Response::from_data(bytes)
-        .with_header(Header::from_bytes(b"Content-Type", type_.as_bytes()).unwrap())
+    json_response_h(
+        headers,
+        200,
+        serde_json::json!({ "rev": vault_state.rev, "results": results }),
+    )
 }
 
 fn dispatch(
@@ -755,7 +951,7 @@ fn dispatch(
     };
     let is_api = path_raw == "/api" || path_raw.starts_with("/api/");
     if !is_api {
-        return handle_static(state, method, path_raw);
+        return web::handle_static(&state.web, method, path_raw, headers);
     }
     if !authorized(headers, &state.data) {
         return text_response(401, "unauthorized\n");
@@ -765,7 +961,11 @@ fn dispatch(
         if *method != Method::Get {
             return text_response(405, "method not allowed\n");
         }
-        return json_response(200, serde_json::json!({ "vaults": state.vault_names() }));
+        return json_response_h(
+            headers,
+            200,
+            serde_json::json!({ "vaults": state.vault_names() }),
+        );
     }
     if segs.len() < 5 || segs[1] != "api" || segs[2] != "v" {
         return not_found();
@@ -782,7 +982,19 @@ fn dispatch(
             let since = query_param(query, "since")
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(0);
-            handle_changes(state, &vault, since)
+            handle_changes(state, &vault, since, headers)
+        }
+        "files" if segs.len() == 5 => {
+            if *method != Method::Post {
+                return text_response(405, "method not allowed\n");
+            }
+            handle_batch_read(state, &vault, headers, reader)
+        }
+        "writes" if segs.len() == 5 => {
+            if *method != Method::Post {
+                return text_response(405, "method not allowed\n");
+            }
+            handle_batch_write(state, &vault, headers, reader)
         }
         "file" if segs.len() >= 6 => {
             let rel_raw = segs[5..].join("/");

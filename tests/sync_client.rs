@@ -14,11 +14,15 @@ struct Shared {
     files: BTreeMap<String, Vec<u8>>,
     log: Vec<(u64, String, Option<String>)>,
     rev: u64,
+    /// Whether the batch endpoints exist (an older server answers 404).
+    batch: bool,
+    requests: usize,
+    batch_requests: usize,
 }
 
 impl Shared {
     fn blank() -> Shared {
-        Shared { files: BTreeMap::new(), log: vec![], rev: 0 }
+        Shared { files: BTreeMap::new(), log: vec![], rev: 0, batch: false, requests: 0, batch_requests: 0 }
     }
 
     fn seed(&mut self, path: &str, bytes: &[u8]) {
@@ -130,17 +134,42 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, Vec<(String, String)>
 }
 
 fn answer(stream: &mut TcpStream, status: u16, body: &[u8]) {
+    answer_x(stream, status, body, false, &[]);
+}
+
+fn answer_x(stream: &mut TcpStream, status: u16, body: &[u8], gzip_ok: bool, extra: &[(&str, &str)]) {
     let reason = match status {
         200 => "OK",
+        304 => "Not Modified",
         401 => "Unauthorized",
         404 => "Not Found",
         409 => "Conflict",
         _ => "Error",
     };
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
+    // Like the real server: gzip answers worth it (512+ bytes) when asked.
+    let owned: Vec<u8>;
+    let (body, enc) = if gzip_ok && body.len() >= 512 {
+        use std::io::Write as _;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let _ = enc.write_all(body);
+        match enc.finish() {
+            Ok(gz) => {
+                owned = gz;
+                (&owned[..], true)
+            }
+            Err(_) => (body, false),
+        }
+    } else {
+        (body, false)
+    };
+    let mut head = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n");
+    if enc {
+        head.push_str("Content-Encoding: gzip\r\n");
+    }
+    for (name, value) in extra {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()));
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body);
 }
@@ -165,9 +194,16 @@ fn serve(listener: TcpListener, shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool
         // /api/v/<vault>/changes?since=N and /api/v/<vault>/file/<path...>
         let since: u64 = query.split('&').find_map(|p| p.strip_prefix("since=")).and_then(|v| v.parse().ok()).unwrap_or(0);
         let base = header("x-base").filter(|v| *v != "none").map(str::to_owned);
+        let gzip_ok = header("accept-encoding").is_some_and(|v| v.contains("gzip"));
         let mut state = shared.lock().unwrap();
+        state.requests += 1;
         match (method, segs.get(4).map(String::as_str)) {
             ("GET", Some("changes")) => {
+                let etag = format!("\"rev-{}\"", state.rev);
+                if since == state.rev && header("if-none-match") == Some(etag.as_str()) {
+                    answer_x(&mut stream, 304, b"", gzip_ok, &[("ETag", &etag)]);
+                    continue;
+                }
                 let mut latest: BTreeMap<String, (u64, Option<String>)> = BTreeMap::new();
                 for (rev, path, h) in &state.log {
                     if *rev > since {
@@ -183,7 +219,8 @@ fn serve(listener: TcpListener, shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool
                     .collect();
                 files.sort();
                 let body = format!("{{\"rev\":{},\"files\":[{}]}}", state.rev, files.join(","));
-                answer(&mut stream, 200, body.as_bytes());
+                let etag = format!("\"rev-{}\"", state.rev);
+                answer_x(&mut stream, 200, body.as_bytes(), gzip_ok, &[("ETag", &etag)]);
             }
             ("GET", Some("file")) => {
                 let path = segs[5..].join("/");
@@ -201,6 +238,47 @@ fn serve(listener: TcpListener, shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool
                 let path = segs[5..].join("/");
                 let (status, text) = state.erase(&path, base.as_deref());
                 answer(&mut stream, status, text.as_bytes());
+            }
+            ("POST", Some("files")) if state.batch => {
+                use base64::Engine as _;
+                state.batch_requests += 1;
+                let value: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                let mut entries = vec![];
+                for path in value.get("paths").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+                    let path = path.as_str().unwrap_or_default().to_owned();
+                    match state.files.get(&path) {
+                        Some(bytes) => entries.push(format!(
+                            "{{\"path\":\"{}\",\"hash\":\"{}\",\"body\":\"{}\"}}",
+                            esc(&path), hash(bytes), base64::engine::general_purpose::STANDARD.encode(bytes)
+                        )),
+                        None => entries.push(format!("{{\"path\":\"{}\",\"hash\":null,\"body\":null}}", esc(&path))),
+                    }
+                }
+                let text = format!("{{\"files\":[{}]}}", entries.join(","));
+                answer_x(&mut stream, 200, text.as_bytes(), gzip_ok, &[]);
+            }
+            ("POST", Some("writes")) if state.batch => {
+                use base64::Engine as _;
+                state.batch_requests += 1;
+                let value: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                let mut results = vec![];
+                for op in value.get("ops").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+                    let path = op.get("path").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+                    let op_base = op.get("base").and_then(|v| v.as_str()).map(str::to_owned);
+                    let (status, text) = match op.get("body") {
+                        Some(serde_json::Value::String(s)) => {
+                            let bytes = base64::engine::general_purpose::STANDARD.decode(s).unwrap_or_default();
+                            state.put(&path, &bytes, op_base.as_deref())
+                        }
+                        _ => state.erase(&path, op_base.as_deref()),
+                    };
+                    let mut result: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+                    result["path"] = serde_json::Value::String(path);
+                    result["status"] = serde_json::Value::String(if status == 200 { "ok" } else { "conflict" }.into());
+                    results.push(result.to_string());
+                }
+                let text = format!("{{\"rev\":{},\"results\":[{}]}}", state.rev, results.join(","));
+                answer_x(&mut stream, 200, text.as_bytes(), gzip_ok, &[]);
             }
             _ => answer(&mut stream, 404, b"not found\n"),
         }
@@ -297,5 +375,59 @@ fn an_unreachable_server_is_offline() {
     let server = UreqServer::new(&state.server, "test-token");
     let err = sync_once(&folder, &mut state, &server).unwrap_err();
     assert!(whorl::sync::Outcome::offline(&err), "{err}");
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn batched_endpoints_make_a_first_sync_a_handful_of_requests() {
+    let day = format!("{}.whorl", whorl::journal::today());
+    let shared = Arc::new(Mutex::new(Shared::blank()));
+    {
+        let mut held = shared.lock().unwrap();
+        held.batch = true;
+        held.seed(&day, b"Theirs.\n");
+        held.seed("Notes/Soup.whorl", b"# Soup\n\nTheirs.\n");
+        held.seed("Notes/Jam.whorl", b"# Jam\n\nTheirs.\n");
+        held.seed("Notes/Fish.whorl", b"# Fish\n\nTheirs.\n");
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread = std::thread::spawn({
+        let shared = shared.clone();
+        let stop = stop.clone();
+        move || serve(listener, shared, stop)
+    });
+
+    let folder = temp("batch");
+    put(&folder, &day, "Mine.\n");
+    put(&folder, "Notes/Bread.whorl", "# Bread\n\nMine.\n");
+    put(&folder, "Notes/My Jam.whorl", "# My Jam\n\nMine.\n");
+
+    let mut state = SyncState::load(&folder);
+    state.server = format!("http://127.0.0.1:{port}");
+    state.vault = "Journal".into();
+    state.device = "Desktop".into();
+    let server = UreqServer::new(&state.server, "test-token");
+    let out = sync_once(&folder, &mut state, &server).unwrap();
+    assert!(out.complete, "{out:?}");
+    assert_eq!(std::fs::read_to_string(folder.join(&day)).unwrap(), "Theirs.\n");
+    {
+        let held = shared.lock().unwrap();
+        assert_eq!(held.files["Notes/Bread.whorl"], b"# Bread\n\nMine.\n");
+        assert_eq!(held.files["Notes/My Jam.whorl"], b"# My Jam\n\nMine.\n");
+        // changes, one batch read, one batch write, one confirming changes.
+        assert_eq!(held.batch_requests, 2, "requests: {}", held.requests);
+        assert_eq!(held.requests, 4, "batch requests: {}", held.batch_requests);
+    }
+    // An idle sync is the one 304 poll.
+    let before = shared.lock().unwrap().requests;
+    let again = sync_once(&folder, &mut state, &server).unwrap();
+    assert_eq!((again.pulled, again.pushed), (0, 0));
+    assert_eq!(shared.lock().unwrap().requests - before, 1);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = thread.join();
     std::fs::remove_dir_all(folder).unwrap();
 }

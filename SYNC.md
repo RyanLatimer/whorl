@@ -35,10 +35,16 @@ Every `/api` request needs `Authorization: Bearer <token>`, or it gets `401`. Pa
 | Request | Answer |
 | --- | --- |
 | `GET /api/vaults` | `{"vaults":["Journal"]}` |
-| `GET /api/v/<vault>/changes?since=N` | `{"rev":M,"files":[{"path":…,"hash":…,"rev":…}]}`: latest entry per path changed after `N` (`hash` null = deleted); `M` = newest rev. Unknown vault: empty, rev 0. |
+| `GET /api/v/<vault>/changes?since=N` | `{"rev":M,"files":[{"path":…,"hash":…,"rev":…}]}`: latest entry per path changed after `N` (`hash` null = deleted); `M` = newest rev. Unknown vault: empty, rev 0. Answers header `ETag: "rev-M"`. With `If-None-Match: "rev-M"` and `since` equal to `M`, it answers `304` with no body instead — a poll that found nothing. Any other `since` gets the full `200` answer, so a reset server (rev gone backwards) is still noticed. |
 | `GET /api/v/<vault>/file/<path>` | The bytes, with header `X-Hash`. `404` if absent. |
 | `PUT /api/v/<vault>/file/<path>` | Body is the bytes. Header `X-Base: <hash>` is the hash the client last saw, or `X-Base: none` for a new file. If the server's current hash isn't the base: `409` with `{"hash":…}` (null if absent or deleted). Otherwise it writes, logs, and answers `{"rev":…,"hash":…}`. Same bytes as now: `200`, no new rev. |
 | `DELETE /api/v/<vault>/file/<path>` | Header `X-Base` as above. Moves the file to trash and logs a null hash. Answers `{"rev":…,"hash":null}`; `409` as above. |
+| `POST /api/v/<vault>/files` | Batched read. Body is JSON `{"paths":[…]}`, answered `200` with `{"files":[{"path":…,"hash":…,"body":…}]}` — one entry per path asked, in the order asked, `body` the file's bytes in base64 (`hash`/`body` null = absent or deleted; `hash` set with `body` null = logged but missing on disk). The total body bytes in one answer are capped at 4 MiB (4,194,304): the answer stops at a whole file past the cap, so it may be a prefix of what was asked — ask again with the rest. If the first file alone is over the cap the answer's `files` is empty; fetch that one with the single-file `GET`. A non-syncing path or bad JSON: `400`, nothing served. |
+| `POST /api/v/<vault>/writes` | Batched write. Body is JSON `{"ops":[{"path":…,"base":…,"body":…}]}`: `base` is the hash last saw or null for a new file, `body` the bytes in base64 or null for a delete. Answered `200` with `{"rev":M,"results":[…]}` — one result per op, in order: `{"path":…,"status":"ok","rev":…,"hash":…}` or `{"path":…,"status":"conflict","hash":…}` (the server's current hash, null if absent), exactly as the single endpoints decide, same bytes making no new rev. Ops are applied in order under the vault lock, each base checked against what is there then (earlier ops in the same batch included); a conflict does not stop the rest. Every op is validated first: a non-syncing path, missing `body`, or bad base64 is `400` and nothing lands. Clients keep one request to about 4 MiB of file bytes (one larger file goes alone). |
+
+Older servers answer `404` to the two `POST` endpoints; clients then fall back to the single-file ones above, and everything else is unchanged.
+
+`GET changes`, `GET vaults` and both batch answers are gzipped when the client sends `Accept-Encoding: gzip` and the answer is at least 512 bytes (`Content-Encoding: gzip`); otherwise they go out plain. Requests are never compressed.
 
 Anything else under `/` serves the web app (GET/HEAD) from `--web`/`WHORL_WEB` (default `web` beside the data folder).
 

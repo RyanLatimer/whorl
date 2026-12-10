@@ -371,8 +371,10 @@ mod mem {
     pub fn remove_dir(path: impl AsRef<Path>) -> std::io::Result<()> {
         let key = key(path);
         let prefix = format!("{key}/");
+        // Keys under a prefix sit together in sorted order: look there, not everywhere.
         let busy = with(|tree| {
-            tree.files.keys().any(|k| k.starts_with(&prefix)) || tree.dirs.iter().any(|d| d != &key && d.starts_with(&prefix))
+            tree.files.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix))
+                || tree.dirs.range(prefix.clone()..).next().is_some_and(|d| d.starts_with(&prefix))
         });
         if busy {
             return Err(Error::new(ErrorKind::DirectoryNotEmpty, "the folder isn't empty"));
@@ -386,7 +388,15 @@ mod mem {
         let key = key(path);
         let prefix = format!("{key}/");
         let gone: Vec<String> = with(|tree| {
-            let gone: Vec<String> = tree.files.keys().chain(tree.dirs.iter()).filter(|k| *k == &key || k.starts_with(&prefix)).cloned().collect();
+            let mut gone: Vec<String> = vec![];
+            if tree.files.contains_key(&key) {
+                gone.push(key.clone());
+            }
+            gone.extend(tree.files.range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)).map(|(k, _)| k.clone()));
+            if tree.dirs.contains(&key) {
+                gone.push(key.clone());
+            }
+            gone.extend(tree.dirs.range(prefix.clone()..).take_while(|d| d.starts_with(&prefix)).cloned());
             tree.files.retain(|k, _| k != &key && !k.starts_with(&prefix));
             tree.dirs.retain(|d| d != &key && !d.starts_with(&prefix));
             gone
@@ -412,7 +422,7 @@ mod mem {
             }
             // A folder moves with everything in it.
             let prefix = format!("{a}/");
-            let moved: Vec<String> = tree.files.keys().filter(|k| k.starts_with(&prefix)).cloned().collect();
+            let moved: Vec<String> = tree.files.range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)).map(|(k, _)| k.clone()).collect();
             if moved.is_empty() && !tree.dirs.contains(&a) {
                 return false;
             }
@@ -423,7 +433,11 @@ mod mem {
                 crate::web::persist_file(&there, &bytes, at);
                 tree.files.insert(there, (bytes, at));
             }
-            let dirs: Vec<String> = tree.dirs.iter().filter(|d| *d == &a || d.starts_with(&prefix)).cloned().collect();
+            let mut dirs: Vec<String> = vec![];
+            if tree.dirs.contains(&a) {
+                dirs.push(a.clone());
+            }
+            dirs.extend(tree.dirs.range(prefix.clone()..).take_while(|d| d.starts_with(&prefix)).cloned());
             for d in dirs {
                 tree.dirs.remove(&d);
                 let there = format!("{b}{}", &d[a.len()..]);
@@ -447,7 +461,7 @@ mod mem {
             if let Some((bytes, at)) = tree.files.get(&key) {
                 return Some(Metadata { modified: *at, len: bytes.len() as u64, dir: false });
             }
-            if key.is_empty() || tree.dirs.contains(&key) || tree.files.keys().any(|k| k.starts_with(&format!("{key}/"))) {
+            if key.is_empty() || tree.dirs.contains(&key) || tree.files.range(format!("{key}/")..).next().is_some_and(|(k, _)| k.starts_with(&format!("{key}/"))) {
                 return Some(Metadata { modified: SystemTime::UNIX_EPOCH, len: 0, dir: true });
             }
             None
@@ -460,17 +474,25 @@ mod mem {
         let prefix = if key.is_empty() { String::new() } else { format!("{key}/") };
         let mut names: BTreeMap<String, bool> = BTreeMap::new();
         with(|tree| {
-            for k in tree.files.keys().chain(tree.dirs.iter()) {
-                let Some(rest) = k.strip_prefix(&prefix) else { continue };
+            // Only keys under this prefix, which sit together in sorted order.
+            let add = |k: &str, is_dir_key: bool, names: &mut BTreeMap<String, bool>| {
+                let Some(rest) = k.strip_prefix(&prefix) else { return };
                 if rest.is_empty() {
-                    continue;
+                    return;
                 }
                 let (name, dir) = match rest.split_once('/') {
                     Some((name, _)) => (name, true),
-                    None => (rest, tree.dirs.contains(k.as_str())),
+                    None => (rest, is_dir_key),
                 };
                 let slot = names.entry(name.to_owned()).or_default();
                 *slot |= dir;
+            };
+            for k in tree.files.range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)).map(|(k, _)| k.as_str()) {
+                let dir = tree.dirs.contains(k);
+                add(k, dir, &mut names);
+            }
+            for k in tree.dirs.range(prefix.clone()..).take_while(|d| d.starts_with(&prefix)).map(String::as_str) {
+                add(k, true, &mut names);
             }
         });
         if names.is_empty() && !key.is_empty() && metadata(path).is_err() {

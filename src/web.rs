@@ -21,11 +21,11 @@ pub fn init() -> crate::app::App {
 use crate::app::App;
 
 /// Runs the app in the browser. The kept vault is restored first, so edits that
-/// never reached the server are still here. Then, if this vault is known (a token
-/// in prefs, and its server and name kept from the last visit), its lock file is
-/// fetched — unless the lock here is one the server hasn't seen (it differs from
-/// the base hash): a sealed vault must open locked, not as an empty plain one
-/// while its pages are still on the server.
+/// never reached the server are still here, and the app opens on it at once —
+/// sync then runs in the background. The one wait: a known vault (a token in
+/// prefs, and its server and name kept from the last visit) with no lock file
+/// here at all fetches the server's first, so a sealed vault doesn't open as
+/// an empty plain one while its pages are still on the server.
 #[cfg(target_arch = "wasm32")]
 pub fn run() {
     wasm_bindgen_futures::spawn_local(async move {
@@ -36,10 +36,7 @@ pub fn run() {
         let token: String = rune::prefs::Prefs::open("whorl").get("sync_token").unwrap_or_default();
         if state.configured() && !token.trim().is_empty() {
             let lock_path = folder.join(crate::seal::LOCK_FILE);
-            let local = crate::vfs::read(&lock_path).ok();
-            let base_hash = state.base.get(crate::seal::LOCK_FILE).map(String::as_str);
-            let keep_local = local.as_deref().map(crate::sync::hash).as_deref() != base_hash && local.is_some();
-            if !keep_local {
+            if crate::vfs::read(&lock_path).is_err() {
                 let url = crate::sync::url_for(&state, "file/.whorl-lock");
                 if let Ok((200, bytes)) = crate::sync::http("GET", &url, &token, None, None).await {
                     let _ = crate::vfs::write(&lock_path, bytes);
@@ -174,13 +171,21 @@ fn pump() {
     PUMPING.with(|pumping| *pumping.borrow_mut() = true);
     wasm_bindgen_futures::spawn_local(async {
         loop {
-            let next = QUEUE.with(|queue| queue.borrow_mut().pop_front());
-            let Some((path, record)) = next else { break };
+            // One transaction for everything queued: a burst of writes (a
+            // save, a sync) is one IndexedDB round trip, not one per file.
+            let batch: Vec<(String, Option<Record>)> = QUEUE.with(|queue| {
+                let mut queue = queue.borrow_mut();
+                let n = queue.len().min(64);
+                queue.drain(..n).collect()
+            });
+            if batch.is_empty() {
+                break;
+            }
             let Some(db) = database().await else {
                 QUEUE.with(|queue| queue.borrow_mut().clear());
                 break;
             };
-            apply(&db, &path, record).await;
+            apply_batch(&db, &batch).await;
         }
         PUMPING.with(|pumping| *pumping.borrow_mut() = false);
     });
@@ -240,28 +245,50 @@ async fn await_request(request: &web_sys::IdbRequest) -> Option<wasm_bindgen::Js
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn apply(db: &web_sys::IdbDatabase, path: &str, record: Option<Record>) {
+async fn apply_batch(db: &web_sys::IdbDatabase, batch: &[(String, Option<Record>)]) {
     let Ok(tx) = db.transaction_with_str_and_mode("files", web_sys::IdbTransactionMode::Readwrite) else { return };
     let Ok(store) = tx.object_store("files") else { return };
-    let request = match record {
-        None => store.delete(&wasm_bindgen::JsValue::from_str(path)),
-        Some(record) => {
-            let value = js_sys::Object::new();
-            let set = |key: &str, item: wasm_bindgen::JsValue| {
-                let _ = js_sys::Reflect::set(&value, &wasm_bindgen::JsValue::from_str(key), &item);
-            };
-            let span = record.modified.duration_since(std::time::SystemTime::UNIX_EPOCH).unwrap_or_default();
-            set("path", wasm_bindgen::JsValue::from_str(path));
-            set("dir", wasm_bindgen::JsValue::from_bool(record.dir));
-            set("t", wasm_bindgen::JsValue::from_f64(span.as_secs() as f64));
-            set("n", wasm_bindgen::JsValue::from_f64(span.subsec_nanos() as f64));
-            set("bytes", wasm_bindgen::JsValue::from(js_sys::Uint8Array::from(record.bytes.as_slice())));
-            store.put(&value.into())
+    for (path, record) in batch {
+        match record {
+            None => {
+                let _ = store.delete(&wasm_bindgen::JsValue::from_str(path));
+            }
+            Some(record) => {
+                let value = js_sys::Object::new();
+                let set = |key: &str, item: wasm_bindgen::JsValue| {
+                    let _ = js_sys::Reflect::set(&value, &wasm_bindgen::JsValue::from_str(key), &item);
+                };
+                let span = record.modified.duration_since(std::time::SystemTime::UNIX_EPOCH).unwrap_or_default();
+                set("path", wasm_bindgen::JsValue::from_str(path));
+                set("dir", wasm_bindgen::JsValue::from_bool(record.dir));
+                set("t", wasm_bindgen::JsValue::from_f64(span.as_secs() as f64));
+                set("n", wasm_bindgen::JsValue::from_f64(span.subsec_nanos() as f64));
+                set("bytes", wasm_bindgen::JsValue::from(js_sys::Uint8Array::from(record.bytes.as_slice())));
+                let _ = store.put(&value.into());
+            }
         }
-    };
-    if let Ok(request) = request {
-        await_request(&request).await;
     }
+    // Wait for the transaction, not each request, to finish.
+    await_transaction(&tx).await;
+}
+
+/// Resolves when an IndexedDB transaction completes (or errors).
+#[cfg(target_arch = "wasm32")]
+async fn await_transaction(tx: &web_sys::IdbTransaction) {
+    use wasm_bindgen::JsCast;
+    let promise = js_sys::Promise::new(&mut |resolve, reject| {
+        let done = wasm_bindgen::closure::Closure::once(move || {
+            let _ = resolve.call1(&wasm_bindgen::JsValue::NULL, &wasm_bindgen::JsValue::NULL);
+        });
+        tx.set_oncomplete(Some(done.as_ref().unchecked_ref::<js_sys::Function>()));
+        done.forget();
+        let failed = wasm_bindgen::closure::Closure::once(move || {
+            let _ = reject.call1(&wasm_bindgen::JsValue::NULL, &wasm_bindgen::JsValue::from_str("an IndexedDB transaction failed"));
+        });
+        tx.set_onerror(Some(failed.as_ref().unchecked_ref::<js_sys::Function>()));
+        failed.forget();
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
 
 /// Restores the kept vault into memory. Nothing is written yet at startup, so

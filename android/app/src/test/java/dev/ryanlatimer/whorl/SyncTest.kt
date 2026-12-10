@@ -275,4 +275,49 @@ class SyncTest {
         assertEquals("2026-12-09.whorl", vaultPathOf(PageRef.Day(java.time.LocalDate.of(2026, 12, 9))))
         assertEquals("Notes/Bread.whorl", vaultPathOf(PageRef.Note("Bread.whorl")))
     }
+    @Test
+    fun writeBatchesChunkByBytes() {
+        // Greedy to the limit; a delete (0) rides along; one huge op goes alone.
+        assertEquals(
+            listOf(listOf(0, 1), listOf(2, 3), listOf(4), listOf(5)),
+            SyncLogic.writeChunks(listOf(6, 6, 6, 0, 100, 1), limit = 12),
+        )
+        assertEquals(emptyList<List<Int>>(), SyncLogic.writeChunks(emptyList()))
+        assertEquals(listOf(listOf(0)), SyncLogic.writeChunks(listOf(5)))
+    }
+
+    @Test
+    fun etagsNameTheRev() {
+        assertEquals("\"rev-42\"", SyncLogic.etagOf(42))
+        assertEquals(42L, SyncLogic.revOfEtag("\"rev-42\""))
+        assertEquals(0L, SyncLogic.revOfEtag("\"rev-0\""))
+        assertEquals(null, SyncLogic.revOfEtag("rev-\""))
+        assertEquals(null, SyncLogic.revOfEtag(null))
+        assertEquals(null, SyncLogic.revOfEtag(""))
+        // The 304 case: polling at the rev the ETag names (SYNC.md).
+        assertTrue(SyncLogic.pollNotModified(42, SyncLogic.etagOf(42)))
+        assertFalse(SyncLogic.pollNotModified(41, SyncLogic.etagOf(42)))
+        assertFalse(SyncLogic.pollNotModified(42, null))
+    }
+
+    @Test
+    fun batchBodiesAreBase64() {
+        val bytes = byteArrayOf(0, 1, 2, 127, -128, -1, 65, 66)
+        assertEquals(bytes.toList(), SyncLogic.decodeBase64(SyncLogic.encodeBase64(bytes)).toList())
+        assertEquals("", SyncLogic.encodeBase64(ByteArray(0)))
+        assertEquals(ByteArray(0).toList(), SyncLogic.decodeBase64("").toList())
+    }
+
+    @Test
+    fun gzipAnswersComeBackPlain() {
+        val plain = "# Bread\n\nFlour and water.\n".repeat(40).toByteArray()
+        val compressed = java.io.ByteArrayOutputStream().also { out ->
+            java.util.zip.GZIPOutputStream(out).use { it.write(plain) }
+        }.toByteArray()
+        assertTrue(compressed.size < plain.size)
+        assertEquals(plain.toList(), SyncLogic.gunzipIfGzip(compressed, "gzip").toList())
+        assertEquals(plain.toList(), SyncLogic.gunzipIfGzip(compressed, "br, gzip").toList())
+        assertEquals(compressed.toList(), SyncLogic.gunzipIfGzip(compressed, "identity").toList())
+        assertEquals(compressed.toList(), SyncLogic.gunzipIfGzip(compressed, null).toList())
+    }
 }
