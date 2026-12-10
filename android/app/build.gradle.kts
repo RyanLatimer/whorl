@@ -12,8 +12,8 @@ android {
         applicationId = "dev.ryanlatimer.whorl"
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.8.0"
+        versionCode = 5
+        versionName = "0.9.0"
     }
 
     buildTypes {
