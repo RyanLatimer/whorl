@@ -1545,27 +1545,34 @@ fn settings(s: &App, t: &Theme, w: f32, h: f32) -> El {
         setting("Update automatically", None, off(switch("auto-update", "Update automatically", update::ON.load(std::sync::atomic::Ordering::Relaxed), t, |s, tx| s.run(Command::Updates, tx)), can), t),
     ]);
 
-    let sync_field = |key: &'static str, edit: &TextEdit, label: &'static str, hint: &'static str, access: fn(&mut App) -> &mut TextEdit, secure: bool| {
+    // A sync field is a setting like the others: its name on the left, a word under it, and the
+    // boxed field on the right.
+    let sync_field = |key: &'static str, edit: &TextEdit, label: &'static str, note: &'static str, hint: &'static str, access: fn(&mut App) -> &mut TextEdit, secure: bool| {
         let input = text_input(edit, theme::LABEL).key(key).label(label).single_line().grow(1.0).min_w(0.0).color(t.ink).caret_color(t.ink).caret_style(caret())
             .selection_color(t.selection).placeholder(hint, t.muted).no_focus_ring().on_edit(access);
         let input = if secure { input.secure() } else { input };
-        col().w_full().gap(6.0).child(text(label).font(theme::GROUP).color(t.muted)).child(
-            row().w_full().h(36.0).px(10.0).items_center().radius(4.0).border(1.0, t.line).child(input),
-        )
+        let boxed = row().w(252.0).h(36.0).px(10.0).items_center().radius(4.0).border(1.0, t.line).child(input);
+        setting(label, Some(note.into()), boxed, t)
     };
     let sync_note = match &s.sync_status {
         SyncStatus::NotSet => "Not set up".to_owned(),
         SyncStatus::Syncing => "Syncing…".into(),
         SyncStatus::Synced(Some(at)) => format!("Last synced {}", sync_when(*at)),
         SyncStatus::Synced(None) => "Not synced yet".into(),
-        SyncStatus::Offline => "Offline — will try again".into(),
+        SyncStatus::Offline => "Offline".into(),
         SyncStatus::Failed(e) => e.clone(),
     };
+    // The status is said in full beside its button, so a long word wraps rather than runs off.
+    let status_words = col().grow(1.0).min_w(0.0).gap(2.0)
+        .child(text("Status").font(theme::LABEL).color(t.ink))
+        .child(text(sync_note).font(theme::SMALL).color(t.muted).wrap());
+    let status = row().w_full().min_h(44.0).py(6.0).gap(16.0).items_center().child(status_words)
+        .child(off(button("sync-now", "Sync now", t, |s, tx| s.sync_now(tx)), s.sync_status != SyncStatus::Syncing));
     let sync = group("Sync", vec![
-        sync_field(SYNC_SERVER, &s.sync_server, "Server", "https://…:8080", App::sync_server_field, false),
-        sync_field(SYNC_TOKEN, &s.sync_token, "Token", "Token from the server", App::sync_token_field, true),
-        sync_field(SYNC_VAULT, &s.sync_vault, "Vault on server", "Folder name", App::sync_vault_field, false),
-        setting("Status", Some(sync_note), off(button("sync-now", "Sync now", t, |s, tx| s.sync_now(tx)), s.sync_status != SyncStatus::Syncing), t),
+        sync_field(SYNC_SERVER, &s.sync_server, "Server", "Your server’s address", "https://whorl.example.com", App::sync_server_field, false),
+        sync_field(SYNC_TOKEN, &s.sync_token, "Token", "From your server", "Paste the token from your server", App::sync_token_field, true),
+        sync_field(SYNC_VAULT, &s.sync_vault, "Vault on server", "Same on every device", "Journal", App::sync_vault_field, false),
+        status,
     ]);
 
     let line = || el().a11y_hidden().w_full().h(1.0).my(12.0).fill(t.line);
@@ -1582,7 +1589,7 @@ fn settings(s: &App, t: &Theme, w: f32, h: f32) -> El {
 /// The lock screen: the vault's name, and where its passphrase goes. Nothing else of it is shown.
 fn lock_screen(s: &App, t: &Theme, w: f32, h: f32) -> El {
     let wrong = s.unlock_wrong;
-    let said = if wrong { "Wrong passphrase".to_owned() } else { s.locked_why.unwrap_or_default().to_owned() };
+    let said = if wrong { "Wrong passphrase.".to_owned() } else { s.locked_why.unwrap_or_default().to_owned() };
     let field = row().w_full().h(40.0).px(12.0).items_center().radius(4.0).border(1.0, if wrong { t.ink } else { t.line }).child(
         text_input(&s.unlock, theme::TITLE).key(UNLOCK).label("Passphrase").single_line().secure().grow(1.0).min_w(0.0).color(t.ink).caret_color(t.ink).caret_style(caret())
             .selection_color(t.selection).placeholder("Passphrase", t.muted).no_focus_ring().on_edit(|s: &mut App| &mut s.unlock)

@@ -903,6 +903,11 @@ fn an_unusable_vault_name_in_settings_leaves_the_saved_sync_place_alone() {
     w.settle();
     w.rt.update(|s, tx| s.sync_now(tx));
     w.settle();
-    assert!(matches!(w.rt.state.sync_status, whorl::app::SyncStatus::Failed(_)), "{:?}", w.rt.state.sync_status);
+    assert_eq!(
+        w.rt.state.sync_status,
+        whorl::app::SyncStatus::Failed("Vault names can hold letters, numbers, spaces, - and _.".into()),
+        "{:?}",
+        w.rt.state.sync_status
+    );
     assert_eq!(read(&w.folder.join(".whorl-sync")), saved, "rev and base survive a typo");
 }

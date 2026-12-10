@@ -334,7 +334,7 @@ class SyncController(private val context: Context, val vault: Vault) {
                 return@withContext emptySet<String>()
             }
             if (!SyncLogic.cleartextAllowed(config.url)) {
-                showStatus("Use https for this server; http is only for localhost.")
+                showStatus("Use https here — http is only for a server on this device.")
                 return@withContext emptySet<String>()
             }
             syncing = true
@@ -351,17 +351,17 @@ class SyncController(private val context: Context, val vault: Vault) {
                     if (!again) break
                 }
                 if (again) {
-                    showStatus("Couldn't finish. Sync again.")
+                    showStatus("The server changed while syncing — sync again in a moment.")
                 } else {
-                    val time = java.time.LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm"))
-                    showStatus("Synced at $time")
+                    val time = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
+                    showStatus("Last synced $time")
                 }
             } catch (e: SyncFailure) {
-                showStatus(e.message ?: "Sync failed")
+                showStatus(e.message ?: "Sync didn’t finish. Try again in a moment.")
             } catch (e: IOException) {
-                showStatus("Couldn't reach the server")
+                showStatus("Offline")
             } catch (e: Exception) {
-                showStatus("Sync failed")
+                showStatus("Sync didn’t finish. Try again in a moment.")
             } finally {
                 syncing = false
             }
@@ -373,7 +373,7 @@ class SyncController(private val context: Context, val vault: Vault) {
     private fun syncRound(config: SyncConfig, editedPath: String?, changed: MutableSet<String>): Boolean {
         // The settings are saved as they are typed: a sync begun under one
         // config must not carry on under another (a vault switched mid-sync).
-        if (config() != config) throw SyncFailure("Sync settings changed")
+        if (config() != config) throw SyncFailure("The sync settings changed mid-sync — sync again.")
         val vaultName = config.vaultName
         var rev = revOf(vaultName)
         val base = baseOf(vaultName)
@@ -474,7 +474,7 @@ class SyncController(private val context: Context, val vault: Vault) {
         val (code, body, _) = request(config, "GET", url)
         if (code != 200) throw failure(code)
         val json = runCatching { JSONObject(body.toString(Charsets.UTF_8)) }
-            .getOrElse { throw SyncFailure("The server sent something unreadable") }
+            .getOrElse { throw SyncFailure("The server sent something Whorl couldn’t read. Sync again.") }
         val files = mutableListOf<ServerChange>()
         val array = json.optJSONArray("files")
         if (array != null) {
@@ -495,14 +495,14 @@ class SyncController(private val context: Context, val vault: Vault) {
         val (code, body, headers) = request(config, "GET", url)
         // Listed in the changes but not there: fail this sync rather than
         // take the absence as a deletion of the only copy.
-        if (code == 404) throw SyncFailure("$path is on the server's list but isn't there")
+        if (code == 404) throw SyncFailure("The server listed a page but didn’t send it. Sync again.")
         if (code != 200) throw failure(code)
         val headerHash = headers["x-hash"]
         if (headerHash != null && headerHash != expectedHash) {
-            throw SyncFailure("The server sent different bytes than it described")
+            throw SyncFailure("Something arrived damaged from the server. Sync again.")
         }
         if (SyncLogic.sha256Hex(body) != expectedHash) {
-            throw SyncFailure("The server sent different bytes than it described")
+            throw SyncFailure("Something arrived damaged from the server. Sync again.")
         }
         return body
     }
@@ -510,11 +510,11 @@ class SyncController(private val context: Context, val vault: Vault) {
     private fun applyServer(config: SyncConfig, path: String, hash: String?) {
         val file = File(vault.root, path)
         if (hash == null) {
-            if (file.exists() && !file.delete()) throw SyncFailure("Couldn't delete $path")
+            if (file.exists() && !file.delete()) throw SyncFailure("Whorl couldn’t delete a page that’s gone from the server.")
             return
         }
         val bytes = download(config, path, hash)
-            ?: throw SyncFailure("$path is on the server's list but isn't there")
+            ?: throw SyncFailure("The server listed a page but didn’t send it. Sync again.")
         writeAtomic(file, bytes)
     }
 
@@ -549,9 +549,9 @@ class SyncController(private val context: Context, val vault: Vault) {
             "/file/${SyncLogic.encodePath(path)}"
 
     private fun failure(code: Int): SyncFailure = when (code) {
-        401 -> SyncFailure("The server refused the token (401)")
-        404 -> SyncFailure("The server couldn't find that (404)")
-        else -> SyncFailure("The server answered $code")
+        401 -> SyncFailure("The server doesn’t recognise this token — check it and sync again.")
+        404 -> SyncFailure("The server couldn’t find that — check the server and vault name, then sync again.")
+        else -> SyncFailure("The server couldn’t finish that. Try again in a moment.")
     }
 
     /**

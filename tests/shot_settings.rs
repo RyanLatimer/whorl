@@ -16,6 +16,22 @@ fn settings() {
     }
 }
 
+/// The Sync section scrolled into view, filled in, with a failed sync said plainly.
+#[test]
+#[ignore]
+fn sync() {
+    let mut s = shot::Shot::new("settings-sync", &[("TODAY.whorl", "Walked to work.\n")], false);
+    s.click("settings-open");
+    s.rt.update(|s, _| {
+        s.sync_server = rune::TextEdit::new("https://whorl.example.com");
+        s.sync_token = rune::TextEdit::new("a-token-from-the-server");
+        s.sync_vault = rune::TextEdit::new("Journal");
+        s.sync_status = whorl::app::SyncStatus::Failed("The server doesn’t recognise this token — check it and sync again.".into());
+    });
+    s.rt.update(|_, tx| tx.scroll_to_instant("settings-scroll", 0.0, 300.0));
+    s.save("settings-sync");
+}
+
 #[test]
 #[ignore]
 fn sorting() {

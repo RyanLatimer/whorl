@@ -209,7 +209,7 @@ fun DrawerSheet(
                     IconRow(colors, "Statistics", Icons.Outlined.BarChart, onStats)
                     IconRow(colors, "Settings", Icons.Outlined.Settings, onSettings)
                     if (onLockVault != null && state.vault.isSealedVault()) {
-                        IconRow(colors, "Lock vault", Icons.Outlined.Lock, onLockVault)
+                        IconRow(colors, "Lock", Icons.Outlined.Lock, onLockVault)
                     }
                 }
             }

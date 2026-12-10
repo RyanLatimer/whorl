@@ -40,7 +40,7 @@ Sync runs through one small server you host yourself, on a machine that stays on
 
 5. On each device, use your `https://…` URL, that device's token, and the **same vault name** everywhere (e.g. `Journal`):
    - Desktop: Settings (Ctrl+,) → Sync → Server, Token, Vault on server → **Sync now**.
-   - Android: Settings → Sync → Server, Token, Vault → **Sync now**.
+   - Android: Settings → Sync → Server, Token, Vault on server → **Sync now**.
    - Browser: open your URL.
 
 If the same page changed on two devices before the first sync, both versions are kept: the local one becomes a `(conflict …)` note in `Notes`.

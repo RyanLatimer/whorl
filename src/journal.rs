@@ -453,7 +453,7 @@ impl Journal {
     /// changed if it can't be done.
     pub fn encrypt(&mut self, passphrase: &str) -> Result<(), String> {
         if self.is_encrypted() {
-            return Err("Already encrypted".into());
+            return Err("Already encrypted.".into());
         }
         let (lock, key) = Lock::new(passphrase);
         self.convert(Some((lock, key)))

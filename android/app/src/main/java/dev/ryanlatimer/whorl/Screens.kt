@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -369,13 +370,13 @@ fun SettingsScreen(
                 var tokenField by remember { mutableStateOf(TextFieldValue(syncConfig.token)) }
                 var vaultField by remember { mutableStateOf(TextFieldValue(syncConfig.vaultName)) }
                 fun saveSync() = onSyncConfig(urlField.text, tokenField.text, vaultField.text)
-                SyncField(colors, "Server", urlField) { urlField = it; saveSync() }
+                SyncField(colors, "Server", urlField, placeholder = "https://whorl.example.com") { urlField = it; saveSync() }
                 Spacer(Modifier.height(10.dp))
-                SyncField(colors, "Token", tokenField, PasswordVisualTransformation()) {
+                SyncField(colors, "Token", tokenField, PasswordVisualTransformation(), placeholder = "Paste the token from your server") {
                     tokenField = it; saveSync()
                 }
                 Spacer(Modifier.height(10.dp))
-                SyncField(colors, "Vault", vaultField) { vaultField = it; saveSync() }
+                SyncField(colors, "Vault on server", vaultField, placeholder = "Journal") { vaultField = it; saveSync() }
                 Text(
                     syncStatus,
                     fontFamily = Geist, fontSize = 13.sp, color = colors.muted,
@@ -396,7 +397,7 @@ fun SettingsScreen(
                     )
                 }
                 Text(
-                    "One self-hosted server for every device. Plain http is allowed only to localhost.",
+                    "One server for every device, with a token for each one. Use https unless your server is on this device.",
                     fontFamily = Geist, fontSize = 14.sp, lineHeight = 21.sp, color = colors.muted,
                     modifier = Modifier.padding(top = 10.dp),
                 )
@@ -424,14 +425,14 @@ fun SettingsScreen(
                             .clickable { onLockVault() },
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text("Lock vault", fontFamily = Geist, fontSize = 14.sp, color = colors.ink)
+                        Text("Lock", fontFamily = Geist, fontSize = 14.sp, color = colors.ink)
                     }
                 }
                 Text(
                     if (vault.isSealedVault()) {
-                        "Pages sealed with a passphrase, readable only by Whorl. A day runs until 4am, so a late night still counts."
+                        "Pages are encrypted. File and folder names aren’t. A day runs until 4am, so a late night still counts."
                     } else {
-                        "Plain .whorl Markdown files, readable by the desktop app. A day runs until 4am, so a late night still counts."
+                        "Pages are plain text, readable by the desktop app. A day runs until 4am, so a late night still counts."
                     },
                     fontFamily = Geist, fontSize = 14.sp, lineHeight = 21.sp, color = colors.muted,
                     modifier = Modifier.padding(top = 10.dp),
@@ -467,6 +468,7 @@ private fun SyncField(
     label: String,
     value: TextFieldValue,
     visualTransformation: VisualTransformation = VisualTransformation.None,
+    placeholder: String = "",
     onValueChange: (TextFieldValue) -> Unit,
 ) {
     Column {
@@ -476,6 +478,18 @@ private fun SyncField(
             onValueChange = onValueChange,
             singleLine = true,
             visualTransformation = visualTransformation,
+            decorationBox = { inner ->
+                Box {
+                    if (value.text.isEmpty() && placeholder.isNotEmpty()) {
+                        Text(
+                            placeholder,
+                            fontFamily = Geist, fontSize = 14.sp, color = colors.muted,
+                            maxLines = 1,
+                        )
+                    }
+                    inner()
+                }
+            },
             textStyle = androidx.compose.ui.text.TextStyle(
                 fontFamily = GeistMono, fontSize = 13.sp, color = colors.ink,
             ),
@@ -523,12 +537,12 @@ fun LockScreen(
             // Deriving the key takes a moment: never on the main thread.
             val opened = withContext(Dispatchers.IO) { vault.unlock(entered) }
             busy = false
-            if (opened) onUnlocked() else error = "That passphrase doesn’t open this vault."
+            if (opened) onUnlocked() else error = "Wrong passphrase."
         }
     }
 
     Column(
-        Modifier.fillMaxSize().background(colors.page).statusBarsPadding()
+        Modifier.fillMaxSize().background(colors.page).statusBarsPadding().imePadding()
             .padding(horizontal = Metrics.gutter),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
@@ -537,11 +551,11 @@ fun LockScreen(
         Spacer(Modifier.height(16.dp))
         Text("Whorl", fontFamily = GeistPixel, fontSize = 40.sp, color = colors.ink)
         Spacer(Modifier.height(10.dp))
-        SectionLabel(colors, "Sealed vault")
+        SectionLabel(colors, "Encrypted vault")
         Spacer(Modifier.height(10.dp))
         if (vault.lockDamaged) {
             Text(
-                "This vault’s lock file can’t be read, so its pages stay sealed.",
+                "This vault’s lock file can’t be read, so its pages stay encrypted.",
                 fontFamily = Geist, fontSize = 14.sp, lineHeight = 21.sp, color = colors.muted,
             )
         } else {
@@ -552,6 +566,18 @@ fun LockScreen(
                 visualTransformation = PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions(onDone = { submit() }),
+                decorationBox = { inner ->
+                    Box {
+                        if (passphrase.text.isEmpty()) {
+                            Text(
+                                "Passphrase",
+                                fontFamily = Geist, fontSize = 15.sp, color = colors.muted,
+                                maxLines = 1,
+                            )
+                        }
+                        inner()
+                    }
+                },
                 textStyle = androidx.compose.ui.text.TextStyle(
                     fontFamily = GeistMono, fontSize = 15.sp, color = colors.ink,
                 ),

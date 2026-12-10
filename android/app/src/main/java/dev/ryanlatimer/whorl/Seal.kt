@@ -38,7 +38,7 @@ object Seal {
 
         /** `text` as a sealed page. */
         fun seal(text: String): ByteArray = synchronized(this) {
-            check(!wiped) { "The key was wiped" }
+            check(!wiped) { "The vault is locked" }
             sealBytes(bytes, PAGE_HEADER, text.toByteArray(Charsets.UTF_8))
         }
 

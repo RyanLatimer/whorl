@@ -102,6 +102,35 @@ pub enum SyncStatus {
     Failed(String),
 }
 
+/// What a failed sync says in the settings: one plain sentence, whatever the
+/// detailed error underneath it was (those stay for logs and tests).
+fn sync_message(err: &str) -> String {
+    let has = |needle: &str| err.contains(needle);
+    if has("token") {
+        "The server doesn’t recognise this token — check it and sync again.".into()
+    } else if has("different from its hash") || has("different bytes") {
+        "Something arrived damaged from the server. Sync again.".into()
+    } else if has("on the server's list") || has("on the server’s list") {
+        "The server listed a page but didn’t send it. Sync again.".into()
+    } else if has("couldn't write") || has("couldn’t write") {
+        "Whorl couldn’t save a page that came from the server.".into()
+    } else if has("couldn't delete") || has("couldn’t delete") {
+        "Whorl couldn’t delete a page that’s gone from the server.".into()
+    } else if has("conflict copy") {
+        "Whorl couldn’t keep a copy of a page that changed in two places.".into()
+    } else if has("didn't read") || has("didn’t read") {
+        "The server sent something Whorl couldn’t read. Sync again.".into()
+    } else if has("doesn't have that vault") || has("doesn’t have that vault") {
+        "The server couldn’t find that — check the server and vault name, then sync again.".into()
+    } else if has("answered") {
+        "The server couldn’t finish that. Try again in a moment.".into()
+    } else if sync::Outcome::offline(err) {
+        "Offline".into()
+    } else {
+        "Sync didn’t finish. Try again in a moment.".into()
+    }
+}
+
 /// What's known about a newer version, for the settings to say.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Updates {
@@ -2196,7 +2225,7 @@ impl App {
     /// Syncs now, with what's in the settings fields.
     pub fn sync_now(&mut self, tx: &mut Tx) {
         if !self.apply_sync_fields() {
-            self.sync_status = SyncStatus::Failed("That vault name isn’t allowed on a server".into());
+            self.sync_status = SyncStatus::Failed("Vault names can hold letters, numbers, spaces, - and _.".into());
             self.sync_at = None;
             return;
         }
@@ -2214,7 +2243,7 @@ impl App {
             return;
         }
         if !self.sync_state.server.trim().is_empty() && !sync::vault_name_ok(&self.sync_state.vault) {
-            self.sync_status = SyncStatus::Failed("That vault name isn’t allowed on a server".into());
+            self.sync_status = SyncStatus::Failed("Vault names can hold letters, numbers, spaces, - and _.".into());
             return;
         }
         if !self.sync_configured() {
@@ -2249,15 +2278,14 @@ impl App {
                 self.sync_status = if complete {
                     SyncStatus::Synced(self.sync_state.last)
                 } else {
-                    SyncStatus::Failed("Changed on the server — syncing again soon".into())
+                    SyncStatus::Failed("The server changed while syncing, so Whorl is syncing again.".into())
                 };
                 self.outside(tx);
                 if conflicts > 0 && self.toast.is_none() && !self.settings {
-                    let what = if conflicts == 1 { "1 conflict" } else { "conflicts" };
                     self.say(if conflicts == 1 {
-                        format!("Synced. {what} kept in Notes.")
+                        "Synced. One page changed in two places, so the other version is kept in Notes.".into()
                     } else {
-                        format!("Synced. {conflicts} {what} kept in Notes.")
+                        format!("Synced. {conflicts} pages changed in two places, so the other versions are kept in Notes.")
                     });
                 }
                 if !complete {
@@ -2265,7 +2293,7 @@ impl App {
                 }
             }
             Err(e) => {
-                self.sync_status = if sync::Outcome::offline(&e) { SyncStatus::Offline } else { SyncStatus::Failed(e) };
+                self.sync_status = if sync::Outcome::offline(&e) { SyncStatus::Offline } else { SyncStatus::Failed(sync_message(&e)) };
             }
         }
     }
@@ -2499,7 +2527,7 @@ impl App {
     /// Opens the dialog to choose a passphrase and encrypt a plain vault.
     pub fn open_encrypt(&mut self, tx: &mut Tx) {
         if self.journal.is_encrypted() {
-            return self.say("Already encrypted".into());
+            return self.say("Already encrypted.".into());
         }
         self.palette = None;
         self.menu = None;
@@ -2562,7 +2590,7 @@ impl App {
     /// Opens the dialog that asks before the encryption is taken off.
     pub fn open_decrypt(&mut self, tx: &mut Tx) {
         if !self.journal.is_encrypted() {
-            return self.say("Not encrypted".into());
+            return self.say("Not encrypted.".into());
         }
         self.palette = None;
         self.menu = None;
@@ -3505,7 +3533,7 @@ impl App {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = (path, tx);
-            return self.say("This vault is on your server.".into());
+            return self.say("In the browser, your vault lives on your server, so there’s no folder to show.".into());
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -3611,7 +3639,7 @@ impl App {
             Command::MakeNote => self.make_note(tx),
             Command::Lock => {
                 if !self.journal.is_encrypted() {
-                    return self.say("Not encrypted".into());
+                    return self.say("Not encrypted.".into());
                 }
                 self.lock(None, tx);
                 return;
@@ -3635,7 +3663,7 @@ impl App {
             Command::Folder => {
                 // No local folders to choose between in a browser.
                 #[cfg(target_arch = "wasm32")]
-                return self.say("This vault is on your server: its name is in the sync settings.".into());
+                return self.say("In the browser, your vault lives on your server, so there’s no folder to choose.".into());
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     let mut options = rune::FileDialogOptions::new();
