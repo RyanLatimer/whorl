@@ -1,49 +1,27 @@
 # Whorl for Android
 
-A mobile Whorl, built for a Pixel 9 Pro first. Native Kotlin + Jetpack Compose,
-in the same black-and-white aesthetic as the desktop: Geist and Geist Pixel,
-the dot field behind the day's name, hairline boxes, and the brightest line on
-the page marking where you are. Desktop side-by-side columns become nested
-thoughts under a rail here — the writing moves down to make room instead of
-aside, because a phone has no aside.
-
-Screenshots are in [screenshots/](screenshots/), taken on a Pixel 9 Pro
-emulator (1280×2856 @ 480dpi).
+The Android app: same vault, same look as desktop, with thoughts nested under a rail instead of in columns. Built for a Pixel 9 Pro first. Screenshots are in [screenshots/](screenshots/).
 
 ## The vault
 
-The same files, in the same format ([../FORMAT.md](../FORMAT.md)): plain
-`.whorl` Markdown in `Android/data/dev.ryanlatimer.whorl/files/Journal` —
-one file per day (a day runs until 4am), notes in `Notes/`. Copy that folder
-to a desktop vault, or a desktop vault into it, and the days read the same.
-On a first launch with an empty app folder it seeds a few days and notes so
-the statistics and drawer have something to show.
+The same files, in the same format ([../FORMAT.md](../FORMAT.md)): plain `.whorl` Markdown in `Android/data/dev.ryanlatimer.whorl/files/Journal` — one file per day (a day runs until 4am), notes in `Notes/`. Copy that folder to a desktop vault, or a desktop vault into it, and the days read the same. On a first launch with an empty app folder it seeds a few days and notes so the statistics and drawer have something to show.
+
+## Sync
+
+Settings → Sync takes a server URL, a token and a vault name — set up a server as in "Sync your devices" in [../README.md](../README.md#sync-your-devices). Use the same vault name on every device. The URL must be `https://` (plain `http://` is only allowed to localhost). Sync runs on launch, after writing settles, on return to the app, and every 30 seconds while it's in front; offline, it just tries again next time.
+
+Sealed (encrypted) vaults sync as sealed bytes, but Android can't open them yet.
 
 ## What's here
 
-- Today, yesterday and every day before them, with thoughts branching under
-  the paragraph that set them off. Tap a block to write in it (the caret goes
-  where you tapped), then Thought, Paragraph or Box in the bar over the
-  keyboard; Done puts it down. The way to the thought in hand lights up.
-- Notes, with tickable `[ ]` boxes, `==highlight==`, **bold**, *italic*,
-  strikethrough, code and `[[wikilinks]]` as they read; tap a link to follow it.
-- The drawer: search, notes, then days grouped by month, as in the sidebar,
-  with Statistics and Settings always at its foot. Long-press a note in it
-  to rename it: it opens with its title selected, and saving the new title
-  moves its file and rewrites links to it, as on desktop.
-- Home first: the app opens with nothing open — the day, Today, New note and
-  Search, and the notes last written in, centred where the page would be.
-  The Home row in the drawer brings it back any time.
-- Search over the whole vault (case- and accent-folded), with the words picked
-  out in each result, plus Today, New note, Statistics and Settings.
-- Statistics: words, days written, current and longest streaks, and a year
-  of days as a grid that opens on this week; tap a square to open that day.
-- Settings: system/light/dark theme and text size. Everything autosaves, and
-  saves again the moment you leave the app or the page.
+- Days and notes, with thoughts under the paragraph that set them off. Tap a block to write in it, then Thought, Paragraph or Box.
+- `[ ]` boxes, `==highlight==`, bold, italic, strikethrough, code and `[[wikilinks]]` as they read. Tap a link to follow it.
+- A drawer with search, notes and days by month. Long-press a note to rename it (links to it are rewritten).
+- Home first: the day and recent notes, with nothing open.
+- Search over the whole vault, Statistics (words, streaks, a year grid), and Settings → theme and text size.
+- Everything autosaves, and saves again the moment you leave the app or the page.
 
-Not yet on mobile: encrypted vaults, the map, pins, export/print, version
-history, pictures and tables drawn in place (they stay as written), and
-updating itself. Those remain desktop-only for now.
+Not yet: opening sealed vaults, the map, pins, export/print, version history, pictures and tables drawn in place (they stay as written), and updating itself. Those are desktop-only for now.
 
 ## Build it
 
@@ -53,19 +31,5 @@ Needs the Android SDK (API 36) and JDK 17:
 cd android
 ./gradlew :app:assembleDebug     # app/build/outputs/apk/debug/app-debug.apk
 ./gradlew :app:assembleRelease   # unsigned release APK
-```
-
-Install and run on a device or emulator:
-
-```sh
 adb install app/build/outputs/apk/debug/app-debug.apk
-adb shell am start -n dev.ryanlatimer.whorl/.MainActivity
-```
-
-The Pixel 9 Pro emulator used for the screenshots was made with:
-
-```sh
-avdmanager create avd -n pixel9pro \
-  -k "system-images;android-36;google_apis;x86_64" -d pixel_9_pro
-emulator -avd pixel9pro -no-window -gpu swiftshader_indirect
 ```

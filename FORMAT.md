@@ -1,6 +1,6 @@
 # The .whorl format
 
-Each day is one file named for its date, such as `2026-12-07.whorl`. It's UTF-8 Markdown, so any text editor can open it, unless the vault is encrypted (see the end). A note is the same, in the `Notes` folder. It starts with its title as a `# ` heading, and its file is named after that.
+A day is `YYYY-MM-DD.whorl` at the top of the vault; a note is the same, named after its title, in `Notes/` (or a folder inside it). Both are UTF-8 Markdown, unless the vault is encrypted (see the end). A note starts with its title as a `# ` heading.
 
 ```
 Walked to work the long way today.
@@ -14,11 +14,10 @@ The bakery on the corner has gone.
 ```
 
 - A paragraph is part of the entry.
-- A list with `* ` is a bullet list in the writing itself, and a list with `- ` is thoughts.
+- A list with `* ` is a bullet list in the writing itself; a list with `- ` is thoughts.
 - A `* ` or `1. ` list with no blank line above it belongs to the paragraph before it.
-- The `- ` list under a paragraph is the thoughts it set off.
-- The `- ` list nested under a thought is what that thought led to, as deep as you like.
-- A thought can have more paragraphs. They're indented under it.
+- The `- ` list under a paragraph is the thoughts it set off. Nested under a thought, it's what that thought led to, as deep as you like.
+- A thought can have more paragraphs, indented under it.
 - `[ ]` or `[x]` at the start of a list item, or of a thought's first line, is a checkbox. Anything else in brackets is text.
 - A line that's only `![alt](path)` is a picture, not text: it's written back as it is, without escaping.
 
@@ -26,30 +25,28 @@ Blocks can hold `**bold**`, `*italic*`, `~~strikethrough~~`, `<u>underline</u>`,
 
 A `[[wikilink]]` is written as it looks: `[[Note title]]`, or `[[2026-12-07]]` for a day. Its words are the link, so the link is never escaped. Inside code it's plain text.
 
-A note made from a thought starts with a paragraph `Came from [[2026-12-07]].` (or the title of the note it came from), with what the thought led to under it. The sidebar shows the note indented under that page.
+A note made from a thought starts with a paragraph `Came from [[2026-12-07]].` (or the title of the note it came from).
 
-A table is a GitHub-style pipe table: a header row, a `| --- |` row, then the rows, with no blank line between them. Its rows are kept as they're written and drawn as a grid away from the caret. A footnote is `[^name]` where it's referred to, and `[^name]: text` on a paragraph of its own, which is drawn at the foot of the page. Maths is `$inline$` or `$$display$$` TeX, kept as written, with `$` closing on the same line and not before a digit, so prices stay text.
+A table is a GitHub-style pipe table: a header row, a `| --- |` row, then the rows, with no blank line between them. Its rows are kept as written. A footnote is `[^name]` where it's referred to, and `[^name]: text` on a paragraph of its own. Maths is `$inline$` or `$$display$$` TeX, kept as written, with `$` closing on the same line and not before a digit, so prices stay text.
 
 When Whorl saves a page it rewrites the whole file in this style. The language after a code fence isn't kept.
 
-A picture is `![](Attachments/2026-12-09-143210.png)` on a line of its own, in the entry or in a thought. Its alt text goes between the brackets, and is empty unless someone writes it. The pictures are in `Attachments`, a folder at the top of the vault, and the path is from the page's own folder: `../Attachments/…` for a note in `Notes`. Pictures are PNG, JPEG, GIF or WebP. A picture that's moved to a folder with its page still shows, and its link is put right the next time the page is saved. Nothing in the journal lists `Attachments`, because it holds no pages.
+A picture is `![](Attachments/2026-12-09-143210.png)` on a line of its own, in the entry or in a thought, with any alt text between the brackets. Pictures live in `Attachments/` at the top of the vault; the path is from the page's own folder (`../Attachments/…` for a note in `Notes`). PNG, JPEG, GIF or WebP. A picture moved with its page still shows; its link is put right at the next save.
 
-Files from before version 0.2, with `~~ id` headers, open with their tangents as thoughts. They're never changed: anything you write goes to a copy beside them.
+Files from before 0.2, with `~~ id` headers, open with their tangents as thoughts. They're never changed: writes go to a copy beside them.
 
 ## Versions
 
-The earlier versions of a day or note are in `.history`, a hidden folder at the top of the vault. Each page has a folder there at the same path as the page: `.history/2026-12-07.whorl/` for a day, `.history/Notes/Bread.whorl/` for a note. Each version is a whole `.whorl` file, named for when it was kept, such as `2026-12-07 14.03.22.whorl`. Two kept in the same second get a number, as in `2026-12-07 14.03.22 2.whorl`.
-
-Nothing in `.history` is read as a day or a note. A deleted note's versions go with it to `.history/Deleted/`, and renaming or moving a page or folder moves its versions too.
+Earlier versions of a page are in `.history/`, at the page's own path: `.history/2026-12-07.whorl/` for a day, `.history/Notes/Bread.whorl/` for a note. Each is a whole `.whorl` file named for when it was kept, such as `2026-12-07 14.03.22.whorl` (two in one second: `… 2.whorl`). Nothing in `.history` is read as a page. A deleted note's versions go with it to `.history/Deleted/`; renaming or moving moves versions too.
 
 ## Encrypted vaults
 
-A vault can be sealed with a passphrase. Then the files are binary, and only Whorl can read them. Names of folders and files are left as they are, and so are the dates in day names. Earlier versions in `.history` are sealed like the pages they came from. Pictures in `Attachments` are not sealed.
+A vault can be sealed with a passphrase; then the files are binary and only Whorl can read them. Names and day dates stay plain. Versions in `.history` are sealed like their pages; `Attachments` is not.
 
-- `.whorl-lock`, at the top of the vault, says how to open it. It is the bytes `WHORL` and a zero, then `2` (the kind, a lock) and `1` (the version). Then three numbers, each a `u32` in little-endian order: Argon2id's memory in KiB (19456), passes (2) and lanes (1). Then 16 random bytes, the salt. Then a sealed check, which opens to the word `whorl`, so a passphrase can be tested without a page.
-- Each `.whorl` page is `WHORL` and a zero, then `1` (a page) and `1` (the version). Then 12 random bytes, a nonce, then the ChaCha20-Poly1305 ciphertext and its 16-byte tag. The first eight bytes are authenticated as well, so a page can't be moved to another kind.
-- The key is 32 bytes from Argon2id, over the passphrase in Unicode NFC form, with the salt above. It is kept only while the vault is open.
+- `.whorl-lock`, at the top of the vault, says how to open it: the bytes `WHORL` and a zero, then `2` (a lock) and `1` (the version); then three `u32`s in little-endian order — Argon2id memory in KiB (19456), passes (2), lanes (1); then a 16-byte salt; then a sealed check that opens to the word `whorl`, so a passphrase can be tested without a page.
+- Each `.whorl` page: `WHORL` and a zero, then `1` (a page) and `1` (the version); then a 12-byte nonce; then the ChaCha20-Poly1305 ciphertext and its 16-byte tag. The first eight bytes are authenticated as well, so a page can't be moved to another kind.
+- The key is 32 bytes from Argon2id over the passphrase in Unicode NFC form, with the salt above. It's kept only while the vault is open.
 - A passphrase is at least eight characters. It can't be recovered: without it, the pages can't be read.
 - A page that's plain Markdown in an encrypted vault, such as one copied in, is sealed the next time the vault is unlocked.
 
-Turning encryption on or off writes every page beside its file, and only then swaps them in, so an error leaves the vault as it was.
+Turning encryption on or off writes every page beside its file, then swaps them in — an error leaves the vault as it was.
