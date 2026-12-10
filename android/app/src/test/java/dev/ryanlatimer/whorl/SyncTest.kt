@@ -71,6 +71,32 @@ class SyncTest {
     }
 
     @Test
+    fun aPushAnswerNeverSkipsAnUnseenChange() {
+        // Our pull saw rev 100. Another device writes B (rev 101) before our
+        // push of A answers 102. If the saved rev took the push answer's 102,
+        // the next pull (since=102) would never see B, and every later push
+        // of B would 409 for good. So a push leaves the saved rev at the
+        // pull's rev, and one more round confirms it.
+        var rev = SyncLogic.revAfterPull(savedRev = 100, changesRev = 100, deferred = false)
+        assertEquals(100, rev)
+        assertTrue(SyncLogic.anotherRound(pushed = true, stoppedByConflict = false))
+
+        // The confirming pull since 100 sees B (101) and our own A (102), and
+        // only a changes answer moves the saved rev, up to 102.
+        rev = SyncLogic.revAfterPull(savedRev = rev, changesRev = 102, deferred = false)
+        assertEquals(102, rev)
+        assertFalse(SyncLogic.anotherRound(pushed = false, stoppedByConflict = false))
+
+        // A push stopped by a 409 also goes another round, whose pull sorts
+        // the conflict out.
+        assertTrue(SyncLogic.anotherRound(pushed = false, stoppedByConflict = true))
+
+        // While a pull entry is deferred (its page is being edited), the
+        // saved rev must not move past it, changes answer or not.
+        assertEquals(100, SyncLogic.revAfterPull(savedRev = 100, changesRev = 105, deferred = true))
+    }
+
+    @Test
     fun pushDecisions() {
         assertEquals(PushAction.None, SyncLogic.pushDecision("a", "a"))
         assertEquals(PushAction.None, SyncLogic.pushDecision(null, null))

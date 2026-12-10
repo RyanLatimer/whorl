@@ -115,6 +115,26 @@ object SyncLogic {
         else -> PushAction.Put
     }
 
+    /**
+     * The rev to save after a pull: a changes answer's rev, and the only place
+     * the saved rev ever moves (SYNC.md). A push answer's rev may already cover
+     * a change that landed before our push and that we have not seen, so it
+     * never moves the saved rev; the pull that confirms a push brings it up to
+     * date instead. While an entry is deferred, the saved rev must not move
+     * past it at all.
+     */
+    fun revAfterPull(savedRev: Long, changesRev: Long, deferred: Boolean): Long =
+        if (deferred) savedRev else maxOf(savedRev, changesRev)
+
+    /**
+     * Whether another pull-then-push round should follow this one: after a
+     * push went up, a confirming pull (since the last changes rev) catches up
+     * and brings in anything that landed while the push was in flight; after
+     * a push stopped on a 409, the next pull is what sorts the conflict out.
+     */
+    fun anotherRound(pushed: Boolean, stoppedByConflict: Boolean): Boolean =
+        pushed || stoppedByConflict
+
     /** Percent-encode one URL path segment, keeping the unreserved characters. */
     fun encodeSegment(segment: String): String {
         val out = StringBuilder()
@@ -321,10 +341,11 @@ class SyncController(private val context: Context, val vault: Vault) {
             showStatus("Syncing…")
             val changed = mutableSetOf<String>()
             try {
-                // A 409 on push means the server moved under us: pull again.
+                // A 409 on push means the server moved under us, and a push
+                // that went up needs a confirming pull: either way, pull again.
                 var round = 0
                 var again = false
-                while (round < 3) {
+                while (round < 4) {
                     round++
                     again = syncRound(config, editedPath, changed)
                     if (!again) break
@@ -348,7 +369,7 @@ class SyncController(private val context: Context, val vault: Vault) {
         }
     }
 
-    /** Returns true when a push met a 409 and another round should follow. */
+    /** Returns true when another round should follow (see [SyncLogic.anotherRound]). */
     private fun syncRound(config: SyncConfig, editedPath: String?, changed: MutableSet<String>): Boolean {
         // The settings are saved as they are typed: a sync begun under one
         // config must not carry on under another (a vault switched mid-sync).
@@ -402,13 +423,16 @@ class SyncController(private val context: Context, val vault: Vault) {
             }
             saveState(config, rev, base)
         }
-        if (!deferred) {
-            rev = maxOf(rev, changes.rev)
-            saveState(config, rev, base)
-        }
+        rev = SyncLogic.revAfterPull(rev, changes.rev, deferred)
+        saveState(config, rev, base)
 
         // Push whatever differs from base, including the conflict copies just made.
+        // A push answer's rev is never saved (see SyncLogic.revAfterPull): the
+        // confirming round's pull does that, and also brings in any change that
+        // landed while these pushes were in flight.
         val local = SyncLogic.localHashes(vault.root)
+        var pushed = false
+        var stoppedByConflict = false
         for (path in (base.keys + local.keys).sorted()) {
             when (SyncLogic.pushDecision(base[path], local[path])) {
                 PushAction.None -> continue
@@ -417,28 +441,25 @@ class SyncController(private val context: Context, val vault: Vault) {
                     val bytes = runCatching { File(vault.root, path).readBytes() }.getOrNull() ?: continue
                     val uploaded = upload(config, path, bytes, base[path])
                     if (uploaded == null) {
-                        saveState(config, rev, base)
-                        return true
+                        stoppedByConflict = true
+                        break
                     }
                     base[path] = uploaded.first
-                    // While a pull is deferred the saved rev must not pass it,
-                    // or that change is never seen again. Ours is re-read as
-                    // already-equal next time instead.
-                    if (!deferred) rev = maxOf(rev, uploaded.second)
+                    pushed = true
                 }
                 PushAction.Delete -> {
-                    val deletedRev = deleteRemote(config, path, base[path])
-                    if (deletedRev == null) {
-                        saveState(config, rev, base)
-                        return true
+                    if (deleteRemote(config, path, base[path]) == null) {
+                        stoppedByConflict = true
+                        break
                     }
-                    if (!deferred) rev = maxOf(rev, deletedRev)
                     base.remove(path)
+                    pushed = true
                 }
             }
             saveState(config, rev, base)
         }
-        return false
+        saveState(config, rev, base)
+        return SyncLogic.anotherRound(pushed, stoppedByConflict)
     }
 
     private fun setBase(base: MutableMap<String, String>, path: String, hash: String?) {
