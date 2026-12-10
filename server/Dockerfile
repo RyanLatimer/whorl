@@ -21,16 +21,21 @@ RUN rustup target add wasm32-unknown-unknown \
     && ./tools/web.sh
 
 FROM debian:bookworm-slim
+# The program and the web app live in /opt/whorl, writable by the server, so it
+# can update itself in place (POST /api/update); the update lasts as long as
+# the container does, and a rebuilt image brings its own copies.
 RUN useradd --system --home-dir /var/lib/whorl whorl \
-    && mkdir -p /data \
-    && chown whorl /data
-COPY --from=builder /whorl-server /usr/local/bin/whorl-server
-COPY --from=web /src/server/web /web
+    && mkdir -p /data /opt/whorl \
+    && chown whorl /data /opt/whorl
+COPY --from=builder /whorl-server /opt/whorl/whorl-server
+COPY --from=web /src/server/web /opt/whorl/web
+RUN ln -s /opt/whorl/whorl-server /usr/local/bin/whorl-server \
+    && chown -R whorl:whorl /opt/whorl
 
 ENV WHORL_DATA=/data \
     WHORL_PORT=8080 \
     WHORL_LISTEN=0.0.0.0 \
-    WHORL_WEB=/web
+    WHORL_WEB=/opt/whorl/web
 VOLUME ["/data"]
 EXPOSE 8080
 USER whorl

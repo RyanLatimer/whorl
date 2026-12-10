@@ -310,8 +310,15 @@ fun SettingsScreen(
     onSyncConfig: (url: String, token: String, vaultName: String) -> Unit,
     onSyncNow: () -> Unit,
     onLockVault: () -> Unit = {},
+    serverStatus: String = "Not checked",
+    serverBusy: Boolean = false,
+    serverTooOld: Boolean = false,
+    onCheckServer: () -> Unit = {},
+    onUpdateServer: () -> Unit = {},
 ) {
     val scroll = rememberScrollState()
+    // Asking the server about itself, fresh each time Settings opens.
+    LaunchedEffect(Unit) { onCheckServer() }
     val context = LocalContext.current
     val version = remember {
         runCatching {
@@ -323,6 +330,55 @@ fun SettingsScreen(
             }
             info.versionName
         }.getOrNull() ?: ""
+    }
+    // This copy of Whorl itself: the newest release, once checked for.
+    val updater = remember(context) { AppUpdater(context) }
+    val updateScope = rememberCoroutineScope()
+    var appUpdateStatus by remember { mutableStateOf("") }
+    var appUpdateBusy by remember { mutableStateOf(false) }
+    var availableRelease by remember { mutableStateOf<Release?>(null) }
+
+    fun checkAppUpdate() {
+        if (appUpdateBusy) return
+        appUpdateBusy = true
+        appUpdateStatus = "Checking…"
+        updateScope.launch {
+            try {
+                val newest = updater.latest(version)
+                if (newest == null) {
+                    appUpdateStatus = "Up to date"
+                } else {
+                    availableRelease = newest
+                    appUpdateStatus = "${newest.version} is out"
+                }
+            } catch (e: Exception) {
+                appUpdateStatus = "Couldn’t check for updates"
+            } finally {
+                appUpdateBusy = false
+            }
+        }
+    }
+
+    fun downloadAppUpdate() {
+        val release = availableRelease ?: return
+        if (appUpdateBusy) return
+        appUpdateBusy = true
+        appUpdateStatus = "Downloading…"
+        updateScope.launch {
+            try {
+                val apk = updater.download(release)
+                appUpdateStatus = if (updater.install(apk)) {
+                    "Opening the installer…"
+                } else {
+                    "Allow installs for Whorl in system Settings, then tap Download again"
+                }
+            } catch (e: Exception) {
+                appUpdateStatus = e.message?.takeIf { it.contains("damaged") }
+                    ?: "Couldn’t download the update"
+            } finally {
+                appUpdateBusy = false
+            }
+        }
     }
 
     Column(Modifier.fillMaxSize().background(colors.page)) {
@@ -401,6 +457,37 @@ fun SettingsScreen(
                     fontFamily = Geist, fontSize = 14.sp, lineHeight = 21.sp, color = colors.muted,
                     modifier = Modifier.padding(top = 10.dp),
                 )
+                Spacer(Modifier.height(18.dp))
+                SectionLabel(colors, "Server update", Modifier.padding(bottom = 6.dp))
+                Text(
+                    serverStatus,
+                    fontFamily = Geist, fontSize = 13.sp, color = colors.muted,
+                )
+                Spacer(Modifier.height(10.dp))
+                val serverEnabled = !serverBusy && !serverTooOld &&
+                    syncConfig.url.isNotBlank() && syncConfig.token.isNotBlank()
+                Box(
+                    Modifier.fillMaxWidth().height(44.dp)
+                        .clip(RoundedCornerShape(Metrics.corner))
+                        .border(1.dp, colors.line, RoundedCornerShape(Metrics.corner))
+                        .then(if (serverEnabled) Modifier.clickable { saveSync(); onUpdateServer() } else Modifier),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        when {
+                            !serverBusy -> "Update server"
+                            serverStatus.startsWith("Updating") -> "Updating…"
+                            else -> "Checking…"
+                        },
+                        fontFamily = Geist, fontSize = 14.sp,
+                        color = if (serverEnabled) colors.ink else colors.muted,
+                    )
+                }
+                Text(
+                    "The server updates itself to the newest release and is back in a moment. Any device can ask it.",
+                    fontFamily = Geist, fontSize = 14.sp, lineHeight = 21.sp, color = colors.muted,
+                    modifier = Modifier.padding(top = 10.dp),
+                )
             }
 
             SettingsSection(colors, "Journal") {
@@ -455,6 +542,44 @@ fun SettingsScreen(
                     fontFamily = Geist, fontSize = 14.sp, lineHeight = 21.sp, color = colors.muted,
                     modifier = Modifier.padding(top = 6.dp),
                 )
+                if (appUpdateStatus.isNotEmpty()) {
+                    Text(
+                        appUpdateStatus,
+                        fontFamily = Geist, fontSize = 13.sp, color = colors.muted,
+                        modifier = Modifier.padding(top = 12.dp),
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                val release = availableRelease
+                if (release == null) {
+                    Box(
+                        Modifier.fillMaxWidth().height(44.dp)
+                            .clip(RoundedCornerShape(Metrics.corner))
+                            .border(1.dp, colors.line, RoundedCornerShape(Metrics.corner))
+                            .then(if (appUpdateBusy) Modifier else Modifier.clickable { checkAppUpdate() }),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            if (appUpdateBusy) "Checking…" else "Check for updates",
+                            fontFamily = Geist, fontSize = 14.sp,
+                            color = if (appUpdateBusy) colors.muted else colors.ink,
+                        )
+                    }
+                } else {
+                    Box(
+                        Modifier.fillMaxWidth().height(44.dp)
+                            .clip(RoundedCornerShape(Metrics.corner))
+                            .background(colors.ink)
+                            .then(if (appUpdateBusy) Modifier else Modifier.clickable { downloadAppUpdate() }),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            if (appUpdateBusy) "Downloading…" else "Download ${release.version}",
+                            fontFamily = Geist, fontSize = 14.sp,
+                            color = colors.page,
+                        )
+                    }
+                }
             }
             Spacer(Modifier.height(24.dp))
         }
@@ -676,7 +801,7 @@ fun HomeScreen(
                         maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                         modifier = Modifier.fillMaxWidth().height(Metrics.rowHeight)
                             .clip(RoundedCornerShape(Metrics.smallCorner))
-                            .clickable { onOpenNote(PageRef.Note(note.file.name)) }
+                            .clickable { onOpenNote(PageRef.Note(note.path)) }
                             .wrapContentHeight(Alignment.CenterVertically),
                     )
                 }

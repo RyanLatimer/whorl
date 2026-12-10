@@ -4,7 +4,7 @@
 services:
   whorl-server:
     restart: unless-stopped
-    # Built from the repo root, so the image includes the web app at /web.
+    # Built from the repo root, so the image includes the web app at /opt/whorl/web.
     build:
       context: ..
       dockerfile: server/Dockerfile
@@ -13,7 +13,7 @@ services:
       WHORL_DATA: /data
       WHORL_PORT: "8080"
       WHORL_LISTEN: 0.0.0.0
-      WHORL_WEB: /web
+      WHORL_WEB: /opt/whorl/web
     volumes:
       - whorl-data:/data
     expose:

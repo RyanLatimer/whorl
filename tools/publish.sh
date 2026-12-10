@@ -36,8 +36,9 @@ add macos whorl-macos-apple-silicon.zip
 add windows whorl-windows-x86_64.zip
 add linux whorl-linux-x86_64.tar.xz
 add android whorl-android.apk
+add server whorl-server-linux-x86_64.tar.gz
 add "" whorl-macos-apple-silicon.dmg
 rsign sign -W -s "$keys/update.key" -p "$keys/update.pub" -x "$list.minisig" "$list" > /dev/null
 rsign verify -p "$keys/update.pub" -x "$list.minisig" "$list" > /dev/null
-find "$got" \( -name 'whorl-*.zip' -o -name 'whorl-*.xz' -o -name 'whorl-*.dmg' -o -name 'whorl-android.apk' -o -name 'latest.txt*' \) -type f -exec cp {} "$out/" \;
+find "$got" \( -name 'whorl-*.zip' -o -name 'whorl-*.xz' -o -name 'whorl-*.dmg' -o -name 'whorl-android.apk' -o -name 'whorl-server-*.tar.gz' -o -name 'latest.txt*' \) -type f -exec cp {} "$out/" \;
 echo "Whorl $version is in $out. Build the website, then commit and push it."

@@ -1,13 +1,39 @@
 package dev.ryanlatimer.whorl
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.CreateNewFolder
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -57,9 +83,53 @@ import java.util.Locale
 private val monthFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("MMMM yyyy", Locale.getDefault())
 private val dowShortFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE", Locale.getDefault())
 
-private class DrawerData(val notes: List<NoteInfo>, val days: List<Pair<LocalDate, String>>)
+private class DrawerData(val notes: List<NoteInfo>, val folders: List<String>, val days: List<Pair<LocalDate, String>>)
 
-/** The drawer: notes, then days by month, as in the desktop sidebar. */
+/** One row of the notes in the drawer: a folder, or a note, so far in. */
+sealed interface NoteRow {
+    val depth: Int
+    val key: String
+
+    data class Folder(val path: String, override val depth: Int, val count: Int, val closed: Boolean) : NoteRow {
+        override val key get() = "folder:$path"
+    }
+
+    data class Note(val info: NoteInfo, override val depth: Int) : NoteRow {
+        override val key get() = "note:${info.path}"
+    }
+}
+
+/**
+ * The notes as the drawer lists them, as in the desktop sidebar: in each folder its folders by
+ * name, then its notes as [notes] has them (the last one written in first). A closed folder's
+ * insides aren't listed.
+ */
+fun noteTree(folders: List<String>, notes: List<NoteInfo>, closed: Collection<String>): List<NoteRow> {
+    val notesIn = notes.groupBy { parentOf(it.path) }
+    val foldersIn = folders.groupBy { parentOf(it) }
+    val out = mutableListOf<NoteRow>()
+    fun walk(folder: String, depth: Int) {
+        for (child in foldersIn[folder].orEmpty().sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.substringAfterLast('/') })) {
+            val shut = child in closed
+            out += NoteRow.Folder(child, depth, notesIn[child].orEmpty().size, shut)
+            if (!shut) walk(child, depth + 1)
+        }
+        for (note in notesIn[folder].orEmpty()) out += NoteRow.Note(note, depth)
+    }
+    walk("", 0)
+    return out
+}
+
+/** What the drawer is asking about, in a dialog over it. */
+private sealed interface Ask {
+    data class NewFolder(val parent: String) : Ask
+    data class RenameFolder(val path: String) : Ask
+    data class DeleteFolder(val path: String) : Ask
+    data class MoveNote(val path: String) : Ask
+    data class DeleteNote(val path: String, val title: String) : Ask
+}
+
+/** The drawer: notes in their folders, then days by month, as in the desktop sidebar. */
 @Composable
 fun DrawerSheet(
     colors: WhorlColors,
@@ -69,7 +139,13 @@ fun DrawerSheet(
     onSearch: () -> Unit,
     onOpenPage: (PageRef) -> Unit,
     onRenameNote: (PageRef) -> Unit,
-    onNewNote: () -> Unit,
+    /** A new note in this folder ("" for the top of Notes). */
+    onNewNote: (String) -> Unit,
+    onNewFolder: (parent: String, name: String) -> Unit,
+    onRenameFolder: (path: String, name: String) -> Unit,
+    onDeleteFolder: (String) -> Unit,
+    onMoveNote: (path: String, folder: String) -> Unit,
+    onDeleteNote: (String) -> Unit,
     onStats: () -> Unit,
     onSettings: () -> Unit,
     onLockVault: (() -> Unit)? = null,
@@ -79,6 +155,7 @@ fun DrawerSheet(
         value = withContext(Dispatchers.IO) {
             DrawerData(
                 notes = state.vault.notes(),
+                folders = state.vault.folders(),
                 days = state.vault.days().map { it to firstContentLine(state.vault, state.vault.dayFile(it)) },
             )
         }
@@ -86,6 +163,39 @@ fun DrawerSheet(
     val page = state.page
     val today = journalToday()
     val byMonth = remember(data) { data?.days.orEmpty().groupBy { YearMonth.from(it.first) } }
+    val rows = remember(data, state.closedFolders.toList()) {
+        noteTree(data?.folders.orEmpty(), data?.notes.orEmpty(), state.closedFolders.toSet())
+    }
+    // Long-press a row for what can be done with it: the mobile right-click.
+    var menu by remember { mutableStateOf<String?>(null) }
+    var ask by remember { mutableStateOf<Ask?>(null) }
+
+    when (val asking = ask) {
+        null -> {}
+        is Ask.NewFolder -> NameDialog(colors, "New folder", "", "Make", onDismiss = { ask = null }) {
+            ask = null
+            onNewFolder(asking.parent, it)
+        }
+        is Ask.RenameFolder -> NameDialog(colors, "Rename folder", asking.path.substringAfterLast('/'), "Rename", onDismiss = { ask = null }) {
+            ask = null
+            onRenameFolder(asking.path, it)
+        }
+        is Ask.DeleteFolder -> ConfirmDialog(
+            colors, "Delete “${asking.path.substringAfterLast('/')}”?",
+            "It moves to the Deleted folder with every note in it.", onDismiss = { ask = null },
+        ) {
+            ask = null
+            onDeleteFolder(asking.path)
+        }
+        is Ask.DeleteNote -> ConfirmDialog(colors, "Delete “${asking.title}”?", "It moves to the Deleted folder.", onDismiss = { ask = null }) {
+            ask = null
+            onDeleteNote(asking.path)
+        }
+        is Ask.MoveNote -> MoveDialog(colors, data?.folders.orEmpty(), parentOf(asking.path), onDismiss = { ask = null }) {
+            ask = null
+            onMoveNote(asking.path, it)
+        }
+    }
 
     ModalDrawerSheet(
         modifier = Modifier.width(316.dp),
@@ -125,13 +235,15 @@ fun DrawerSheet(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             DrawerHeading(colors, "Notes", Modifier.weight(1f))
-                            IconButton(onClick = onNewNote) {
+                            IconButton(onClick = { ask = Ask.NewFolder("") }) {
+                                Icon(Icons.Outlined.CreateNewFolder, contentDescription = "New folder", tint = colors.soft, modifier = Modifier.size(20.dp))
+                            }
+                            IconButton(onClick = { onNewNote("") }) {
                                 Icon(Icons.Rounded.Add, contentDescription = "New note", tint = colors.soft, modifier = Modifier.size(20.dp))
                             }
                         }
                     }
-                    val notes = data?.notes.orEmpty()
-                    if (data != null && notes.isEmpty()) {
+                    if (data != null && rows.isEmpty()) {
                         item(key = "no-notes") {
                             Text(
                                 "No notes yet",
@@ -140,21 +252,59 @@ fun DrawerSheet(
                             )
                         }
                     }
-                    items(notes, key = { "note:" + it.file.name }) { note ->
-                        val open = !atHome && page is PageRef.Note && page.fileName == note.file.name
-                        DrawerItem(
-                            colors, open,
-                            onClick = { onOpenPage(PageRef.Note(note.file.name)) },
-                            // Long-press a note to rename it: the mobile double-click.
-                            onLongClick = { onRenameNote(PageRef.Note(note.file.name)) },
-                        ) {
-                            Text(
-                                note.title,
-                                fontFamily = Geist, fontSize = 15.sp,
-                                fontWeight = if (open) FontWeight.Medium else FontWeight.Normal,
-                                color = if (open) colors.ink else colors.soft,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            )
+                    items(rows, key = { it.key }) { row ->
+                        val inset = Modifier.padding(start = (row.depth * 16).dp)
+                        when (row) {
+                            is NoteRow.Folder -> Box(inset) {
+                                DrawerItem(
+                                    colors, open = false,
+                                    onClick = {
+                                        if (row.closed) state.closedFolders.remove(row.path) else state.closedFolders.add(row.path)
+                                    },
+                                    onLongClick = { menu = row.key },
+                                ) {
+                                    Icon(
+                                        if (row.closed) Icons.AutoMirrored.Rounded.KeyboardArrowRight else Icons.Rounded.KeyboardArrowDown,
+                                        contentDescription = null, tint = colors.muted, modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        row.path.substringAfterLast('/'),
+                                        fontFamily = Geist, fontSize = 15.sp, color = colors.soft,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Text(row.count.toString(), fontFamily = Geist, fontSize = 13.sp, color = colors.muted, style = Tabular)
+                                }
+                                DrawerMenu(colors, menu == row.key, onDismiss = { menu = null }) {
+                                    MenuItem(colors, "New note") { menu = null; onNewNote(row.path) }
+                                    MenuItem(colors, "New folder") { menu = null; ask = Ask.NewFolder(row.path) }
+                                    MenuItem(colors, "Rename") { menu = null; ask = Ask.RenameFolder(row.path) }
+                                    MenuItem(colors, "Delete") { menu = null; ask = Ask.DeleteFolder(row.path) }
+                                }
+                            }
+                            is NoteRow.Note -> Box(inset) {
+                                val note = row.info
+                                val open = !atHome && page is PageRef.Note && page.path == note.path
+                                DrawerItem(
+                                    colors, open,
+                                    onClick = { onOpenPage(PageRef.Note(note.path)) },
+                                    onLongClick = { menu = row.key },
+                                ) {
+                                    Text(
+                                        note.title,
+                                        fontFamily = Geist, fontSize = 15.sp,
+                                        fontWeight = if (open) FontWeight.Medium else FontWeight.Normal,
+                                        color = if (open) colors.ink else colors.soft,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                DrawerMenu(colors, menu == row.key, onDismiss = { menu = null }) {
+                                    MenuItem(colors, "Rename") { menu = null; onRenameNote(PageRef.Note(note.path)) }
+                                    MenuItem(colors, "Move to…") { menu = null; ask = Ask.MoveNote(note.path) }
+                                    MenuItem(colors, "Delete") { menu = null; ask = Ask.DeleteNote(note.path, note.title) }
+                                }
+                            }
                         }
                     }
 
@@ -234,7 +384,7 @@ private fun DrawerItem(
     open: Boolean,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
-    content: @Composable () -> Unit,
+    content: @Composable RowScope.() -> Unit,
 ) {
     val tap = if (onLongClick != null) {
         Modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick)
@@ -249,6 +399,118 @@ private fun DrawerItem(
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) { content() }
+}
+
+@Composable
+private fun DrawerMenu(colors: WhorlColors, expanded: Boolean, onDismiss: () -> Unit, content: @Composable () -> Unit) {
+    DropdownMenu(
+        expanded = expanded, onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(Metrics.corner), containerColor = colors.surface,
+        border = BorderStroke(1.dp, colors.line), shadowElevation = 0.dp, tonalElevation = 0.dp,
+    ) { content() }
+}
+
+@Composable
+private fun MenuItem(colors: WhorlColors, label: String, onClick: () -> Unit) {
+    DropdownMenuItem(
+        text = { Text(label, fontFamily = Geist, fontSize = 15.sp, color = colors.ink) },
+        onClick = onClick,
+    )
+}
+
+/** A dialog over the drawer, in the app's own greys. */
+@Composable
+private fun DrawerDialog(
+    colors: WhorlColors,
+    title: String,
+    action: String,
+    onDismiss: () -> Unit,
+    onConfirm: (() -> Unit)?,
+    content: @Composable () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(Metrics.corner),
+        containerColor = colors.page,
+        tonalElevation = 0.dp,
+        modifier = Modifier.border(1.dp, colors.line, RoundedCornerShape(Metrics.corner)),
+        title = { Text(title, fontFamily = Geist, fontSize = 17.sp, fontWeight = FontWeight.Medium, color = colors.ink) },
+        text = content,
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel", fontFamily = Geist, fontSize = 15.sp, color = colors.muted) }
+        },
+        confirmButton = {
+            if (onConfirm != null) {
+                TextButton(onClick = onConfirm) { Text(action, fontFamily = Geist, fontSize = 15.sp, color = colors.ink) }
+            }
+        },
+    )
+}
+
+/** A folder's name, typed: new, or the old one selected to type over. */
+@Composable
+private fun NameDialog(colors: WhorlColors, title: String, initial: String, action: String, onDismiss: () -> Unit, onDone: (String) -> Unit) {
+    var name by remember { mutableStateOf(TextFieldValue(initial, TextRange(0, initial.length))) }
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    val done = { if (name.text.isNotBlank()) onDone(name.text) }
+    DrawerDialog(colors, title, action, onDismiss, onConfirm = done) {
+        BasicTextField(
+            value = name,
+            onValueChange = { name = it.copy(text = it.text.replace('\n', ' ')) },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { done() }),
+            textStyle = TextStyle(fontFamily = Geist, fontSize = 15.sp, color = colors.ink),
+            cursorBrush = SolidColor(colors.ink),
+            decorationBox = { inner ->
+                Box {
+                    if (name.text.isEmpty()) Text("Folder name", fontFamily = Geist, fontSize = 15.sp, color = colors.muted)
+                    inner()
+                }
+            },
+            modifier = Modifier.fillMaxWidth().focusRequester(focus)
+                .clip(RoundedCornerShape(Metrics.corner))
+                .background(colors.surface)
+                .border(1.dp, colors.line, RoundedCornerShape(Metrics.corner))
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+        )
+    }
+}
+
+@Composable
+private fun ConfirmDialog(colors: WhorlColors, title: String, text: String, onDismiss: () -> Unit, onConfirm: () -> Unit) {
+    DrawerDialog(colors, title, "Delete", onDismiss, onConfirm) {
+        Text(text, fontFamily = Geist, fontSize = 15.sp, color = colors.soft)
+    }
+}
+
+/** Where a note goes: the top of Notes, or any folder in it. Where it is now can't be picked. */
+@Composable
+private fun MoveDialog(colors: WhorlColors, folders: List<String>, from: String, onDismiss: () -> Unit, onMove: (String) -> Unit) {
+    DrawerDialog(colors, "Move to", "", onDismiss, onConfirm = null) {
+        LazyColumn(Modifier.heightIn(max = 360.dp)) {
+            items(listOf("") + folders) { folder ->
+                val here = folder == from
+                Row(
+                    Modifier.fillMaxWidth().height(Metrics.rowHeight)
+                        .clip(RoundedCornerShape(Metrics.smallCorner))
+                        .background(if (here) colors.on else Color.Transparent)
+                        .clickable(enabled = !here) { onMove(folder) }
+                        .padding(start = (12 + 16 * folder.count { it == '/' }).dp, end = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Outlined.Folder, contentDescription = null, tint = colors.muted, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        if (folder.isEmpty()) "Notes" else folder.substringAfterLast('/'),
+                        fontFamily = Geist, fontSize = 15.sp, color = if (here) colors.muted else colors.ink,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
 }
 
 /** The first thing written on a page, as it reads, for the drawer. */

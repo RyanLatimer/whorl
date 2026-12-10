@@ -28,6 +28,33 @@ class SyncTest {
     }
 
     @Test
+    fun latestListReadsBackTheNamedSystemOnly() {
+        val list = """
+            version 0.10.0
+            linux abc whorl-linux-x86_64.tar.xz
+            android DEF whorl-android.apk
+            server 012 whorl-server-linux-x86_64.tar.gz
+        """.trimIndent()
+        assertEquals(Release("0.10.0", "whorl-android.apk", "def"), SyncLogic.parseLatest(list, "android"))
+        assertEquals("0.10.0", SyncLogic.parseLatest(list, "server")?.version)
+        assertEquals(null, SyncLogic.parseLatest(list, "windows"))
+        // A path is not a file name, a malformed version is not a release.
+        assertEquals(null, SyncLogic.parseLatest("version 0.10.0\nandroid abc ../evil.apk", "android"))
+        assertEquals(null, SyncLogic.parseLatest("version x\nandroid abc whorl-android.apk", "android"))
+        assertEquals(null, SyncLogic.parseLatest("android abc whorl-android.apk", "android"))
+    }
+
+    @Test
+    fun newerVersionsAreNewerByNumber() {
+        assertTrue(SyncLogic.isNewerVersion("0.10.0", "0.9.9"))
+        assertTrue(SyncLogic.isNewerVersion("1.0.0", "0.99.99"))
+        assertFalse(SyncLogic.isNewerVersion("0.9.9", "0.9.9"))
+        assertFalse(SyncLogic.isNewerVersion("0.9.9", "0.10.0"))
+        assertFalse(SyncLogic.isNewerVersion("soon", "0.9.9"))
+        assertFalse(SyncLogic.isNewerVersion("0.10", "0.9.9"))
+    }
+
+    @Test
     fun pullAppliesServerWhenLocalUnchanged() {
         assertEquals(PullAction.ApplyServer, SyncLogic.pullDecision("b", "b", "s", edited = false))
         // Locally deleted, base and local agree it was absent: take the server's.
@@ -274,6 +301,151 @@ class SyncTest {
     fun pagePathOfARef() {
         assertEquals("2026-12-09.whorl", vaultPathOf(PageRef.Day(java.time.LocalDate.of(2026, 12, 9))))
         assertEquals("Notes/Bread.whorl", vaultPathOf(PageRef.Note("Bread.whorl")))
+        assertEquals("Notes/Kitchen/Tins/Cake.whorl", vaultPathOf(PageRef.Note("Kitchen/Tins/Cake.whorl")))
+    }
+
+    @Test
+    fun folderMarkersSync() {
+        assertTrue(SyncLogic.isSyncPath("Notes/Kitchen/.folder"))
+        assertTrue(SyncLogic.isSyncPath("Notes/Kitchen/Tins/.folder"))
+        assertTrue(SyncLogic.isSyncPath("Deleted/Kitchen/.folder"))
+        assertTrue(SyncLogic.isSyncPath("Notes/.folder"))
+        assertFalse(SyncLogic.isSyncPath(".folder"))
+        assertFalse(SyncLogic.isSyncPath(".history/x/.folder"))
+        assertFalse(SyncLogic.isSyncPath("Notes/.sync/.folder"))
+        assertFalse(SyncLogic.isSyncPath("Notes/Kitchen/.folders"))
+        assertFalse(SyncLogic.isSyncPath("Notes//.folder"))
+        assertFalse(SyncLogic.isSyncPath("Notes/Kitchen/.folder/x.whorl"))
+    }
+
+    @Test
+    fun everyFolderInNotesGetsAMarker() {
+        val root = tmp.newFolder("vault")
+        File(root, "Notes/Kitchen/Tins").mkdirs()
+        File(root, "Notes/Kitchen/Tins/Cake.whorl").writeText("cake")
+        File(root, "Notes/Empty").mkdirs()
+        File(root, "Notes/.hidden/inner").mkdirs()
+        File(root, "Notes/Kept").mkdirs()
+        File(root, "Notes/Kept/.folder").createNewFile()
+        File(root, "Attachments/sub").mkdirs()
+        assertEquals(
+            setOf("Notes/Kitchen/.folder", "Notes/Kitchen/Tins/.folder", "Notes/Empty/.folder"),
+            SyncLogic.writeFolderMarkers(root).toSet(),
+        )
+        assertFalse(File(root, "Notes/.folder").exists())
+        assertFalse(File(root, "Notes/.hidden/inner/.folder").exists())
+        // Written once: they are there now, and they sync, hashed as empty files.
+        assertEquals(emptyList<String>(), SyncLogic.writeFolderMarkers(root))
+        val hashes = SyncLogic.localHashes(root)
+        assertEquals(SyncLogic.sha256Hex(ByteArray(0)), hashes["Notes/Empty/.folder"])
+        assertTrue("Notes/Kept/.folder" in hashes)
+        assertTrue("Notes/Kitchen/Tins/Cake.whorl" in hashes)
+    }
+
+    @Test
+    fun aPulledDeleteTakesTheFoldersItEmpties() {
+        val root = tmp.newFolder("vault")
+        File(root, "Notes/A/B/C").mkdirs()
+        File(root, "Notes/A/B/C/x.whorl").writeText("x")
+        File(root, "Notes/A/keep.whorl").writeText("k")
+        assertTrue(SyncLogic.deleteLocal(root, "Notes/A/B/C/x.whorl"))
+        assertFalse(File(root, "Notes/A/B").exists())
+        assertTrue(File(root, "Notes/A/keep.whorl").exists())
+        // Notes itself and the vault stay, even emptied.
+        assertTrue(SyncLogic.deleteLocal(root, "Notes/A/keep.whorl"))
+        assertFalse(File(root, "Notes/A").exists())
+        assertTrue(File(root, "Notes").isDirectory)
+        File(root, "only.whorl").writeText("o")
+        File(root, "Notes").delete()
+        assertTrue(SyncLogic.deleteLocal(root, "only.whorl"))
+        assertTrue(root.isDirectory)
+        // Already gone is fine, and a folder holding its marker isn't empty.
+        assertTrue(SyncLogic.deleteLocal(root, "Notes/Gone/x.whorl"))
+        File(root, "Deleted/Kitchen").mkdirs()
+        File(root, "Deleted/Kitchen/.folder").createNewFile()
+        File(root, "Deleted/Kitchen/x.whorl").writeText("x")
+        assertTrue(SyncLogic.deleteLocal(root, "Deleted/Kitchen/x.whorl"))
+        assertTrue(File(root, "Deleted/Kitchen").isDirectory)
+        assertTrue(SyncLogic.deleteLocal(root, "Deleted/Kitchen/.folder"))
+        assertFalse(File(root, "Deleted/Kitchen").exists())
+        assertTrue(File(root, "Deleted").isDirectory)
+    }
+
+    @Test
+    fun notesInFolders() {
+        val root = tmp.newFolder("vault")
+        val vault = Vault(root)
+        File(root, "Notes/Kitchen/Tins").mkdirs()
+        File(root, "Notes/Kitchen/Tins/Cake.whorl").writeText("# Cake\n\nSponge with [[Bread]].\n")
+        File(root, "Notes/Bread.whorl").writeText("# Bread\n\nFlour.\n")
+        File(root, "Notes/.hidden").mkdirs()
+        File(root, "Notes/.hidden/Secret.whorl").writeText("no")
+        assertEquals(setOf("Bread.whorl", "Kitchen/Tins/Cake.whorl"), vault.notes().map { it.path }.toSet())
+        assertEquals(listOf("Kitchen", "Kitchen/Tins"), vault.folders())
+        assertEquals(PageRef.Note("Kitchen/Tins/Cake.whorl"), resolveLink(vault, "cake"))
+        assertTrue(vault.index().any { it.ref == PageRef.Note("Kitchen/Tins/Cake.whorl") && "Sponge" in it.text })
+        assertEquals("Cake", vault.readNote("Kitchen/Tins/Cake.whorl").first)
+
+        // A rename keeps the folder, and links to it follow.
+        assertEquals("Bread.whorl", vault.renameNote("Bread.whorl", "Bread", "Bread"))
+        assertEquals("Bread loaf.whorl", vault.renameNote("Bread.whorl", "Bread", "Bread loaf"))
+        assertEquals("Kitchen/Tins/Sponge.whorl", vault.renameNote("Kitchen/Tins/Cake.whorl", "Cake", "Sponge"))
+        assertTrue("[[Bread loaf]]" in File(root, "Notes/Kitchen/Tins/Sponge.whorl").readText())
+
+        // Moved, in and out, under a free name.
+        File(root, "Notes/Kitchen/Bread loaf.whorl").writeText("other")
+        assertEquals("Kitchen/Bread loaf 2.whorl", vault.moveNote("Bread loaf.whorl", "Kitchen"))
+        assertEquals("Sponge.whorl", vault.moveNote("Kitchen/Tins/Sponge.whorl", ""))
+        assertEquals("Sponge.whorl", vault.moveNote("Sponge.whorl", ""))
+        assertTrue(vault.newNoteFile("Kitchen/Tins").path.endsWith("Notes/Kitchen/Tins/Untitled.whorl"))
+    }
+
+    @Test
+    fun foldersAreMadeRenamedAndDeleted() {
+        val root = tmp.newFolder("vault")
+        val vault = Vault(root)
+        assertEquals("Kitchen", vault.createFolder("", "  Kitchen "))
+        assertTrue(File(root, "Notes/Kitchen/.folder").exists())
+        assertEquals("Kitchen/Tins", vault.createFolder("Kitchen", "Tins"))
+        assertTrue(File(root, "Notes/Kitchen/Tins/.folder").exists())
+        // Names as desktop makes them: no separators, no leading dot.
+        assertEquals("Kitchen/a b", vault.createFolder("Kitchen", "a/b"))
+        assertEquals("Kitchen/hidden", vault.createFolder("Kitchen", ".hidden"))
+        assertEquals(null, vault.folderName("   "))
+
+        File(root, "Notes/Kitchen/Tins/Cake.whorl").writeText("cake")
+        assertEquals("Pantry", vault.renameFolder("Kitchen", "Pantry"))
+        assertTrue(File(root, "Notes/Pantry/Tins/Cake.whorl").exists())
+        assertTrue(File(root, "Notes/Pantry/.folder").exists())
+        vault.createFolder("", "Cellar")
+        assertTrue(runCatching { vault.renameFolder("Cellar", "Pantry") }.exceptionOrNull() is VaultProblem)
+
+        // Deleted with everything in it, under a free name.
+        File(root, "Deleted/Tins").mkdirs()
+        vault.deleteFolder("Pantry/Tins")
+        assertTrue(File(root, "Deleted/Tins 2/Cake.whorl").exists())
+        assertTrue(File(root, "Deleted/Tins 2/.folder").exists())
+        assertFalse(File(root, "Notes/Pantry/Tins").exists())
+        File(root, "Notes/Bread.whorl").writeText("b")
+        vault.deleteNote("Bread.whorl")
+        assertTrue(File(root, "Deleted/Bread.whorl").exists())
+        assertFalse("Deleted" in vault.folders())
+    }
+
+    @Test
+    fun theDrawerListsFoldersFirstAsATree() {
+        fun note(path: String) = NoteInfo(File(path), path, path, null, 0, 0)
+        val notes = listOf(note("Loose.whorl"), note("b/In b.whorl"), note("a/x/Deep.whorl"))
+        val folders = listOf("a", "a/x", "b", "B2")
+        assertEquals(
+            listOf("folder:a", "folder:a/x", "note:a/x/Deep.whorl", "folder:b", "note:b/In b.whorl", "folder:B2", "note:Loose.whorl"),
+            noteTree(folders, notes, emptySet()).map { it.key },
+        )
+        assertEquals(listOf(0, 1, 2, 0, 1, 0, 0), noteTree(folders, notes, emptySet()).map { it.depth })
+        assertEquals(
+            listOf("folder:a", "folder:b", "note:b/In b.whorl", "folder:B2", "note:Loose.whorl"),
+            noteTree(folders, notes, setOf("a")).map { it.key },
+        )
     }
     @Test
     fun writeBatchesChunkByBytes() {

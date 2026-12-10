@@ -9,7 +9,7 @@ use rune::{
     edit_access, el, icon, row, text, text_input,
 };
 
-use crate::app::{AGAIN, Act, App, Command, FIND, Go, Item, LISTS, NAMING, Naming, On, PASS, Page, REPLACE, SYNC_SERVER, SYNC_TOKEN, SYNC_VAULT, SyncStatus, TITLE, UNLOCK, Updates, VaultDialog, block_key, field_key, here_key, vault_name};
+use crate::app::{AGAIN, Act, App, Command, FIND, Go, Item, LISTS, NAMING, Naming, On, PASS, Page, REPLACE, SYNC_SERVER, SYNC_TOKEN, SYNC_VAULT, ServerUpdate, SyncStatus, TITLE, UNLOCK, Updates, VaultDialog, block_key, field_key, here_key, vault_name};
 use crate::history::{self, Change};
 use crate::journal::Backlink;
 use crate::{format, icons, journal, map, map_view, search, stats, task, update};
@@ -1573,11 +1573,34 @@ fn settings(s: &App, t: &Theme, w: f32, h: f32) -> El {
         .child(text(sync_note).font(theme::SMALL).color(t.muted).wrap());
     let status = row().w_full().min_h(44.0).py(6.0).gap(16.0).items_center().child(status_words)
         .child(off(button("sync-now", "Sync now", t, |s, tx| s.sync_now(tx)), s.sync_status != SyncStatus::Syncing));
+    // The server updates itself from here: any device can ask, and the server
+    // installs only the signed release (SYNC.md). The note says what it last
+    // reported; checking its version happens when these settings open.
+    // As typed, like Sync now: asking applies the fields before it asks.
+    let server_typed = !s.sync_server.text.trim().is_empty() && !s.sync_token.text.trim().is_empty();
+    let server_note = match &s.server_update {
+        ServerUpdate::Unknown => if server_typed { "Not checked".into() } else { "Set up sync above".into() },
+        ServerUpdate::Checking => "Checking…".into(),
+        ServerUpdate::Known(v) => format!("Version {v}"),
+        ServerUpdate::Current(v) => format!("Version {v} · newest"),
+        ServerUpdate::Updating(to) if to.is_empty() => "Updating…".into(),
+        ServerUpdate::Updating(to) => format!("Updating to {to}…"),
+        ServerUpdate::Updated(v) => format!("Updated to {v}"),
+        ServerUpdate::Failed(e) => e.clone(),
+        ServerUpdate::TooOld => "Too old to update itself — update it on its host once".into(),
+    };
+    let server_words = col().grow(1.0).min_w(0.0).gap(2.0)
+        .child(text("Server update").font(theme::LABEL).color(t.ink))
+        .child(text(server_note).font(theme::SMALL).color(t.muted).wrap());
+    let server_busy = s.server_update == ServerUpdate::Checking;
+    let server_row = row().w_full().min_h(44.0).py(6.0).gap(16.0).items_center().child(server_words)
+        .child(off(button("update-server", "Update server", t, |s, _| s.update_server_now()), server_typed && !server_busy && s.server_update != ServerUpdate::TooOld));
     let sync = group("Sync", vec![
         sync_field(SYNC_SERVER, &s.sync_server, "Server", "Your server’s address", "https://whorl.example.com", App::sync_server_field, false),
         sync_field(SYNC_TOKEN, &s.sync_token, "Token", "From your server", "Paste the token from your server", App::sync_token_field, true),
         sync_field(SYNC_VAULT, &s.sync_vault, "Vault on server", "Same on every device", "Journal", App::sync_vault_field, false),
         status,
+        server_row,
     ]);
 
     let line = || el().a11y_hidden().w_full().h(1.0).my(12.0).fill(t.line);

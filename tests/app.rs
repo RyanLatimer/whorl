@@ -892,6 +892,47 @@ fn sync_is_in_the_settings_and_the_palette() {
 }
 
 #[test]
+fn updating_the_server_is_in_the_settings_and_the_palette() {
+    let mut w = Window::day("server-update-ui", "Now.\n");
+    w.click("settings-open");
+    assert!(w.rt.find("update-server").is_some());
+    assert_eq!(w.rt.state.server_update, whorl::app::ServerUpdate::Unknown);
+
+    // What the server answers is said in the settings.
+    let info = |version: &str, updating: bool, latest: Option<&str>, error: Option<&str>| {
+        whorl::sync::ServerResult {
+            attempt: 0,
+            result: Ok(whorl::sync::ServerOutcome::Info(whorl::sync::ServerInfo {
+                version: version.into(),
+                updating,
+                latest: latest.map(str::to_owned),
+                error: error.map(str::to_owned),
+            })),
+        }
+    };
+    w.rt.update(|s, _| s.server_done(info("0.9.2", false, None, None)));
+    assert_eq!(w.rt.state.server_update, whorl::app::ServerUpdate::Known("0.9.2".into()));
+    w.rt.update(|s, _| s.server_done(info("0.9.2", true, Some("0.10.0"), None)));
+    assert_eq!(w.rt.state.server_update, whorl::app::ServerUpdate::Updating("0.10.0".into()));
+    let updated = whorl::sync::ServerResult { attempt: 0, result: Ok(whorl::sync::ServerOutcome::Updated("0.10.0".into())) };
+    w.rt.update(|s, _| s.server_done(updated));
+    assert_eq!(w.rt.state.server_update, whorl::app::ServerUpdate::Updated("0.10.0".into()));
+    // A stale answer (another look was asked for since) lands nowhere.
+    let stale = whorl::sync::ServerResult { attempt: 99, result: Ok(whorl::sync::ServerOutcome::TooOld) };
+    w.rt.update(|s, _| s.server_done(stale));
+    assert_eq!(w.rt.state.server_update, whorl::app::ServerUpdate::Updated("0.10.0".into()));
+    w.rt.update(|s, _| s.server_done(whorl::sync::ServerResult { attempt: 0, result: Ok(whorl::sync::ServerOutcome::TooOld) }));
+    assert_eq!(w.rt.state.server_update, whorl::app::ServerUpdate::TooOld);
+    w.click("settings-close");
+
+    // In the palette, under Ctrl+K.
+    w.ctrl('k');
+    w.write("update server");
+    let offers = &w.rt.state.palette.as_ref().unwrap().offers;
+    assert!(offers.iter().any(|o| o.label == "Update server"));
+}
+
+#[test]
 fn notes_sort_by_name_or_last_edited() {
     let mut w = Window::day("sort", "Now.\n");
     let (b, a, c) = (w.note("Bread"), w.note("apples"), w.note("Cheese"));

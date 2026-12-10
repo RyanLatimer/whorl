@@ -131,6 +131,37 @@ fn sync_message(err: &str) -> String {
     }
 }
 
+/// What a failed server update says in the settings: the server's own plain
+/// sentences as they are, the familiar ones mapped for token and offline.
+fn server_message(err: &str) -> String {
+    if err.contains("token") {
+        "The server doesn’t recognise this token — check it and sync again.".into()
+    } else if sync::Outcome::offline(err) {
+        "Couldn’t reach the server.".into()
+    } else {
+        err.to_owned()
+    }
+}
+
+/// What's known about the server itself, for the settings to say.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ServerUpdate {
+    /// Not looked at this time the settings have been open.
+    Unknown,
+    Checking,
+    /// The server's version, from asking it; whether it's newest isn't known.
+    Known(String),
+    /// Asked to update, and the server already was the newest.
+    Current(String),
+    /// An update is under way on the server, to this version.
+    Updating(String),
+    /// The server is now this version, having been updated from here.
+    Updated(String),
+    Failed(String),
+    /// The server predates updating itself (no `/api/update` endpoints).
+    TooOld,
+}
+
 /// What's known about a newer version, for the settings to say.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Updates {
@@ -352,6 +383,8 @@ pub enum Command {
     Footnote,
     /// Syncing with the server now.
     SyncNow,
+    /// Updating the server itself to the newest release.
+    UpdateServer,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -416,6 +449,9 @@ pub struct App {
     sync_state: SyncState,
     /// The token as prefs has it, so a change in the field is only written once.
     sync_saved_token: String,
+    pub server_update: ServerUpdate,
+    /// Which server look/update is running, so a stale answer lands nowhere.
+    server_gen: u64,
     /// A sync is running on its thread.
     syncing: bool,
     /// When to sync next in the background, and which attempt is running.
@@ -554,6 +590,8 @@ impl App {
             sync_status,
             sync_state,
             sync_saved_token,
+            server_update: ServerUpdate::Unknown,
+            server_gen: 0,
             syncing: false,
             sync_at: None,
             sync_gen: 0,
@@ -2217,6 +2255,9 @@ impl App {
                 self.syncing = false;
                 self.sync_gen += 1;
             }
+            // The server this state was about is another one now.
+            self.server_gen += 1;
+            self.server_update = ServerUpdate::Unknown;
             let _ = self.sync_state.save(&self.journal.folder);
             #[cfg(target_arch = "wasm32")]
             crate::web::remember_state(&self.journal.folder);
@@ -2234,6 +2275,13 @@ impl App {
     fn sync_after_change(&mut self, tx: &mut Tx) {
         if self.sync_configured() {
             self.schedule_sync(tx, tx.clock() + SYNC_AFTER_SAVE);
+        }
+    }
+
+    /// Syncs at the next frame, which the change that asks for it brings.
+    fn sync_next_frame(&mut self) {
+        if self.sync_configured() {
+            self.sync_at = Some(0.0);
         }
     }
 
@@ -2332,6 +2380,8 @@ impl App {
     /// This vault's sync settings, shown in its fields. Used when another vault opens.
     fn refresh_sync_fields(&mut self) {
         self.sync_gen += 1;
+        self.server_gen += 1;
+        self.server_update = ServerUpdate::Unknown;
         self.syncing = false;
         self.sync_at = None;
         self.sync_server = TextEdit::new(self.sync_state.server.clone());
@@ -2346,6 +2396,56 @@ impl App {
             self.updates = Updates::Checking;
             update::look_now();
         }
+    }
+
+    /// Asks the server its version when the settings open, unless this
+    /// device is already asking it something.
+    pub fn check_server(&mut self) {
+        if self.server_update == ServerUpdate::Checking || !self.sync_configured() {
+            return;
+        }
+        self.server_update = ServerUpdate::Checking;
+        self.server_gen += 1;
+        sync::spawn_server(self.sync_state.clone(), self.sync_saved_token.clone(), self.server_gen, false);
+    }
+
+    /// Asks the server to update itself to the newest release, with what's in
+    /// the settings fields. The asking runs in the background and polls: the
+    /// server is briefly unreachable while it replaces itself.
+    pub fn update_server_now(&mut self) {
+        if !self.apply_sync_fields() {
+            self.server_update = ServerUpdate::Failed("Vault names can hold letters, numbers, spaces, - and _.".into());
+            return;
+        }
+        if !self.sync_configured() {
+            self.server_update = ServerUpdate::Failed("Set up sync first — the server to update is the one in the fields above.".into());
+            return;
+        }
+        self.server_update = ServerUpdate::Checking;
+        self.server_gen += 1;
+        sync::spawn_server(self.sync_state.clone(), self.sync_saved_token.clone(), self.server_gen, true);
+    }
+
+    /// A background server look/update finished.
+    pub fn server_done(&mut self, done: sync::ServerResult) {
+        if done.attempt != self.server_gen {
+            return;
+        }
+        self.server_update = match done.result {
+            Ok(sync::ServerOutcome::Info(info)) => {
+                if info.updating {
+                    ServerUpdate::Updating(info.latest.clone().unwrap_or_default())
+                } else if let Some(error) = info.error {
+                    ServerUpdate::Failed(server_message(&error))
+                } else {
+                    ServerUpdate::Known(info.version)
+                }
+            }
+            Ok(sync::ServerOutcome::Current(version)) => ServerUpdate::Current(version),
+            Ok(sync::ServerOutcome::Updated(version)) => ServerUpdate::Updated(version),
+            Ok(sync::ServerOutcome::TooOld) => ServerUpdate::TooOld,
+            Err(e) => ServerUpdate::Failed(server_message(&e)),
+        };
     }
 
     /// `None` follows the system.
@@ -2733,7 +2833,7 @@ impl App {
 
     /// What the palette offers for what's typed in it.
     fn offers(&self, typed: &str) -> Vec<Offer> {
-        let mut commands = vec![Command::New, Command::Today, Command::Home, Command::NewFolder, Command::Folder, Command::Alone, Command::Fold, Command::Map, Command::VaultMap, Command::Sidebar, Command::Dark, Command::Spelling, Command::Bigger, Command::Smaller, Command::Find, Command::Stats, Command::Keys, Command::Settings, Command::Reveal, Command::Updates, Command::SyncNow];
+        let mut commands = vec![Command::New, Command::Today, Command::Home, Command::NewFolder, Command::Folder, Command::Alone, Command::Fold, Command::Map, Command::VaultMap, Command::Sidebar, Command::Dark, Command::Spelling, Command::Bigger, Command::Smaller, Command::Find, Command::Stats, Command::Keys, Command::Settings, Command::Reveal, Command::Updates, Command::SyncNow, Command::UpdateServer];
         if update::can() && self.update.is_none() {
             commands.push(Command::Check);
         }
@@ -3479,10 +3579,12 @@ impl App {
         let name = journal::safe(&name.text);
         let Some(was) = folder else {
             let new = self.journal.notes_folder().join(&name);
-            if let Err(e) = crate::vfs::create_dir_all(&new) {
+            // Its marker, so the folder syncs while it's empty.
+            if let Err(e) = crate::vfs::create_dir_all(&new).and_then(|()| crate::vfs::write(new.join(sync::FOLDER_MARK), b"")) {
                 return self.say(format!("Couldn’t make “{name}”: {e}."));
             }
             self.journal.folders.insert(new.clone());
+            self.sync_next_frame();
             if let Some(note) = note {
                 self.move_note(note, &new);
             }
@@ -3507,6 +3609,7 @@ impl App {
             self.page = Page::Note(to.join(rest));
         }
         self.journal.refresh();
+        self.sync_next_frame();
     }
 
     pub fn move_note(&mut self, page: Page, folder: &Path) {
@@ -3535,6 +3638,7 @@ impl App {
         }
         // So you can see where it went.
         self.set_closed(folder, false);
+        self.sync_next_frame();
     }
 
     /// A folder goes to the Deleted folder with everything in it.
@@ -3638,6 +3742,9 @@ impl App {
             }
             Command::Settings => {
                 self.settings = !self.settings;
+                if self.settings {
+                    self.check_server();
+                }
                 return;
             }
             Command::Check => {
@@ -3664,6 +3771,10 @@ impl App {
                 let _ = self.prefs.set("updates", &on);
             }
             Command::SyncNow => self.sync_now(tx),
+            Command::UpdateServer => {
+                self.settings = true;
+                self.update_server_now();
+            }
             Command::Spelling => {
                 let on = !self.spelling;
                 self.set_spelling(on);
@@ -3798,6 +3909,7 @@ impl Command {
             Command::Check => "Check for updates",
             Command::Settings => "Settings",
             Command::SyncNow => "Sync now",
+            Command::UpdateServer => "Update server",
             Command::Restart => "Restart to update",
             Command::Pin if s.is_pinned(&s.page) => "Unpin this page",
             Command::Pin => "Pin this page",
@@ -3835,6 +3947,7 @@ impl Command {
             Command::Check => &["upgrade", "version", "new version", "update now"],
             Command::Settings => &["preferences", "options", "config", "theme", "text size"],
             Command::SyncNow => &["sync", "server", "upload", "download", "whorl-server"],
+            Command::UpdateServer => &["server", "upgrade server", "whorl-server", "new server version"],
             Command::Spelling => &["spelling", "typos", "misspelt", "dictionary"],
             Command::Pin => &["unpin", "bookmark", "top", "favourite"],
             Command::ExportPdf => &["save", "pdf file", "share", "export as pdf"],

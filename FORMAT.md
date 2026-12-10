@@ -1,6 +1,6 @@
 # The .whorl format
 
-A day is `YYYY-MM-DD.whorl` at the top of the vault; a note is the same, named after its title, in `Notes/` (or a folder inside it). Both are UTF-8 Markdown, unless the vault is encrypted (see the end). A note starts with its title as a `# ` heading.
+A day is `YYYY-MM-DD.whorl` at the top of the vault; a note is the same, named after its title, in `Notes/` (or a folder inside it). Each folder in `Notes/` holds an empty `.folder` file, which stands for the folder when syncing (an empty folder syncs too). Both are UTF-8 Markdown, unless the vault is encrypted (see the end). A note starts with its title as a `# ` heading.
 
 ```
 Walked to work the long way today.

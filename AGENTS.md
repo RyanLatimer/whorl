@@ -1,6 +1,8 @@
 # Cutting a release
 
-1. Bump the version in `Cargo.toml`, `Cargo.lock` (`cargo check` updates it) and
+1. Bump the version in `Cargo.toml`, `Cargo.lock` (`cargo check` updates it),
+   `server/Cargo.toml` and `server/Cargo.lock` (the server updates itself by the same
+   version, so the two move together; `cargo check` in `server/` updates its lock) and
    `android/app/build.gradle.kts` (`versionName`, and `versionCode` up by one). Commit as
    `release X.Y.Z`.
 2. Tag `vX.Y.Z` and push the commit and the tag. The tag runs `.github/workflows/build.yml`,

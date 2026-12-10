@@ -73,5 +73,7 @@ pub fn program(init: fn() -> App) -> rune::App<App> {
             update::start(move |news| tell_updates.update(move |s, _| s.updated(news)));
             let tell_sync = handle.clone();
             crate::sync::start(move |done| tell_sync.update(move |s, tx| s.sync_done(tx, done)));
+            let tell_server = handle.clone();
+            crate::sync::start_server(move |done| tell_server.update(move |s, _| s.server_done(done)));
         })
 }

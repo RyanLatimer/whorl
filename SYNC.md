@@ -12,6 +12,8 @@ Paths are relative to the vault, with `/` between parts, and everything is case-
 
 and none of these hold: a part is empty, starts with `.` (so `.history/`, `.sync/`, `.hidden/` and dotfiles never sync), or is over 255 bytes; the path contains `\` or a NUL; the name ends `.part` or `.tmp`.
 
+Besides those, a folder's marker syncs: a path whose last part is exactly `.folder`, with at least one part before it and none of those empty, starting with `.` or over 255 bytes. Clients keep an empty `.folder` in every folder under `Notes/`, so a folder syncs while it's empty and a deleted or renamed folder goes everywhere; clients remove a folder a pulled delete leaves empty (never `Notes`, `Deleted` or `Attachments` themselves). Servers from before markers refuse them (`400`, the whole batch), so clients send them only to a server whose `GET /api/server` says `"folders": true`.
+
 Nothing else. Sealed pages sync sealed, so the server never sees them. Hash = lowercase hex SHA-256 of the bytes.
 
 ## Server
@@ -41,8 +43,16 @@ Every `/api` request needs `Authorization: Bearer <token>`, or it gets `401`. Pa
 | `DELETE /api/v/<vault>/file/<path>` | Header `X-Base` as above. Moves the file to trash and logs a null hash. Answers `{"rev":…,"hash":null}`; `409` as above. |
 | `POST /api/v/<vault>/files` | Batched read. Body is JSON `{"paths":[…]}`, answered `200` with `{"files":[{"path":…,"hash":…,"body":…}]}` — one entry per path asked, in the order asked, `body` the file's bytes in base64 (`hash`/`body` null = absent or deleted; `hash` set with `body` null = logged but missing on disk). The total body bytes in one answer are capped at 4 MiB (4,194,304): the answer stops at a whole file past the cap, so it may be a prefix of what was asked — ask again with the rest. If the first file alone is over the cap the answer's `files` is empty; fetch that one with the single-file `GET`. A non-syncing path or bad JSON: `400`, nothing served. |
 | `POST /api/v/<vault>/writes` | Batched write. Body is JSON `{"ops":[{"path":…,"base":…,"body":…}]}`: `base` is the hash last saw or null for a new file, `body` the bytes in base64 or null for a delete. Answered `200` with `{"rev":M,"results":[…]}` — one result per op, in order: `{"path":…,"status":"ok","rev":…,"hash":…}` or `{"path":…,"status":"conflict","hash":…}` (the server's current hash, null if absent), exactly as the single endpoints decide, same bytes making no new rev. Ops are applied in order under the vault lock, each base checked against what is there then (earlier ops in the same batch included); a conflict does not stop the rest. Every op is validated first: a non-syncing path, missing `body`, or bad base64 is `400` and nothing lands. Clients keep one request to about 4 MiB of file bytes (one larger file goes alone). |
+| `GET /api/server` | `{"version":…,"folders":true,"updating":bool,"latest":…,"error":…}`: this server's version, that it takes `.folder` markers, whether a self-update is under way, the version it's installing, and why the last attempt failed (`null`s when there is nothing to say). |
+| `POST /api/update` | Ask the server to update itself to the newest signed release (below). `200 {"status":"current","version":…}` when it already is newest; `202 {"status":"updating","version":…,"latest":…}` when an install has started in the background (asking again while one runs answers the same); `502 {"status":"failed","error":…}` when the release list couldn't be fetched or verified. Versions are the release version (`latest.txt`'s), which the server's own version tracks. Older servers answer `404` to both endpoints. |
 
 Older servers answer `404` to the two `POST` endpoints; clients then fall back to the single-file ones above, and everything else is unchanged.
+
+### Updating the server
+
+Any device token can ask (`POST /api/update` is authorization as it stands; there are no admin tokens). The server then does what the desktop apps do in `src/update.rs`: fetch `latest.txt` and its minisignature from `--update-url` (default the release site), verify the signature against the key built into it, and only then download the `server` line's archive — `whorl-server-linux-x86_64.tar.gz`, holding the `whorl-server` binary and the `web/` folder — check its SHA-256 against the signed list, unpack it beside itself, confirm the new binary runs (`--help`), swap binary and web app for the old pair (the old pair is kept beside them until both have landed, so a failure puts it back), and `exec` the new binary with the same arguments. Syncing is unreachable for the seconds that takes; clients polling `GET /api/server` treat a failed fetch then as expected and settle when the version changes or `error` says why not. Where the program or web folder can't be written (a read-only install), the attempt fails with that said in `error` and the old server keeps running; the Docker and systemd setups in `server/` keep both writable (`/opt/whorl` in the image, the state directory). A server with no web folder updates only its binary.
+
+A server that predates these endpoints answers `404`; clients say so and point at updating it on its host once.
 
 `GET changes`, `GET vaults` and both batch answers are gzipped when the client sends `Accept-Encoding: gzip` and the answer is at least 512 bytes (`Content-Encoding: gzip`); otherwise they go out plain. Requests are never compressed.
 
@@ -51,13 +61,13 @@ Anything else under `/` serves the web app (GET/HEAD) from `--web`/`WHORL_WEB` (
 ### Running it
 
 ```
-whorl-server [--data DIR] [--port PORT] [--listen HOST] [--web DIR]
+whorl-server [--data DIR] [--port PORT] [--listen HOST] [--web DIR] [--update-url URL] [--update-key KEY]
 whorl-server add-device NAME        # prints a token, once; a name again replaces its token
 whorl-server remove-device NAME
 whorl-server devices
 ```
 
-Defaults: data `./data`, port 8080, listen `127.0.0.1`. Env `WHORL_DATA`/`WHORL_PORT`/`WHORL_LISTEN`/`WHORL_WEB` also work.
+Defaults: data `./data`, port 8080, listen `127.0.0.1`, update URL the release site. Env `WHORL_DATA`/`WHORL_PORT`/`WHORL_LISTEN`/`WHORL_WEB`/`WHORL_UPDATE_URL`/`WHORL_UPDATE_KEY` also work.
 
 ## Clients
 

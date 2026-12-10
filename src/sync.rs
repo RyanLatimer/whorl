@@ -18,10 +18,15 @@ pub fn hash(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The empty file in every folder under `Notes` that stands for the folder, so
+/// empty folders sync too. Never shown.
+pub const FOLDER_MARK: &str = ".folder";
+
 /// Whether `path` (relative to the vault, with `/` between parts) is one that syncs,
 /// as SYNC.md sets out: `.whorl-lock`, every `*.whorl`, and everything in
 /// `Attachments/`, with no part empty, starting with `.` or over 255 bytes, no
-/// `\` or NUL, and no `.part`/`.tmp` name. All case-sensitive.
+/// `\` or NUL, and no `.part`/`.tmp` name; and a folder's `.folder` marker. All
+/// case-sensitive.
 pub fn is_syncable(path: &str) -> bool {
     if path == ".whorl-lock" {
         return true;
@@ -30,14 +35,17 @@ pub fn is_syncable(path: &str) -> bool {
         return false;
     }
     let parts: Vec<&str> = path.split('/').collect();
+    let (name, folders) = parts.split_last().unwrap_or((&"", &[]));
+    if !folders.is_empty() && *name == FOLDER_MARK && folders.iter().all(|p| !p.is_empty() && !p.starts_with('.') && p.len() <= 255) {
+        return true;
+    }
     if parts.iter().any(|p| p.is_empty() || p.starts_with('.') || p.len() > 255) {
         return false;
     }
-    let name = parts[parts.len() - 1];
     if name.ends_with(".part") || name.ends_with(".tmp") {
         return false;
     }
-    (parts.len() > 1 && parts[0] == "Attachments") || name.ends_with(".whorl")
+    (!folders.is_empty() && parts[0] == "Attachments") || name.ends_with(".whorl")
 }
 
 /// Percent-encodes `path` for a URL, keeping `/` between its parts.
@@ -177,6 +185,11 @@ pub trait Server {
     /// Every path's bytes, in the order asked (None where the server hasn't got it).
     fn fetch_many(&self, vault: &str, paths: &[String]) -> Result<Vec<Option<Vec<u8>>>, String> {
         paths.iter().map(|p| self.fetch(vault, p)).collect()
+    }
+
+    /// Whether the server takes `.folder` markers (older ones refuse them).
+    fn takes_folders(&self) -> bool {
+        true
     }
 
     /// One outcome per op, in order; a conflict doesn't stop the rest.
@@ -426,6 +439,27 @@ pub fn scan(folder: &Path) -> BTreeMap<String, String> {
     found
 }
 
+/// Gives every folder under `Notes` its marker, so folders made before
+/// markers, or outside Whorl, sync too.
+pub fn mark_folders(folder: &Path) {
+    let mut dirs = vec![folder.join("Notes")];
+    while let Some(dir) = dirs.pop() {
+        for entry in crate::vfs::read_dir(&dir).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) && !entry.file_name().to_string_lossy().starts_with('.') {
+                let mark = entry.path().join(FOLDER_MARK);
+                if !crate::vfs::exists(&mark) {
+                    let _ = crate::vfs::write(&mark, b"");
+                }
+                dirs.push(entry.path());
+            }
+        }
+    }
+}
+
+fn is_mark(path: &str) -> bool {
+    path.rsplit('/').next() == Some(FOLDER_MARK)
+}
+
 /// What's at `path` in the vault, or nothing if it isn't there.
 pub fn read_local(folder: &Path, path: &str) -> Option<Vec<u8>> {
     crate::vfs::read(folder.join(path)).ok()
@@ -457,7 +491,7 @@ pub fn delete_local(folder: &Path, path: &str) -> std::io::Result<()> {
         Err(e) => return Err(e),
     }
     let mut dir = folder.join(path);
-    while dir.pop() && dir.parent().is_some_and(|p| p != folder) && dir.starts_with(folder) {
+    while dir.pop() && dir != folder && dir.parent().is_some_and(|p| p != folder) && dir.starts_with(folder) {
         let empty = crate::vfs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_none());
         if !empty || crate::vfs::remove_dir(&dir).is_err() {
             break;
@@ -578,6 +612,7 @@ pub fn sync_once(folder: &Path, state: &mut SyncState, server: &dyn Server) -> R
     // our push and that we have not seen, so one more pull (since the last
     // `changes`) confirms it and brings rev up to date.
     let mut since = state.rev;
+    let mut takes_folders = None;
     for _ in 0..4 {
         out.complete = true;
         let changes = server.changes(&state.vault, since, &state.etag)?;
@@ -632,8 +667,13 @@ pub fn sync_once(folder: &Path, state: &mut SyncState, server: &dyn Server) -> R
         since = changes.rev;
         save_state(folder, state);
 
-        // Push whatever's here that the base doesn't have, in batches.
-        let here = scan(folder);
+        // Push whatever's here that the base doesn't have, in batches. Folder
+        // markers only go to a server that takes them, asked once.
+        mark_folders(folder);
+        let mut here = scan(folder);
+        if here.keys().any(|p| is_mark(p) && !state.base.contains_key(p)) && !*takes_folders.get_or_insert_with(|| server.takes_folders()) {
+            here.retain(|p, _| !is_mark(p) || state.base.contains_key(p));
+        }
         let mut paths: Vec<String> = here.keys().chain(state.base.keys()).cloned().collect();
         paths.sort();
         paths.dedup();
@@ -828,6 +868,213 @@ pub fn spawn(folder: PathBuf, state: SyncState, token: String, attempt: u64) {
     });
 }
 
+// ---- updating the server itself ----
+//
+// Any client can ask its server to update itself: `POST /api/update` there
+// checks the signed release, installs a newer server in the background and
+// answers 202; the client then polls `GET /api/server` until the version
+// changes (or the server reports why it couldn't). An older server answers
+// 404 to both, which is `ServerOutcome::TooOld` here.
+
+/// What `GET /api/server` answers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerInfo {
+    pub version: String,
+    pub updating: bool,
+    pub latest: Option<String>,
+    pub error: Option<String>,
+}
+
+/// How asking the server about itself (or to update) came out.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ServerOutcome {
+    /// Just looked: here's the server's state.
+    Info(ServerInfo),
+    /// Asked to update, and this already is the newest server.
+    Current(String),
+    /// Asked to update, and the server is now this version.
+    Updated(String),
+    /// The server has no `/api/update` endpoints: it predates updating itself.
+    TooOld,
+}
+
+/// A background server look/update's answer, with its attempt.
+pub struct ServerResult {
+    pub attempt: u64,
+    pub result: Result<ServerOutcome, String>,
+}
+
+/// Polls 3 s apart while the server updates: five minutes in all.
+const SERVER_POLL_TRIES: usize = 100;
+
+fn parse_server_info(bytes: &[u8]) -> Result<ServerInfo, String> {
+    let bad = |what: &str| format!("the server's answer didn't read: {what}");
+    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| bad(&e.to_string()))?;
+    let text = |key: &str| match value.get(key) {
+        Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+        Some(serde_json::Value::Null) | None => Ok(None),
+        _ => Err(bad(key)),
+    };
+    Ok(ServerInfo {
+        version: text("version")?.ok_or_else(|| bad("version"))?,
+        updating: value.get("updating").and_then(|v| v.as_bool()).ok_or_else(|| bad("updating"))?,
+        latest: text("latest")?,
+        error: text("error")?,
+    })
+}
+
+fn server_error(status: u16, bytes: &[u8]) -> String {
+    match status {
+        401 => "the server said the token isn't one of its devices".into(),
+        _ => serde_json::from_slice::<serde_json::Value>(bytes)
+            .ok()
+            .and_then(|v| v.get("error")?.as_str().map(str::to_owned))
+            .unwrap_or_else(|| format!("the server answered {status}")),
+    }
+}
+
+/// Whether a `GET /api/server` answer says the server takes `.folder` markers.
+fn folders_in(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|v| v["folders"] == true)
+}
+
+/// What `GET /api/server` answered.
+fn info_answer(status: u16, bytes: &[u8]) -> Result<ServerOutcome, String> {
+    match status {
+        200 => Ok(ServerOutcome::Info(parse_server_info(bytes)?)),
+        404 => Ok(ServerOutcome::TooOld),
+        _ => Err(server_error(status, bytes)),
+    }
+}
+
+/// What `POST /api/update` answered. An install under way is `Info` with
+/// `updating` set, at the version to poll away from.
+fn update_answer(status: u16, bytes: &[u8]) -> Result<ServerOutcome, String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).unwrap_or_default();
+    let text = |key: &str| value.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+    match status {
+        200 => Ok(ServerOutcome::Current(text("version").unwrap_or_default())),
+        202 => Ok(ServerOutcome::Info(ServerInfo { version: text("version").unwrap_or_default(), updating: true, latest: text("latest"), error: None })),
+        404 => Ok(ServerOutcome::TooOld),
+        _ => Err(server_error(status, bytes)),
+    }
+}
+
+/// What one look while the server updates settles: `None` while it's still
+/// under way, or away (restarting), which is expected.
+fn settled(from: &str, look: Result<ServerOutcome, String>) -> Option<Result<ServerOutcome, String>> {
+    let Ok(ServerOutcome::Info(info)) = look else { return None };
+    if info.version != from {
+        Some(Ok(ServerOutcome::Updated(info.version)))
+    } else if info.updating {
+        None
+    } else {
+        Some(Err(info.error.unwrap_or_else(|| "the server stopped updating without a new version".into())))
+    }
+}
+
+const STILL_UPDATING: &str = "the server is still updating — give it a minute, then check again";
+
+/// Looks at the server, or asks it to update and polls until it has.
+#[cfg(not(target_arch = "wasm32"))]
+fn server_blocking(state: &SyncState, token: &str, update: bool) -> Result<ServerOutcome, String> {
+    let server = UreqServer::new(&state.server, token);
+    let look = || {
+        let (status, bytes, _) = server.send(server.agent.get(&format!("{}/api/server", server.base)))?;
+        info_answer(status, &bytes)
+    };
+    if !update {
+        return look();
+    }
+    let (status, bytes) = server.post(&format!("{}/api/update", server.base), b"")?;
+    let from = match update_answer(status, &bytes)? {
+        ServerOutcome::Info(info) => info.version,
+        done => return Ok(done),
+    };
+    for _ in 0..SERVER_POLL_TRIES {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        if let Some(done) = settled(&from, look()) {
+            return done;
+        }
+    }
+    Err(STILL_UPDATING.into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static SERVER_TELL: OnceLock<Box<dyn Fn(ServerResult) + Send + Sync>> = OnceLock::new();
+
+/// Says what a background server look/update finished with. Set once, at startup.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn start_server(tell: impl Fn(ServerResult) + Send + Sync + 'static) {
+    let _ = SERVER_TELL.set(Box::new(tell));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn spawn_server(state: SyncState, token: String, attempt: u64, update: bool) {
+    let _ = std::thread::Builder::new().name("server-update".into()).spawn(move || {
+        let result = server_blocking(&state, &token, update);
+        if let Some(tell) = SERVER_TELL.get() {
+            tell(ServerResult { attempt, result });
+        }
+    });
+}
+
+/// A pause in a browser, so polling the server while it updates is paced.
+#[cfg(target_arch = "wasm32")]
+async fn sleep_ms(ms: i32) {
+    let Some(window) = web_sys::window() else { return };
+    let promise = js_sys::Promise::new(&mut |resolve, _| {
+        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn server_web(state: &SyncState, token: &str, update: bool) -> Result<ServerOutcome, String> {
+    let url = |rest: &str| format!("{}/api/{rest}", state.server.trim_end_matches('/'));
+    let look = || async {
+        let (status, bytes) = http("GET", &url("server"), token, None, None).await?;
+        info_answer(status, &bytes)
+    };
+    if !update {
+        return look().await;
+    }
+    let (status, bytes) = http("POST", &url("update"), token, None, None).await?;
+    let from = match update_answer(status, &bytes)? {
+        ServerOutcome::Info(info) => info.version,
+        done => return Ok(done),
+    };
+    for _ in 0..SERVER_POLL_TRIES {
+        sleep_ms(3_000).await;
+        if let Some(done) = settled(&from, look().await) {
+            return done;
+        }
+    }
+    Err(STILL_UPDATING.into())
+}
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static SERVER_TELL: std::cell::RefCell<Option<Box<dyn Fn(ServerResult)>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn start_server(tell: impl Fn(ServerResult) + 'static) {
+    SERVER_TELL.with(|slot| *slot.borrow_mut() = Some(Box::new(tell)));
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn spawn_server(state: SyncState, token: String, attempt: u64, update: bool) {
+    wasm_bindgen_futures::spawn_local(async move {
+        let result = server_web(&state, &token, update).await;
+        SERVER_TELL.with(|slot| {
+            if let Some(tell) = slot.borrow().as_ref() {
+                tell(ServerResult { attempt, result });
+            }
+        });
+    });
+}
+
 /// One request to the server, with the token and, for a write, the base hash. `offline:` when
 /// the browser couldn't reach it, as the desktop client says the same.
 #[cfg(target_arch = "wasm32")]
@@ -1002,6 +1249,7 @@ async fn sync_web(folder: &Path, mut state: SyncState, token: &str) -> Result<Ou
     let when = now_stamp();
     let mut out = Outcome { pulled: 0, pushed: 0, conflicts: vec![], complete: true, state: state.clone() };
     let mut since = state.rev;
+    let mut takes_folders = None;
     for _ in 0..4 {
         out.complete = true;
         let url = url_for(&state, &format!("changes?since={since}"));
@@ -1067,7 +1315,17 @@ async fn sync_web(folder: &Path, mut state: SyncState, token: &str) -> Result<Ou
         since = changes.rev;
         save_state(folder, &state);
 
-        let here = scan(folder);
+        mark_folders(folder);
+        let mut here = scan(folder);
+        if here.keys().any(|p| is_mark(p) && !state.base.contains_key(p)) {
+            if takes_folders.is_none() {
+                let answer = http("GET", &format!("{}/api/server", state.server.trim_end_matches('/')), token, None, None).await;
+                takes_folders = Some(answer.is_ok_and(|(status, bytes)| status == 200 && folders_in(&bytes)));
+            }
+            if takes_folders == Some(false) {
+                here.retain(|p, _| !is_mark(p) || state.base.contains_key(p));
+            }
+        }
         let mut paths: Vec<String> = here.keys().chain(state.base.keys()).cloned().collect();
         paths.sort();
         paths.dedup();
@@ -1283,6 +1541,10 @@ impl UreqServer {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Server for UreqServer {
+    fn takes_folders(&self) -> bool {
+        self.send(self.agent.get(&format!("{}/api/server", self.base))).is_ok_and(|(status, bytes, _)| status == 200 && folders_in(&bytes))
+    }
+
     fn changes(&self, vault: &str, since: u64, etag: &str) -> Result<Changes, String> {
         let mut req = self.agent.get(&self.url(vault, &format!("changes?since={since}")));
         if !etag.is_empty() {
@@ -1423,10 +1685,10 @@ mod tests {
 
     #[test]
     fn what_syncs_is_what_sync_md_says() {
-        for path in ["2026-12-07.whorl", "Notes/Bread.whorl", "Notes/Food/Soup.whorl", "Attachments/2026-12-09-143210.png", "Attachments/a/b.gif", ".whorl-lock"] {
+        for path in ["2026-12-07.whorl", "Notes/Bread.whorl", "Notes/Food/Soup.whorl", "Attachments/2026-12-09-143210.png", "Attachments/a/b.gif", ".whorl-lock", "Notes/Food/.folder", "Deleted/Food/.folder"] {
             assert!(is_syncable(path), "{path}");
         }
-        for path in [".history/2026-12-07.whorl/x.whorl", ".whorl-sync", ".sync/log", "Notes/Bread.whorl.part", "Attachments/x.png.tmp", "README.md", "../evil.whorl", ".hidden/Notes/x.whorl", ""] {
+        for path in [".history/2026-12-07.whorl/x.whorl", ".whorl-sync", ".sync/log", "Notes/Bread.whorl.part", "Attachments/x.png.tmp", "README.md", "../evil.whorl", ".hidden/Notes/x.whorl", "", ".folder", ".history/Notes/.folder", "Notes/.folder/x.whorl", "Notes//.folder"] {
             assert!(!is_syncable(path), "{path}");
         }
     }
@@ -1534,6 +1796,7 @@ mod tests {
         put(&folder, "2026-12-07.whorl", "Walked.\n");
         put(&folder, "Notes/Bread.whorl", "# Bread\n");
         put(&folder, "Attachments/cat.png", "?PNG");
+        put(&folder, "Notes/Kitchen/.folder", "");
         put(&folder, ".history/2026-12-07.whorl/2026-12-07 14.03.22.whorl", "Old.\n");
         put(&folder, "Notes/Bread.whorl.part", "half");
         put(&folder, ".whorl-sync", "rev\t0\n");
@@ -1541,7 +1804,7 @@ mod tests {
         let found = scan(&folder);
         assert_eq!(
             found.keys().cloned().collect::<Vec<_>>(),
-            ["2026-12-07.whorl", "Attachments/cat.png", "Notes/Bread.whorl"]
+            ["2026-12-07.whorl", "Attachments/cat.png", "Notes/Bread.whorl", "Notes/Kitchen/.folder"]
         );
         assert_eq!(found["Notes/Bread.whorl"], hash(b"# Bread\n"));
         crate::vfs::remove_dir_all(folder).unwrap();
@@ -1782,6 +2045,8 @@ mod tests {
         server.seed_gone("Notes/Kitchen/Cake.whorl");
         server.seed_gone("Notes/Kitchen/Tins/Big.whorl");
         server.seed_gone("Notes/Garden/Roses.whorl");
+        server.seed_gone("Notes/Kitchen/.folder");
+        server.seed_gone("Notes/Kitchen/Tins/.folder");
         server.seed("Deleted/Kitchen/Cake.whorl", "# Cake\n");
         sync_once(&folder, &mut state, &server).unwrap();
         assert!(!folder.join("Notes/Kitchen").exists());
@@ -1789,9 +2054,61 @@ mod tests {
         assert!(folder.join("Notes/Garden/Tulips.whorl").exists() && folder.join("Notes/Empty").is_dir());
         // Emptied, Notes itself stays.
         server.seed_gone("Notes/Garden/Tulips.whorl");
+        server.seed_gone("Notes/Garden/.folder");
         sync_once(&folder, &mut state, &server).unwrap();
         assert!(!folder.join("Notes/Garden").exists() && folder.join("Notes").is_dir());
         crate::vfs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn empty_folders_sync_by_their_markers() {
+        let (here, there) = (temp("marks-here"), temp("marks-there"));
+        let server = Fake::new();
+        let (mut mine, mut theirs) = (state_for(&here), state_for(&there));
+        crate::vfs::create_dir_all(here.join("Notes/Empty/Inner")).unwrap();
+        sync_once(&here, &mut mine, &server).unwrap();
+        assert!(server.files().contains_key("Notes/Empty/Inner/.folder"));
+        sync_once(&there, &mut theirs, &server).unwrap();
+        assert!(there.join("Notes/Empty/Inner").is_dir());
+        // Deleted here (moved to Deleted, markers and all): gone there too.
+        crate::vfs::create_dir_all(here.join("Deleted")).unwrap();
+        crate::vfs::rename(here.join("Notes/Empty"), here.join("Deleted/Empty")).unwrap();
+        sync_once(&here, &mut mine, &server).unwrap();
+        sync_once(&there, &mut theirs, &server).unwrap();
+        assert!(!there.join("Notes/Empty").exists() && there.join("Deleted/Empty/Inner/.folder").exists());
+
+        // A server from before markers never gets one, and nothing else stops.
+        let old = OldServer(Fake::new());
+        let folder = temp("marks-old");
+        let mut state = state_for(&folder);
+        put(&folder, "Notes/Kept/Bread.whorl", "# Bread\n");
+        sync_once(&folder, &mut state, &old).unwrap();
+        assert_eq!(old.0.files().keys().collect::<Vec<_>>(), ["Notes/Kept/Bread.whorl"]);
+        for f in [here, there, folder] {
+            crate::vfs::remove_dir_all(f).unwrap();
+        }
+    }
+
+    /// A server that refuses `.folder` markers, as one from before them does.
+    struct OldServer(Fake);
+
+    impl Server for OldServer {
+        fn takes_folders(&self) -> bool {
+            false
+        }
+        fn changes(&self, vault: &str, since: u64, etag: &str) -> Result<Changes, String> {
+            self.0.changes(vault, since, etag)
+        }
+        fn fetch(&self, vault: &str, path: &str) -> Result<Option<Vec<u8>>, String> {
+            self.0.fetch(vault, path)
+        }
+        fn put(&self, vault: &str, path: &str, bytes: &[u8], base: Option<&str>) -> Result<WriteOutcome, String> {
+            assert!(!is_mark(path));
+            self.0.put(vault, path, bytes, base)
+        }
+        fn erase(&self, vault: &str, path: &str, base: Option<&str>) -> Result<WriteOutcome, String> {
+            self.0.erase(vault, path, base)
+        }
     }
 
     #[test]
@@ -2005,6 +2322,41 @@ mod tests {
         let sizes: Vec<Vec<usize>> = chunks.iter().map(|c| c.iter().map(|o| o.bytes.as_ref().map_or(0, Vec::len)).collect()).collect();
         assert_eq!(sizes, vec![vec![6, 6], vec![6, 0], vec![100], vec![1]]);
         assert!(chunk_ops(&[], 12).is_empty());
+    }
+
+    #[test]
+    fn server_answers_read_back() {
+        let info = parse_server_info(br#"{"version":"0.9.2","updating":false,"latest":null,"error":null}"#).unwrap();
+        assert_eq!(info, ServerInfo { version: "0.9.2".into(), updating: false, latest: None, error: None });
+        let info = parse_server_info(br#"{"version":"0.9.2","updating":true,"latest":"0.10.0","error":"boom"}"#).unwrap();
+        assert_eq!(info.latest.as_deref(), Some("0.10.0"));
+        assert_eq!(info.error.as_deref(), Some("boom"));
+        assert!(parse_server_info(br#"{"updating":false}"#).is_err());
+        assert!(parse_server_info(br#"not json"#).is_err());
+        assert_eq!(info_answer(404, b""), Ok(ServerOutcome::TooOld));
+
+        assert_eq!(update_answer(200, br#"{"status":"current","version":"0.9.2"}"#), Ok(ServerOutcome::Current("0.9.2".into())));
+        assert_eq!(
+            update_answer(202, br#"{"status":"updating","version":"0.9.2","latest":"0.10.0","error":null}"#),
+            Ok(ServerOutcome::Info(ServerInfo { version: "0.9.2".into(), updating: true, latest: Some("0.10.0".into()), error: None }))
+        );
+        assert_eq!(update_answer(404, b""), Ok(ServerOutcome::TooOld));
+        assert!(update_answer(401, b"").unwrap_err().contains("token"));
+        assert_eq!(update_answer(502, br#"{"status":"failed","error":"couldn't fetch"}"#).unwrap_err(), "couldn't fetch");
+        assert!(update_answer(500, b"").unwrap_err().contains("500"));
+    }
+
+    #[test]
+    fn polling_an_update_settles_on_the_new_version_or_the_servers_word() {
+        let look = |version: &str, updating: bool, error: Option<&str>| {
+            Ok(ServerOutcome::Info(ServerInfo { version: version.into(), updating, latest: Some("0.10.0".into()), error: error.map(str::to_owned) }))
+        };
+        assert_eq!(settled("0.9.2", look("0.10.0", false, None)), Some(Ok(ServerOutcome::Updated("0.10.0".into()))));
+        assert_eq!(settled("0.9.2", look("0.9.2", true, None)), None);
+        // Away while it restarts (a tunnel's 502 too): keep waiting.
+        assert_eq!(settled("0.9.2", Err("offline: refused".into())), None);
+        assert_eq!(settled("0.9.2", look("0.9.2", false, Some("couldn't unpack"))), Some(Err("couldn't unpack".into())));
+        assert!(matches!(settled("0.9.2", look("0.9.2", false, None)), Some(Err(_))));
     }
 
     #[test]

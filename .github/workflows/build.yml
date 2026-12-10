@@ -165,6 +165,39 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: whorl-android, path: out }
 
+  server:
+    runs-on: ubuntu-22.04 # An old glibc, so it runs on more systems.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3 brotli binaryen
+          rustup toolchain install 1.99.1 --profile minimal && rustup default 1.99.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-server
+          cache-on-failure: true
+      # The server updates itself from this archive (POST /api/update):
+      # the binary and the web app it serves, packed together.
+      - name: Build the server
+        working-directory: server
+        run: cargo build --release --locked
+      - name: Build the web app it serves
+        run: |
+          rustup target add wasm32-unknown-unknown
+          version=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("Cargo.lock","rb"))["package"] if p["name"]=="wasm-bindgen"))')
+          cargo install wasm-bindgen-cli --version "$version" --locked
+          ./tools/web.sh
+      - name: Package
+        run: |
+          mkdir -p out staging
+          cp server/target/release/whorl-server staging/
+          cp -r server/web staging/web
+          tar czf out/whorl-server-linux-x86_64.tar.gz -C staging whorl-server web
+      - uses: actions/upload-artifact@v4
+        with: { name: whorl-server, path: out }
+
   # The desktop downloads on ryanlatimer.dev/whorl point at the latest release here, so a tag
   # puts them out by itself. Android isn't in it: the APK in CI is unsigned, and the signed one is
   # made by tools/publish.sh on Ryan's machine and served from the site, like the copies the

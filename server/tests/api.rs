@@ -46,6 +46,10 @@ fn free_port() -> u16 {
 /// Retries on another port if the chosen one was taken in between (the
 /// tests run in parallel).
 fn spawn_server(data: &Path, web: Option<&Path>) -> (Child, u16) {
+    spawn_server_env(data, web, &[])
+}
+
+fn spawn_server_env(data: &Path, web: Option<&Path>, envs: &[(&str, &str)]) -> (Child, u16) {
     let bin = env!("CARGO_BIN_EXE_whorl-server");
     let mut last_stderr = String::new();
     for _ in 0..20 {
@@ -64,9 +68,14 @@ fn spawn_server(data: &Path, web: Option<&Path>) -> (Child, u16) {
             .env_remove("WHORL_PORT")
             .env_remove("WHORL_LISTEN")
             .env_remove("WHORL_WEB")
+            .env_remove("WHORL_UPDATE_URL")
+            .env_remove("WHORL_UPDATE_KEY")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        for (key, value) in envs {
+            command.env(key, value);
+        }
         if let Some(web) = web {
             command.args(["--web", web.to_str().unwrap()]);
         }
@@ -99,6 +108,10 @@ fn spawn_server(data: &Path, web: Option<&Path>) -> (Child, u16) {
 }
 
 fn start(web: Option<&Path>) -> TestServer {
+    start_env(web, &[])
+}
+
+fn start_env(web: Option<&Path>, envs: &[(&str, &str)]) -> TestServer {
     let n = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!("whorl-server-test-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -117,6 +130,8 @@ fn start(web: Option<&Path>) -> TestServer {
         .env_remove("WHORL_PORT")
         .env_remove("WHORL_LISTEN")
         .env_remove("WHORL_WEB")
+        .env_remove("WHORL_UPDATE_URL")
+        .env_remove("WHORL_UPDATE_KEY")
         .output()
         .unwrap();
     assert!(
@@ -128,7 +143,7 @@ fn start(web: Option<&Path>) -> TestServer {
     assert!(!token.is_empty());
     assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
 
-    let (child, port) = spawn_server(&data, web);
+    let (child, port) = spawn_server_env(&data, web, envs);
     // Keep the temp dir if a web dir inside the root is in use by the caller;
     // callers pass a web dir under root before starting.
     TestServer {
@@ -1099,4 +1114,37 @@ fn changes_etag_and_gzip() {
     assert_eq!(gz.headers.get("content-encoding").map(String::as_str), Some("gzip"));
     let plain = request(port, "POST", "/api/v/Journal/files", auth, None, ask.to_string().as_bytes());
     assert_eq!(gunzip(&gz.body), plain.body);
+}
+
+#[test]
+fn server_info_and_an_update_it_cannot_check() {
+    // Port 1 on loopback refuses: the release list cannot be fetched, and
+    // the attempt must say so rather than install anything.
+    let server = start_env(None, &[("WHORL_UPDATE_URL", "http://127.0.0.1:1")]);
+    let auth = Some(server.token.as_str());
+    let port = server.port;
+
+    assert_eq!(request(port, "GET", "/api/server", None, None, b"").status, 401);
+    assert_eq!(request(port, "POST", "/api/update", None, None, b"").status, 401);
+
+    let info = request(port, "GET", "/api/server", auth, None, b"");
+    assert_eq!(info.status, 200, "{}", info.text());
+    assert_eq!(info.json()["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(info.json()["updating"], false);
+    assert_eq!(info.json()["folders"], true);
+    assert!(info.json()["error"].is_null());
+
+    assert_eq!(request(port, "GET", "/api/update", auth, None, b"").status, 405);
+    assert_eq!(request(port, "POST", "/api/server", auth, None, b"").status, 405);
+
+    let update = request(port, "POST", "/api/update", auth, None, b"");
+    assert_eq!(update.status, 502, "{}", update.text());
+    assert_eq!(update.json()["status"], "failed");
+    assert!(update.json()["error"].as_str().is_some_and(|e| e.contains("fetch")));
+
+    // The failure is kept for the next look, and the server is still serving.
+    let info = request(port, "GET", "/api/server", auth, None, b"");
+    assert_eq!(info.json()["error"], update.json()["error"]);
+    let vaults = request(port, "GET", "/api/vaults", auth, None, b"");
+    assert_eq!(vaults.status, 200);
 }

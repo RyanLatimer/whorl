@@ -25,6 +25,12 @@ data class SyncConfig(val url: String, val token: String, val vaultName: String)
 /** One path's server-side change, as the changes endpoint reports it. */
 data class ServerChange(val path: String, val hash: String?)
 
+/** One line of the release list (`latest.txt`): a system's download, at the hash it names. */
+data class Release(val version: String, val file: String, val sha256: String)
+
+/** What `GET /api/server` answers (SYNC.md): the server's version and update state. */
+data class ServerInfo(val version: String, val updating: Boolean, val latest: String?, val error: String?)
+
 /** What one pull entry needs, given the base, local and server hashes. */
 enum class PullAction { ApplyServer, AlreadyEqual, Conflict, ProtectedConflict, Defer }
 
@@ -61,13 +67,54 @@ object SyncLogic {
         if (path == ".whorl-lock") return true
         if (path.isEmpty() || path.contains('\\') || path.contains('\u0000')) return false
         val segments = path.split("/")
-        if (segments.any {
+        // A folder's marker is the one hidden name that syncs, never inside a hidden folder.
+        val marker = isFolderMarker(path) && segments.size >= 2
+        if ((if (marker) segments.dropLast(1) else segments).any {
                 it.isEmpty() || it.startsWith(".") || it.toByteArray(Charsets.UTF_8).size > 255
             }) return false
+        if (marker) return true
         val name = segments.last()
         if (name.endsWith(".part") || name.endsWith(".tmp")) return false
         if (segments.size > 1 && segments.first() == "Attachments") return true
         return name.endsWith(".whorl")
+    }
+
+    /** Whether [path] is a folder's marker (`Notes/Kitchen/.folder`). */
+    fun isFolderMarker(path: String): Boolean = path.substringAfterLast('/') == FOLDER_MARKER
+
+    /**
+     * Writes a missing marker into every folder in Notes, at any depth, so folders made before
+     * markers (or by a file manager) sync too. Returns the vault-relative paths written.
+     */
+    fun writeFolderMarkers(root: File): List<String> {
+        val notes = File(root, "Notes")
+        val written = mutableListOf<String>()
+        val walk = notes.walkTopDown().onEnter { it == notes || (!it.name.startsWith(".") && !isLink(it)) }
+        for (dir in walk) {
+            if (dir == notes || !dir.isDirectory) continue
+            val marker = File(dir, FOLDER_MARKER)
+            if (!marker.exists() && runCatching { marker.createNewFile() }.getOrDefault(false)) {
+                written += "Notes/" + marker.relativeTo(notes).invariantSeparatorsPath
+            }
+        }
+        return written
+    }
+
+    /**
+     * Removes [path] from the vault (already gone is fine), then the folders that leaves empty,
+     * walking up, as desktop's `delete_local`: never `Notes`, `Deleted`, `Attachments` or any
+     * other top-level folder, nor the vault itself. A folder still holding its marker isn't empty.
+     * False when the file couldn't be removed.
+     */
+    fun deleteLocal(root: File, path: String): Boolean {
+        val file = File(root, path)
+        if (file.exists() && !file.delete()) return false
+        var dir = file.parentFile
+        while (dir != null && dir != root && dir.parentFile != root && dir.path.startsWith(root.path + File.separator)) {
+            if (dir.list()?.isEmpty() != true || !dir.delete()) break
+            dir = dir.parentFile
+        }
+        return true
     }
 
     /** Every synced file under [root], by vault-relative path. */
@@ -79,8 +126,7 @@ object SyncLogic {
                 val path = if (prefix.isEmpty()) child.name else "$prefix/${child.name}"
                 if (child.isDirectory) {
                     // Never through a linked folder: it could loop or leave the vault.
-                    val linked = runCatching { java.nio.file.Files.isSymbolicLink(child.toPath()) }.getOrDefault(false)
-                    if (!linked && child.name != ".history" && child.name != ".sync") walk(child, path)
+                    if (!isLink(child) && child.name != ".history" && child.name != ".sync") walk(child, path)
                 } else if (child.isFile && isSyncPath(path)) {
                     out[path] = child
                 }
@@ -289,12 +335,41 @@ object SyncLogic {
             .joinToString(" ").take(30).trim()
         return plain.ifEmpty { "Android" }
     }
+
+    /**
+     * The release `latest.txt` names for [system] (`android`, `server`, …):
+     * a `version X.Y.Z` line, then `<system> <sha256> <file>` per system.
+     * Null when the list doesn't read that way. The signature over the list
+     * is the desktop updater's check; here HTTPS carries it and the file's
+     * hash below is verified against this line (see Update.kt).
+     */
+    fun parseLatest(text: String, system: String): Release? {
+        val lines = text.lines()
+        val version = lines.firstOrNull { it.startsWith("version ") }?.removePrefix("version ")?.trim()
+            ?.takeIf { versionParts(it) != null } ?: return null
+        val parts = lines.firstOrNull { it.startsWith("$system ") }?.removePrefix("$system ")?.trim()
+            ?.split(Regex("\\s+")) ?: return null
+        if (parts.size != 2) return null
+        val (sha256, file) = parts
+        if (!file.startsWith("whorl-") || file.contains('/') || file.contains('\\')) return null
+        return Release(version, file, sha256.lowercase())
+    }
+
+    /** Whether [candidate] is a newer three-part version than [current]. */
+    fun isNewerVersion(candidate: String, current: String): Boolean {
+        val a = versionParts(candidate) ?: return false
+        val b = versionParts(current) ?: return true
+        return a.zip(b).firstOrNull { (x, y) -> x != y }?.let { (x, y) -> x > y } ?: false
+    }
+
+    private fun versionParts(v: String): List<Long>? =
+        v.split('.').map { it.toLongOrNull() ?: return null }.takeIf { it.size == 3 }
 }
 
 /** The vault-relative path of the page a [PageRef] opens, for comparing with sync's. */
 fun vaultPathOf(ref: PageRef): String = when (ref) {
     is PageRef.Day -> "${ref.date}.whorl"
-    is PageRef.Note -> "Notes/${ref.fileName}"
+    is PageRef.Note -> "Notes/${ref.path}"
 }
 
 private class SyncFailure(message: String) : Exception(message)
@@ -313,6 +388,15 @@ class SyncController(private val context: Context, val vault: Vault) {
     )
         private set
     var syncing by mutableStateOf(false)
+        private set
+
+    /** What Settings says about updating the server, in the same plain sentences. */
+    var serverStatus by mutableStateOf("Not checked")
+        private set
+    var serverBusy by mutableStateOf(false)
+        private set
+    /** The server has no update endpoints: it predates updating itself. */
+    var serverTooOld by mutableStateOf(false)
         private set
 
     fun config(): SyncConfig = SyncConfig(
@@ -335,6 +419,103 @@ class SyncController(private val context: Context, val vault: Vault) {
             edit.remove("rev_$vaultName").remove("base_$vaultName").remove("etag_$vaultName")
         }
         edit.apply()
+    }
+
+    private class ServerTooOld : Exception()
+
+    private fun usableConfig(): SyncConfig? {
+        val config = config()
+        if (config.url.isBlank() || config.token.isBlank()) {
+            serverStatus = "Set up sync above"
+            return null
+        }
+        if (!SyncLogic.cleartextAllowed(config.url)) {
+            serverStatus = "Use https here — http is only for a server on this device."
+            return null
+        }
+        return config
+    }
+
+    private fun serverUrl(config: SyncConfig, rest: String): String =
+        "${config.url.trimEnd('/')}/api/$rest"
+
+    private fun JSONObject.text(key: String): String? =
+        if (isNull(key)) null else optString(key).ifEmpty { null }
+
+    /** `GET /api/server` (SYNC.md). Throws [ServerTooOld] on a 404. */
+    private fun fetchServerInfo(config: SyncConfig): ServerInfo {
+        val (code, body, _) = request(config, "GET", serverUrl(config, "server"))
+        if (code == 404) throw ServerTooOld()
+        if (code != 200) throw failure(code)
+        val json = runCatching { JSONObject(body.toString(Charsets.UTF_8)) }.getOrNull()
+        val version = json?.text("version")
+        if (version == null || !json.has("updating")) {
+            throw SyncFailure("The server sent something Whorl couldn’t read. Sync again.")
+        }
+        return ServerInfo(version, json.optBoolean("updating"), json.text("latest"), json.text("error"))
+    }
+
+    private fun updatingTo(latest: String?) = latest?.let { "Updating to $it…" } ?: "Updating…"
+
+    /** Runs [block] off the main thread, saying in [serverStatus] how it went. */
+    private suspend fun askServer(block: (SyncConfig) -> String) {
+        if (serverBusy) return
+        val config = usableConfig() ?: return
+        serverBusy = true
+        serverStatus = "Checking…"
+        serverStatus = try {
+            withContext(Dispatchers.IO) { block(config) }.also { serverTooOld = false }
+        } catch (e: ServerTooOld) {
+            serverTooOld = true
+            "Too old to update itself — update it on its host once"
+        } catch (e: SyncFailure) {
+            e.message ?: "The server couldn’t finish that. Try again in a moment."
+        } catch (e: IOException) {
+            "Couldn’t reach the server."
+        } catch (e: Exception) {
+            "The server couldn’t finish that. Try again in a moment."
+        } finally {
+            serverBusy = false
+        }
+    }
+
+    /** Asks the server its version (run when Settings opens). */
+    suspend fun checkServer() = askServer { config ->
+        val info = fetchServerInfo(config)
+        when {
+            info.updating -> updatingTo(info.latest)
+            info.error != null -> info.error
+            else -> "Version ${info.version}"
+        }
+    }
+
+    /**
+     * Asks the server to update itself, then polls `GET /api/server` until
+     * its version changes (it is away while it replaces itself), it says why
+     * it couldn't, or the polling gives up.
+     */
+    suspend fun updateServer() = askServer { config ->
+        val (code, body, _) = request(config, "POST", serverUrl(config, "update"))
+        val json = runCatching { JSONObject(body.toString(Charsets.UTF_8)) }.getOrNull()
+        when (code) {
+            200 -> return@askServer json?.text("version")?.let { "Version $it · newest" } ?: "Up to date"
+            202 -> {}
+            404 -> throw ServerTooOld()
+            502 -> throw SyncFailure(json?.text("error") ?: "The server couldn’t check for an update. Try again in a moment.")
+            else -> throw failure(code)
+        }
+        val from = json?.text("version")
+        serverStatus = updatingTo(json?.text("latest"))
+        repeat(100) {
+            // A blocking pause on this IO thread, as the fetches block it too.
+            Thread.sleep(3_000)
+            // Away (or a tunnel's 502) while it restarts: expected, keep polling.
+            val info = runCatching { fetchServerInfo(config) }.getOrNull() ?: return@repeat
+            if (info.version != from) return@askServer "Updated to ${info.version}"
+            if (!info.updating) return@askServer info.error ?: "The server stopped updating without a new version"
+            serverStatus = updatingTo(info.latest)
+        }
+        "Still updating — give it a minute, then check again"
     }
 
     private fun revOf(vaultName: String): Long = prefs.getLong("rev_$vaultName", 0L)
@@ -384,6 +565,7 @@ class SyncController(private val context: Context, val vault: Vault) {
                 return@withContext emptySet<String>()
             }
             syncing = true
+            takesFolders = null
             showStatus("Syncing…")
             val changed = mutableSetOf<String>()
             try {
@@ -487,6 +669,7 @@ class SyncController(private val context: Context, val vault: Vault) {
         // A push answer's rev is never saved (see SyncLogic.revAfterPull): the
         // confirming round's pull does that, and also brings in any change that
         // landed while these pushes were in flight.
+        SyncLogic.writeFolderMarkers(vault.root)
         val local = SyncLogic.localHashes(vault.root)
         val ops = mutableListOf<Triple<String, String?, ByteArray?>>()
         for (path in (base.keys + local.keys).sorted()) {
@@ -498,6 +681,10 @@ class SyncController(private val context: Context, val vault: Vault) {
                 }
                 PushAction.Delete -> ops += Triple(path, base[path], null)
             }
+        }
+        // An older server turns down a whole batch with a folder marker in it: leave them here.
+        if (ops.any { SyncLogic.isFolderMarker(it.first) } && !serverTakesFolders(config)) {
+            ops.removeAll { SyncLogic.isFolderMarker(it.first) }
         }
         val outcomes = batchUpload(config, ops)
         var pushed = false
@@ -515,6 +702,14 @@ class SyncController(private val context: Context, val vault: Vault) {
         saveState(config, rev, base)
         return SyncLogic.anotherRound(pushed, stoppedByConflict)
     }
+
+    /** Whether the server syncs folder markers, asked at most once a sync (SYNC.md). */
+    private var takesFolders: Boolean? = null
+
+    private fun serverTakesFolders(config: SyncConfig): Boolean = takesFolders ?: runCatching {
+        val (code, body, _) = request(config, "GET", serverUrl(config, "server"))
+        code == 200 && JSONObject(body.toString(Charsets.UTF_8)).optBoolean("folders", false)
+    }.getOrDefault(false).also { takesFolders = it }
 
     private fun setBase(base: MutableMap<String, String>, path: String, hash: String?) {
         if (hash == null) base.remove(path) else base[path] = hash
@@ -622,7 +817,9 @@ class SyncController(private val context: Context, val vault: Vault) {
     /** Writes [bytes] at [file], or deletes it when [hash] is null. */
     private fun applyBytes(file: File, hash: String?, bytes: ByteArray?) {
         if (hash == null) {
-            if (file.exists() && !file.delete()) throw SyncFailure("Whorl couldn’t delete a page that’s gone from the server.")
+            if (!SyncLogic.deleteLocal(vault.root, file.relativeTo(vault.root).invariantSeparatorsPath)) {
+                throw SyncFailure("Whorl couldn’t delete a page that’s gone from the server.")
+            }
             return
         }
         writeAtomic(file, bytes ?: throw SyncFailure("The server listed a page but didn’t send it. Sync again."))

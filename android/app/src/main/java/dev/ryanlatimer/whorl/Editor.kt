@@ -29,6 +29,8 @@ class EditorState(val vault: Vault) {
     var opened by mutableIntStateOf(0)
     var deleted by mutableStateOf<Deleted?>(null)
     var undoTick by mutableIntStateOf(0)
+    /** The drawer's folders folded shut, by path inside Notes. */
+    val closedFolders = mutableStateListOf<String>()
     private var dirty = false
     /** The note's title as it was opened with, so a retitle can be told from writing in the body. */
     private var titleAtOpen = ""
@@ -74,7 +76,7 @@ class EditorState(val vault: Vault) {
                 titleField = TextFieldValue("")
             }
             is PageRef.Note -> {
-                val (noteTitle, blocks) = vault.readNote(ref.fileName)
+                val (noteTitle, blocks) = vault.readNote(ref.path)
                 val shown = if (noteTitle == "Untitled") "" else noteTitle
                 title = shown
                 titleAtOpen = shown
@@ -124,11 +126,11 @@ class EditorState(val vault: Vault) {
         when (val ref = page) {
             is PageRef.Day -> vault.save(ref.date, paragraphs)
             is PageRef.Note -> {
-                vault.saveNote(ref.fileName, title, paragraphs)
+                vault.saveNote(ref.path, title, paragraphs)
                 // A new title renames the note, as on desktop.
                 if (title != titleAtOpen && title.isNotBlank()) {
-                    val renamed = vault.renameNote(ref.fileName, titleAtOpen, title)
-                    if (renamed != ref.fileName) page = PageRef.Note(renamed)
+                    val renamed = vault.renameNote(ref.path, titleAtOpen, title)
+                    if (renamed != ref.path) page = PageRef.Note(renamed)
                     titleAtOpen = title
                 }
             }
@@ -136,12 +138,22 @@ class EditorState(val vault: Vault) {
         sidebarTick++
     }
 
+    /**
+     * A note or folder at [from] (inside Notes) now lives at [to]: the open note follows it,
+     * if it was that note or in that folder. Nothing is read or written.
+     */
+    fun moved(from: String, to: String) {
+        val ref = page as? PageRef.Note ?: return
+        if (ref.path == from) page = PageRef.Note(to)
+        else if (ref.path.startsWith("$from/")) page = PageRef.Note(to + ref.path.removePrefix(from))
+    }
+
     /** A new note left with no title and nothing in it isn't kept. */
     private fun discardIfEmptyNote(except: PageRef) {
         val ref = page as? PageRef.Note ?: return
         if (ref == except) return
         if (title.isBlank() && allBlocks().all { it.text.isBlank() }) {
-            vault.noteFile(ref.fileName).delete()
+            vault.noteFile(ref.path).delete()
         }
     }
 

@@ -3,11 +3,14 @@ Description=Whorl sync server
 After=network.target
 
 [Service]
-ExecStart=/usr/local/bin/whorl-server
+# In the state directory (StateDirectory below), so the server can update
+# itself in place from a client (POST /api/update, see SYNC.md): install the
+# binary to /var/lib/whorl/whorl-server, not /usr/local/bin.
+ExecStart=/var/lib/whorl/whorl-server
 Environment=WHORL_DATA=/var/lib/whorl
 Environment=WHORL_PORT=8080
 Environment=WHORL_LISTEN=127.0.0.1
-#Environment=WHORL_WEB=/var/lib/whorl-web
+#Environment=WHORL_WEB=/var/lib/whorl/web
 DynamicUser=yes
 StateDirectory=whorl
 Restart=on-failure

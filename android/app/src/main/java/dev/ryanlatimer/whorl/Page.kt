@@ -967,9 +967,9 @@ fun resolveLink(vault: Vault, target: String): PageRef? {
     if (asDate != null) return PageRef.Day(asDate)
     val notes = vault.notes()
     val byTitle = notes.firstOrNull { it.title.equals(target.trim(), ignoreCase = true) }
-    if (byTitle != null) return PageRef.Note(byTitle.file.name)
+    if (byTitle != null) return PageRef.Note(byTitle.path)
     val byStem = notes.firstOrNull {
         it.file.nameWithoutExtension.equals(target.trim(), ignoreCase = true)
     }
-    return byStem?.let { PageRef.Note(it.file.name) }
+    return byStem?.let { PageRef.Note(it.path) }
 }

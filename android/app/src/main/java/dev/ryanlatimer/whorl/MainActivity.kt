@@ -2,6 +2,7 @@ package dev.ryanlatimer.whorl
 
 import android.content.Context
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -181,11 +182,59 @@ fun WhorlApp(activity: ComponentActivity) {
         atHome = false
         go(Route.Page)
     }
-    fun newNote() {
-        val file = vault.newNoteFile()
-        state.open(PageRef.Note(file.name), focusTitleField = true)
+    /** A new note in [folder] (inside Notes, "" for the top), opened to name it. */
+    fun newNote(folder: String = "") {
+        val file = vault.newNoteFile(folder)
+        state.open(PageRef.Note(vault.notePath(file)), focusTitleField = true)
         atHome = false
         go(Route.Page)
+    }
+    /**
+     * A change to Notes from the drawer: the open page is written first (its title may move it),
+     * a problem is said in a toast, the drawer reads again, and a sync follows soon, as after an edit.
+     */
+    fun changeNotes(change: (current: (String) -> String) -> Unit) {
+        val before = (state.page as? PageRef.Note)?.path
+        state.flush()
+        val after = (state.page as? PageRef.Note)?.path
+        try {
+            // A note's path from the drawer, as it is now that the open one is written.
+            change { path -> if (path == before && after != null) after else path }
+        } catch (e: VaultProblem) {
+            Toast.makeText(context, e.message, Toast.LENGTH_SHORT).show()
+        }
+        state.sidebarTick++
+        state.saveSignal++
+    }
+    /** The open note just went to Deleted: home, with nothing of it left to write back. */
+    fun leaveIfGone(gone: String) {
+        val open = state.page as? PageRef.Note ?: return
+        if (open.path == gone || open.path.startsWith("$gone/")) {
+            state.open(PageRef.Day(journalToday()))
+            atHome = true
+        }
+    }
+    fun newFolder(parent: String, name: String) = changeNotes {
+        val made = vault.createFolder(parent, name)
+        state.closedFolders.remove(parent)
+        state.closedFolders.remove(made)
+    }
+    fun renameFolder(path: String, name: String) = changeNotes {
+        val to = vault.renameFolder(path, name)
+        if (to != path) state.moved(path, to)
+    }
+    fun deleteFolder(path: String) = changeNotes {
+        vault.deleteFolder(path)
+        leaveIfGone(path)
+    }
+    fun moveNote(path: String, folder: String) = changeNotes { current ->
+        val from = current(path)
+        state.moved(from, vault.moveNote(from, folder))
+        state.closedFolders.remove(folder)
+    }
+    fun deleteNote(path: String) = changeNotes { current ->
+        vault.deleteNote(current(path))
+        leaveIfGone(current(path))
     }
     /** A note from the drawer, to rename: opened with its title focused and selected. */
     fun renameNote(ref: PageRef) {
@@ -231,6 +280,11 @@ fun WhorlApp(activity: ComponentActivity) {
                     onOpenPage = ::openPage,
                     onRenameNote = ::renameNote,
                     onNewNote = ::newNote,
+                    onNewFolder = ::newFolder,
+                    onRenameFolder = ::renameFolder,
+                    onDeleteFolder = ::deleteFolder,
+                    onMoveNote = ::moveNote,
+                    onDeleteNote = ::deleteNote,
                     onStats = { go(Route.Stats) },
                     onSettings = { go(Route.Settings) },
                     onLockVault = ::lockVault,
@@ -252,7 +306,7 @@ fun WhorlApp(activity: ComponentActivity) {
                                 onMenu = { scope.launch { drawerState.open() } },
                                 onSearch = { route = Route.Search },
                                 onToday = { openPage(PageRef.Day(journalToday())) },
-                                onNewNote = ::newNote,
+                                onNewNote = { newNote() },
                                 onOpenNote = ::openPage,
                             )
                         } else {
@@ -273,7 +327,7 @@ fun WhorlApp(activity: ComponentActivity) {
                             vault = vault,
                             onClose = { route = Route.Page },
                             onOpenPage = ::openPage,
-                            onNewNote = ::newNote,
+                            onNewNote = { newNote() },
                             onStats = { route = Route.Stats },
                             onSettings = { route = Route.Settings },
                         )
@@ -300,6 +354,11 @@ fun WhorlApp(activity: ComponentActivity) {
                             },
                             onSyncNow = { triggerSync(force = true) },
                             onLockVault = ::lockVault,
+                            serverStatus = sync.serverStatus,
+                            serverBusy = sync.serverBusy,
+                            serverTooOld = sync.serverTooOld,
+                            onCheckServer = { scope.launch { sync.checkServer() } },
+                            onUpdateServer = { scope.launch { sync.updateServer() } },
                         )
                     }
                 }

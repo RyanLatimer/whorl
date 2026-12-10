@@ -154,11 +154,23 @@ object WhorlFormat {
     }
 }
 
-/** What's open: a day of the journal, or a note by its file name inside Notes. */
+/**
+ * What's open: a day of the journal, or a note by its path inside Notes, `/` between
+ * folders (`Kitchen/Tins/Cake.whorl`). A bare file name is a note at the top of Notes.
+ */
 sealed interface PageRef {
     data class Day(val date: LocalDate) : PageRef
-    data class Note(val fileName: String) : PageRef
+    data class Note(val path: String) : PageRef
 }
+
+/** The folder a note's or folder's path is in, inside Notes: "" for the top. */
+fun parentOf(path: String): String = path.substringBeforeLast('/', "")
+
+/** Something went wrong with a file or folder, said the way the app says it. */
+class VaultProblem(message: String) : Exception(message)
+
+/** The empty file every folder in Notes holds, so an empty folder still syncs (SYNC.md). */
+const val FOLDER_MARKER = ".folder"
 
 /** A page's text as search sees it: folded once, up front. */
 class PageText(val ref: PageRef, val title: String, val text: String) {
@@ -180,12 +192,18 @@ fun plainLine(line: String): String =
 
 data class NoteInfo(
     val file: File,
+    /** Where it is inside Notes, as [PageRef.Note] has it. */
+    val path: String,
     val title: String,
     /** The page this note came from, when its first line says so. */
     val cameFrom: String?,
     val changed: Long,
     val words: Int,
 )
+
+/** Whether [file] is a link: never followed, as it could loop or leave the vault. */
+fun isLink(file: File): Boolean =
+    runCatching { java.nio.file.Files.isSymbolicLink(file.toPath()) }.getOrDefault(false)
 
 class Vault(val root: File) {
     val notesDir: File get() = File(root, "Notes")
@@ -328,7 +346,11 @@ class Vault(val root: File) {
     }
 
     fun dayFile(date: LocalDate): File = File(root, "$date.whorl")
-    fun noteFile(fileName: String): File = File(notesDir, fileName)
+    fun noteFile(path: String): File = File(notesDir, path)
+    /** A folder in Notes by its path there; "" is Notes itself. */
+    fun folderFile(path: String): File = if (path.isEmpty()) notesDir else File(notesDir, path)
+    /** Where [file] is inside Notes, `/` between folders. */
+    fun notePath(file: File): String = file.relativeTo(notesDir).invariantSeparatorsPath
 
     fun dayFiles(): List<File> =
         (root.listFiles() ?: emptyArray())
@@ -339,10 +361,18 @@ class Vault(val root: File) {
         runCatching { LocalDate.parse(f.name.removeSuffix(".whorl")) }.getOrNull()
     }
 
+    /** Everything in Notes at any depth, never inside a hidden or linked folder. */
+    private fun notesWalk(): Sequence<File> =
+        notesDir.walkTopDown().onEnter { dir -> dir == notesDir || (!dir.name.startsWith(".") && !isLink(dir)) }
+
+    /** Every note, in Notes or in a folder there, the last one written in first. */
     fun noteFiles(): List<File> =
-        (notesDir.listFiles() ?: emptyArray())
-            .filter { it.isFile && it.name.endsWith(".whorl") }
-            .sortedByDescending { it.lastModified() }
+        notesWalk().filter { it.isFile && it.name.endsWith(".whorl") && !it.name.startsWith(".") }
+            .sortedByDescending { it.lastModified() }.toList()
+
+    /** Every folder in Notes, at any depth, by its path there. */
+    fun folders(): List<String> =
+        notesWalk().filter { it.isDirectory && it != notesDir }.map { notePath(it) }.sorted().toList()
 
     /** A note's title is the `# ` heading it starts with, or else the name of its file. */
     fun noteTitle(source: String, file: File): String {
@@ -374,6 +404,7 @@ class Vault(val root: File) {
             val blocks = WhorlFormat.parse(bodyOf(source))
             NoteInfo(
                 file = file,
+                path = notePath(file),
                 title = noteTitle(source, file),
                 cameFrom = cameFrom(blocks),
                 changed = file.lastModified(),
@@ -409,26 +440,27 @@ class Vault(val root: File) {
         writePageText(file, WhorlFormat.serialize(paragraphs))
     }
 
-    fun readNote(fileName: String): Pair<String, MutableList<Block>> {
-        val file = noteFile(fileName)
+    fun readNote(path: String): Pair<String, MutableList<Block>> {
+        val file = noteFile(path)
         if (!file.exists()) return "Untitled" to mutableListOf(Block(""))
         val source = readPageTextOrEmpty(file)
         return noteTitle(source, file) to WhorlFormat.parse(bodyOf(source))
     }
 
-    fun saveNote(fileName: String, title: String, paragraphs: List<Block>) {
+    fun saveNote(path: String, title: String, paragraphs: List<Block>) {
         if (isLocked()) return
-        notesDir.mkdirs()
         val heading = if (title.isNotBlank()) "# $title\n\n" else ""
-        writePageText(noteFile(fileName), heading + WhorlFormat.serialize(paragraphs))
+        writePageText(noteFile(path), heading + WhorlFormat.serialize(paragraphs))
     }
 
-    fun newNoteFile(): File {
-        notesDir.mkdirs()
-        var candidate = File(notesDir, "Untitled.whorl")
+    /** A new, empty note in [folder] (a path inside Notes, "" for the top). */
+    fun newNoteFile(folder: String = ""): File {
+        val dir = folderFile(folder)
+        dir.mkdirs()
+        var candidate = File(dir, "Untitled.whorl")
         var n = 2
         while (candidate.exists()) {
-            candidate = File(notesDir, "Untitled $n.whorl")
+            candidate = File(dir, "Untitled $n.whorl")
             n++
         }
         if (!writePageText(candidate, "")) candidate.writeBytes(ByteArray(0))
@@ -445,28 +477,32 @@ class Vault(val root: File) {
         return if (stem.isEmpty() || device) "Untitled" else stem
     }
 
-    /** The file name a note with `title` would take in Notes, as near as there is room for. */
-    fun freeNoteName(title: String, except: String? = null): String {
+    /**
+     * The path a note with `title` would take in [folder] (inside Notes, "" for the top), as near
+     * as there is room for. [except] is the note's own path, which it may keep.
+     */
+    fun freeNoteName(title: String, except: String? = null, folder: String = ""): String {
         val stem = safeStem(title)
-        var candidate = "$stem.whorl"
+        val prefix = if (folder.isEmpty()) "" else "$folder/"
+        var candidate = "$prefix$stem.whorl"
         var n = 2
         while (candidate != except && noteFile(candidate).exists()) {
-            candidate = "$stem $n.whorl"
+            candidate = "$prefix$stem $n.whorl"
             n++
         }
         return candidate
     }
 
     /**
-     * A note renamed: its file takes the new title's name and links to it by its old title are
-     * rewritten, as on desktop. Returns the file name it now has.
+     * A note renamed: its file takes the new title's name, in the folder it is in, and links to
+     * it by its old title are rewritten, as on desktop. Returns the path it now has.
      */
-    fun renameNote(fileName: String, oldTitle: String, newTitle: String): String {
-        if (isLocked()) return fileName
-        val newName = freeNoteName(newTitle, except = fileName)
-        if (newName == fileName) return fileName
-        val from = noteFile(fileName)
-        if (from.exists() && !from.renameTo(noteFile(newName))) return fileName
+    fun renameNote(path: String, oldTitle: String, newTitle: String): String {
+        if (isLocked()) return path
+        val newName = freeNoteName(newTitle, except = path, folder = parentOf(path))
+        if (newName == path) return path
+        val from = noteFile(path)
+        if (from.exists() && !from.renameTo(noteFile(newName))) return path
         val old = oldTitle.trim()
         if (old.isNotEmpty() && !old.equals(newTitle.trim(), ignoreCase = true)) {
             val link = Regex("""\[\[\s*${Regex.escape(old)}\s*]]""", RegexOption.IGNORE_CASE)
@@ -478,6 +514,72 @@ class Vault(val root: File) {
         }
         return newName
     }
+
+    // Folders in Notes: made, renamed and deleted, and notes moved and deleted, as on desktop.
+
+    val deletedDir: File get() = File(root, "Deleted")
+
+    /** A folder's name as typed, made safe as desktop makes it; null when nothing was typed. */
+    fun folderName(typed: String): String? = typed.trim().takeIf { it.isNotEmpty() }?.let { safeStem(it) }
+
+    /** A new folder called [name] in [parent] (or the one of that name already there). Returns its path. */
+    fun createFolder(parent: String, name: String): String {
+        val clean = folderName(name) ?: throw VaultProblem("A folder needs a name.")
+        val dir = File(folderFile(parent), clean)
+        if (!dir.isDirectory && !dir.mkdirs()) throw VaultProblem("Couldn’t make “$clean”.")
+        runCatching { File(dir, FOLDER_MARKER).createNewFile() }
+        return notePath(dir)
+    }
+
+    /** The folder at [path] renamed to [name], beside where it was. Returns its new path. */
+    fun renameFolder(path: String, name: String): String {
+        val clean = folderName(name) ?: return path
+        val from = folderFile(path)
+        val to = File(from.parentFile, clean)
+        if (to == from) return path
+        // Only the case may be changing, which some systems say is there already.
+        val same = runCatching { to.canonicalPath == from.canonicalPath }.getOrDefault(false)
+        if (to.exists() && !same) throw VaultProblem("Folder “$clean” already exists.")
+        if (!from.renameTo(to)) throw VaultProblem("Couldn’t rename “${from.name}”.")
+        return notePath(to)
+    }
+
+    /** The folder at [path] goes to Deleted with everything in it, under a free name. */
+    fun deleteFolder(path: String) {
+        val from = folderFile(path)
+        deletedDir.mkdirs()
+        val to = numbered(from.name).map { File(deletedDir, it) }.first { !it.exists() }
+        if (!from.renameTo(to)) throw VaultProblem("Couldn’t delete “${from.name}”.")
+    }
+
+    /** The note at [path] goes to Deleted, under a free name, so nothing written is lost. */
+    fun deleteNote(path: String) {
+        val from = noteFile(path)
+        if (!from.exists()) return
+        deletedDir.mkdirs()
+        if (!from.renameTo(freeFile(deletedDir, from.nameWithoutExtension))) {
+            throw VaultProblem("Couldn’t delete “${from.nameWithoutExtension}”.")
+        }
+    }
+
+    /** The note at [path] moved into [folder] ("" for the top of Notes). Returns its new path. */
+    fun moveNote(path: String, folder: String): String {
+        if (parentOf(path) == folder) return path
+        val from = noteFile(path)
+        val dir = folderFile(folder)
+        val to = freeFile(dir, from.nameWithoutExtension)
+        if (from.exists()) {
+            dir.mkdirs()
+            if (!from.renameTo(to)) throw VaultProblem("Couldn’t move “${from.nameWithoutExtension}”.")
+        }
+        return notePath(to)
+    }
+
+    private fun numbered(name: String): Sequence<String> =
+        sequenceOf(name) + generateSequence(2) { it + 1 }.map { "$name $it" }
+
+    private fun freeFile(dir: File, stem: String): File =
+        numbered(safeStem(stem)).map { File(dir, "$it.whorl") }.first { !it.exists() }
 
     /** Every page's text, for search and backlinks: as [index] reads them, notes titled. */
     fun allTexts(): List<Pair<PageRef, String>> =
@@ -497,7 +599,7 @@ class Vault(val root: File) {
         for (file in noteFiles()) {
             val source = readPageTextOrEmpty(file)
             val body = WhorlFormat.parse(bodyOf(source)).flatMap { flatten(it) }.joinToString("\n") { it.text }
-            out.add(PageText(PageRef.Note(file.name), noteTitle(source, file), body))
+            out.add(PageText(PageRef.Note(notePath(file)), noteTitle(source, file), body))
         }
         return out
     }

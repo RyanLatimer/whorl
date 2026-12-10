@@ -45,12 +45,16 @@ Sync runs through one small server you host yourself, on a machine that stays on
 
 If the same page changed on two devices before the first sync, both versions are kept: the local one becomes a `(conflict …)` note in `Notes`.
 
+To update the server itself, from any device: Settings → Sync → **Update server**. The server fetches the newest signed release, puts it in place and restarts; the button says when it's back, at the new version. A server too old to have the button needs one update on its host (step 3 again, rebuilt), and can do the rest by itself from then on.
+
 No Docker? Build the server and use the systemd unit in `server/` (route your hostname to `http://127.0.0.1:8080` instead):
 
 ```sh
-cargo build --release && sudo install -m755 target/release/whorl-server /usr/local/bin/whorl-server && sudo cp whorl-server.service /etc/systemd/system/
-sudo systemctl enable --now whorl-server && sudo whorl-server --data /var/lib/whorl add-device laptop
+cargo build --release --manifest-path server/Cargo.toml && sudo install -D -m755 server/target/release/whorl-server /var/lib/whorl/whorl-server && sudo cp server/whorl-server.service /etc/systemd/system/
+sudo systemctl enable --now whorl-server && sudo /var/lib/whorl/whorl-server --data /var/lib/whorl add-device laptop
 ```
+
+(The binary lives in `/var/lib/whorl`, the unit's state directory, so the server can update itself in place; the unit's `ProtectSystem` keeps the rest of the filesystem read-only.)
 
 ## Keys
 

@@ -17,7 +17,34 @@ const MAX_BODY: u64 = 256 * 1024 * 1024;
 const BATCH_READ_CAP: usize = 4 * 1024 * 1024;
 /// Responses smaller than this go out as they are, gzip or not.
 const GZIP_MIN: usize = 512;
+/// The empty file that stands for its folder, so empty folders sync too.
+const FOLDER_MARK: &str = ".folder";
+/// Where the signed release list lives (the same one the apps update from),
+/// unless `--update-url`/`WHORL_UPDATE_URL` says otherwise.
+const UPDATE_SITE: &str = "https://ryanlatimer.dev/whorl";
+/// The public half of the key `tools/publish.sh` signs `latest.txt` with,
+/// as in the apps (`src/update.rs`), unless `--update-key` says otherwise.
+const UPDATE_KEY: &str = "RWRIjN2vBZobboLX9oPyPMSfY6hYfK7I4Pqsdx9l62xZdKzW6rK/H2y6";
+const UPDATE_LIST_CAP: u64 = 1024 * 1024;
+const UPDATE_FILE_CAP: u64 = 512 * 1024 * 1024;
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// One self-update in flight (or the last attempt's failure), for `GET /api/server`.
+#[derive(Default)]
+struct UpdateState {
+    updating: bool,
+    /// The version being installed, while one is.
+    latest: Option<String>,
+    error: Option<String>,
+}
+
+/// A newer server release from the signed list: its version, archive file
+/// name, and the hash the signature vouches for.
+struct NewRelease {
+    version: String,
+    file: String,
+    sha256: String,
+}
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -82,14 +109,17 @@ fn syncable(path: &str) -> bool {
         return false;
     }
     let parts: Vec<&str> = path.split('/').collect();
+    let (name, folders) = parts.split_last().unwrap_or((&"", &[]));
+    if !folders.is_empty() && *name == FOLDER_MARK && folders.iter().all(|p| !p.is_empty() && !p.starts_with('.') && p.len() <= 255) {
+        return true;
+    }
     if parts.iter().any(|p| p.is_empty() || p.starts_with('.') || p.len() > 255) {
         return false;
     }
-    let name = parts[parts.len() - 1];
     if name.ends_with(".part") || name.ends_with(".tmp") {
         return false;
     }
-    (parts.len() > 1 && parts[0] == "Attachments") || name.ends_with(".whorl")
+    (!folders.is_empty() && parts[0] == "Attachments") || name.ends_with(".whorl")
 }
 
 struct Entry {
@@ -113,6 +143,10 @@ struct State {
     data: PathBuf,
     web: PathBuf,
     vaults: Mutex<HashMap<String, Arc<Mutex<VaultState>>>>,
+    /// Folder holding `latest.txt` for self-updates, and its signing key.
+    update_url: String,
+    update_key: String,
+    update: Mutex<UpdateState>,
 }
 
 impl State {
@@ -508,6 +542,326 @@ fn query_param(query: &str, key: &str) -> Option<String> {
             None
         }
     })
+}
+
+// ---- Self-update (POST /api/update) ----
+//
+// The server updates itself the way the desktop apps do (src/update.rs): it
+// reads the signed `latest.txt` from the release site, and only the archive
+// that list names, at the hash the signature vouches for, is downloaded,
+// unpacked beside the running program and swapped in — the new binary and
+// the web app together — after which this process replaces itself with the
+// new one (`exec`, so the supervisor and the listening socket stay put).
+// Nothing is installed unless the signature verifies against the key above.
+// Where the program and web folder can't be written (a read-only install),
+// the attempt fails and says so in `GET /api/server`'s `error`; the old
+// server keeps running throughout.
+
+fn version_number(v: &str) -> Option<Vec<u32>> {
+    let parts: Vec<u32> = v.split('.').map(|n| n.parse().ok()).collect::<Option<Vec<_>>>()?;
+    (parts.len() == 3).then_some(parts)
+}
+
+/// What the signed `list` has for the server, if it's newer than `now`: a
+/// `version` line then `server <sha256> <file>`, as the apps read theirs.
+fn newer_release(list: &str, signature: &str, key: &str, now: &str) -> Result<Option<NewRelease>, String> {
+    let key = minisign_verify::PublicKey::from_base64(key).map_err(|e| e.to_string())?;
+    let signature = minisign_verify::Signature::decode(signature).map_err(|e| e.to_string())?;
+    key.verify(list.as_bytes(), &signature, false).map_err(|e| e.to_string())?;
+    parse_release(list, now)
+}
+
+/// The server line of an already-verified list (see `newer_release`).
+fn parse_release(list: &str, now: &str) -> Result<Option<NewRelease>, String> {
+    let line = |name: &str| list.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' '));
+    let bad = || "the release list doesn't read right".to_owned();
+    let version = line("version").ok_or_else(bad)?;
+    let number = |v: &str| version_number(v).ok_or_else(bad);
+    if number(version)? <= number(now)? {
+        return Ok(None);
+    }
+    let (sha256, file) = line("server").and_then(|l| l.split_once(' ')).ok_or_else(bad)?;
+    let plain = file.starts_with("whorl-") && file.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    if !plain {
+        return Err(bad());
+    }
+    Ok(Some(NewRelease { version: version.into(), file: file.into(), sha256: sha256.into() }))
+}
+
+fn fetch_update(url: &str, cap: u64) -> Result<Vec<u8>, String> {
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(std::time::Duration::from_secs(600)))
+            .build(),
+    );
+    let mut response = agent.get(url).call().map_err(|e| format!("couldn't fetch {url}: {e}"))?;
+    response
+        .body_mut()
+        .with_config()
+        .limit(cap)
+        .read_to_vec()
+        .map_err(|e| format!("couldn't read {url}: {e}"))
+}
+
+/// The release `latest.txt` at `site` offers this server, if any.
+fn check_latest(site: &str, key: &str) -> Result<Option<NewRelease>, String> {
+    let base = site.trim_end_matches('/');
+    let list = String::from_utf8(fetch_update(&format!("{base}/latest.txt"), UPDATE_LIST_CAP)?)
+        .map_err(|_| "the release list wasn't text".to_owned())?;
+    let signature = String::from_utf8(fetch_update(&format!("{base}/latest.txt.minisig"), UPDATE_LIST_CAP)?)
+        .map_err(|_| "the release signature wasn't text".to_owned())?;
+    newer_release(&list, &signature, key, env!("CARGO_PKG_VERSION"))
+}
+
+/// Move `src` to `dst`, copying when a rename can't cross filesystems.
+fn move_path(src: &Path, dst: &Path) -> std::io::Result<()> {
+    match std::fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+            if src.is_dir() {
+                copy_dir(src, dst)?;
+                std::fs::remove_dir_all(src)
+            } else {
+                std::fs::copy(src, dst)?;
+                if let Ok(meta) = std::fs::metadata(src) {
+                    let _ = std::fs::set_permissions(dst, meta.permissions());
+                }
+                std::fs::remove_file(src)
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let there = dst.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_dir(&entry.path(), there.as_path())?;
+        } else {
+            std::fs::copy(entry.path(), there)?;
+        }
+    }
+    Ok(())
+}
+
+/// Swap the unpacked `new_binary` (and `new_web`, when there is one) in for
+/// the running `exe` and `web`, keeping the old pair under `staging` until
+/// both have landed, so a failure part way puts the old pair back. Returns a
+/// plain sentence for the client on failure.
+fn install_release(new_binary: &Path, new_web: Option<&Path>, exe: &Path, web: &Path, staging: &Path) -> Result<(), String> {
+    let err = |what: &str, e: &std::io::Error| format!("couldn't {what}: {e}");
+    let (old_binary, old_web) = (staging.join("old-server"), staging.join("old-web"));
+    let mut web_taken = false;
+    if let Some(new_web) = new_web {
+        if web.exists() {
+            move_path(web, &old_web).map_err(|e| err("set the old web app aside", &e))?;
+            web_taken = true;
+        }
+        if let Some(parent) = web.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = move_path(new_web, web) {
+            if web_taken {
+                let _ = move_path(&old_web, web);
+            }
+            return Err(err("put the new web app in place", &e));
+        }
+    }
+    let rollback_web = |web_taken: bool| {
+        if web_taken {
+            let _ = std::fs::remove_dir_all(web);
+            let _ = move_path(&old_web, web);
+        }
+    };
+    if let Err(e) = move_path(exe, &old_binary) {
+        rollback_web(web_taken);
+        return Err(err("set the old server aside", &e));
+    }
+    if let Err(e) = move_path(new_binary, exe) {
+        let _ = move_path(&old_binary, exe);
+        rollback_web(web_taken);
+        return Err(err("put the new server in place", &e));
+    }
+    Ok(())
+}
+
+/// Download `release`, check it, and put it in place of `exe`. Runs on its
+/// own thread while this process keeps answering; `exec` at the end is what
+/// ends it. `exe` is read before anything moves: afterwards `/proc` would
+/// name the set-aside copy, in a staging folder this is about to delete.
+/// `Err` is a sentence a client can be shown.
+fn download_and_install(state: &State, release: &NewRelease, exe: &Path) -> Result<(), String> {
+    let err_line = "the server couldn't update itself";
+    let exe = exe.to_owned();
+    let Some(exe_dir) = exe.parent().map(Path::to_owned) else {
+        return Err(format!("{err_line}: the server has no folder"));
+    };
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let staging = exe_dir.join(format!(".whorl-server-update-{}-{n}", std::process::id()));
+    let fresh = staging.join("new");
+    let installed = (|| -> Result<(), String> {
+        std::fs::create_dir_all(&fresh).map_err(|e| format!("couldn't set up the update: {e}"))?;
+        let base = state.update_url.trim_end_matches('/');
+        let archive = fetch_update(&format!("{base}/{}", release.file), UPDATE_FILE_CAP)?;
+        let archive_path = staging.join(&release.file);
+        std::fs::write(&archive_path, &archive).map_err(|e| format!("couldn't save the download: {e}"))?;
+        if file_hash(&archive_path).as_deref() != Some(release.sha256.as_str()) {
+            return Err("the download isn't the one that was signed".into());
+        }
+        // `tar` comes with the systems the server runs on, as in src/update.rs.
+        let unpacked = std::process::Command::new("tar")
+            .args(["-xzf"])
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&fresh)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        match unpacked {
+            Ok(s) if s.success() => {}
+            _ => return Err("the download couldn't be unpacked".into()),
+        }
+        let new_binary = fresh.join("whorl-server");
+        if !new_binary.is_file() {
+            return Err("the download has no server in it".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&new_binary, std::fs::Permissions::from_mode(0o755));
+        }
+        // A server that doesn't run at all must not replace this one.
+        let runs = std::process::Command::new(&new_binary)
+            .arg("--help")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !runs {
+            return Err("the downloaded server doesn't run".into());
+        }
+        // Only a server that serves the web app gets the new one: without
+        // one (the systemd setup), its default folder may not be writable.
+        let new_web = fresh.join("web");
+        let new_web = (new_web.is_dir() && state.web.is_dir()).then_some(new_web.as_path());
+        install_release(&new_binary, new_web, &exe, &state.web, &staging)?;
+        if let Some(parent) = exe.parent() {
+            sync_dir(parent);
+        }
+        if let Some(parent) = state.web.parent() {
+            sync_dir(parent);
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&staging);
+    installed
+}
+
+/// Become the program now in `exe`'s place, with this one's arguments.
+/// Only returns when it couldn't.
+#[cfg(unix)]
+fn exec_self(exe: &Path) -> String {
+    use std::os::unix::process::CommandExt;
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let error = std::process::Command::new(exe).args(&args).exec();
+    format!("couldn't restart itself ({error})")
+}
+
+#[cfg(not(unix))]
+fn exec_self(_exe: &Path) -> String {
+    "couldn't restart itself on this system — restart whorl-server by hand".into()
+}
+
+fn run_update(state: Arc<State>, release: NewRelease) {
+    let failed = |state: &State, message: String| {
+        let mut update = lock(&state.update);
+        update.updating = false;
+        update.latest = None;
+        update.error = Some(message);
+    };
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => return failed(&state, format!("the server couldn't update itself: {e}")),
+    };
+    match download_and_install(&state, &release, &exe) {
+        Ok(()) => {
+            // Wait out every write under way and hold the vaults, so `exec`
+            // never lands half way through one.
+            let vaults: Vec<_> = lock(&state.vaults).values().cloned().collect();
+            let held: Vec<_> = vaults.iter().map(|v| lock(v)).collect();
+            let message = exec_self(&exe);
+            drop(held);
+            failed(&state, format!("the new server is in place, but it {message}"));
+        }
+        Err(message) => failed(&state, message),
+    }
+}
+
+fn update_json(status: &str, latest: Option<&str>, error: Option<&str>) -> Response<std::io::Cursor<Vec<u8>>> {
+    let code = match status {
+        "current" => 200,
+        "updating" => 202,
+        _ => 502,
+    };
+    json_response(
+        code,
+        serde_json::json!({ "status": status, "version": env!("CARGO_PKG_VERSION"), "latest": latest, "error": error }),
+    )
+}
+
+/// `GET /api/server`: this server's version, and whether an update is under way.
+fn handle_server_info(state: &State) -> Response<std::io::Cursor<Vec<u8>>> {
+    let update = lock(&state.update);
+    json_response(
+        200,
+        serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            // Takes `.folder` markers (older servers refuse them).
+            "folders": true,
+            "updating": update.updating,
+            "latest": update.latest,
+            "error": update.error,
+        }),
+    )
+}
+
+/// `POST /api/update`: check the signed release now; if there's a newer
+/// server, fetch and install it in the background and answer `updating`.
+fn handle_update(state: &Arc<State>) -> Response<std::io::Cursor<Vec<u8>>> {
+    {
+        let update = lock(&state.update);
+        if update.updating {
+            return update_json("updating", update.latest.as_deref(), None);
+        }
+    }
+    let checked = check_latest(&state.update_url, &state.update_key);
+    // Another ask may have started an install while this one checked.
+    let mut update = lock(&state.update);
+    if update.updating {
+        return update_json("updating", update.latest.as_deref(), None);
+    }
+    match checked {
+        Err(e) => {
+            update.error = Some(e.clone());
+            update_json("failed", None, Some(&e))
+        }
+        Ok(None) => {
+            update.error = None;
+            update_json("current", None, None)
+        }
+        Ok(Some(release)) => {
+            let latest = release.version.clone();
+            *update = UpdateState { updating: true, latest: Some(latest.clone()), error: None };
+            let thread_state = state.clone();
+            std::thread::spawn(move || run_update(thread_state, release));
+            update_json("updating", Some(&latest), None)
+        }
+    }
 }
 
 fn handle_changes(
@@ -939,7 +1293,7 @@ fn handle_batch_write(
 }
 
 fn dispatch(
-    state: &State,
+    state: &Arc<State>,
     method: &Method,
     url: &str,
     headers: &[(String, String)],
@@ -957,6 +1311,18 @@ fn dispatch(
         return text_response(401, "unauthorized\n");
     }
     let segs: Vec<&str> = path_raw.split('/').collect();
+    if segs.len() == 3 && segs[1] == "api" && segs[2] == "server" {
+        if *method != Method::Get {
+            return text_response(405, "method not allowed\n");
+        }
+        return handle_server_info(state);
+    }
+    if segs.len() == 3 && segs[1] == "api" && segs[2] == "update" {
+        if *method != Method::Post {
+            return text_response(405, "method not allowed\n");
+        }
+        return handle_update(state);
+    }
     if segs.len() == 3 && segs[1] == "api" && segs[2] == "vaults" {
         if *method != Method::Get {
             return text_response(405, "method not allowed\n");
@@ -1034,18 +1400,23 @@ fn handle(mut request: tiny_http::Request, state: Arc<State>) {
 }
 
 const USAGE: &str = "whorl-server [--data DIR] [--port PORT] [--listen HOST] [--web DIR]
+                     [--update-url URL] [--update-key KEY]
   add-device NAME       print a new device token, once
   remove-device NAME
   devices               list device names
 
 Defaults: data ./data, port 8080, listen 127.0.0.1, web folder `web` beside the data folder.
-WHORL_DATA, WHORL_PORT, WHORL_LISTEN and WHORL_WEB work too.";
+WHORL_DATA, WHORL_PORT, WHORL_LISTEN, WHORL_WEB, WHORL_UPDATE_URL and WHORL_UPDATE_KEY work too.
+A client can ask the server to update itself (`POST /api/update`, see SYNC.md); the
+update is fetched from --update-url (default https://ryanlatimer.dev/whorl).";
 
 struct Options {
     data: PathBuf,
     port: u16,
     listen: String,
     web: Option<PathBuf>,
+    update_url: Option<String>,
+    update_key: Option<String>,
 }
 
 enum Command {
@@ -1061,6 +1432,8 @@ fn parse_args() -> Result<(Options, Command), String> {
     let mut port: Option<String> = None;
     let mut listen: Option<String> = None;
     let mut web: Option<PathBuf> = None;
+    let mut update_url: Option<String> = None;
+    let mut update_key: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -1081,6 +1454,8 @@ fn parse_args() -> Result<(Options, Command), String> {
             "--port" => port = Some(value(&args, &mut i)?),
             "--listen" => listen = Some(value(&args, &mut i)?),
             "--web" => web = Some(PathBuf::from(value(&args, &mut i)?)),
+            "--update-url" => update_url = Some(value(&args, &mut i)?),
+            "--update-key" => update_key = Some(value(&args, &mut i)?),
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -1112,11 +1487,17 @@ fn parse_args() -> Result<(Options, Command), String> {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
     });
+    let update_url = update_url
+        .or_else(|| std::env::var("WHORL_UPDATE_URL").ok().filter(|v| !v.is_empty()));
+    let update_key = update_key
+        .or_else(|| std::env::var("WHORL_UPDATE_KEY").ok().filter(|v| !v.is_empty()));
     let options = Options {
         data,
         port,
         listen,
         web,
+        update_url,
+        update_key,
     };
     let command = match positional.as_slice() {
         [] => Command::Serve,
@@ -1201,6 +1582,9 @@ fn serve(options: Options) -> i32 {
         data: options.data.clone(),
         web,
         vaults: Mutex::new(HashMap::new()),
+        update_url: options.update_url.clone().unwrap_or_else(|| UPDATE_SITE.to_owned()),
+        update_key: options.update_key.clone().unwrap_or_else(|| UPDATE_KEY.to_owned()),
+        update: Mutex::new(UpdateState::default()),
     });
     // Rebuild every vault's index from its log.
     state.vault_names();
@@ -1261,6 +1645,11 @@ mod tests {
         assert!(syncable("Attachments/cat.png"));
         assert!(syncable("Attachments/sub/cat.png"));
         assert!(syncable(".whorl-lock"));
+        assert!(syncable("Notes/Kitchen/.folder"));
+        assert!(syncable("Deleted/Kitchen/Tins/.folder"));
+        assert!(!syncable(".folder"));
+        assert!(!syncable(".history/Notes/.folder"));
+        assert!(!syncable("Notes/.folder/x.whorl"));
         assert!(!syncable(
             ".history/2026-12-07.whorl/2026-12-07 14.03.22.whorl"
         ));
@@ -1459,6 +1848,74 @@ mod tests {
         let devices = load_devices(&data);
         assert_eq!(devices.iter().filter(|d| d.name == "Laptop").count(), 1);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    // Signed with a key made for this test and thrown away (the same vectors
+    // src/update.rs tests the apps' updater with). That list names no
+    // `server` line, so `newer_release` on it verifies, then refuses the
+    // list for want of one — which is also how a list from before server
+    // releases were published reads.
+    const TEST_KEY: &str = "RWTjbkMPS0/k+mLkEvmW9f3cLjHDcyZPI+W0vfbymCgbeK3uyYqPcZnO";
+    const LIST: &str = "version 0.10.0\nlinux abc whorl-linux.tar.xz\nwindows abc ../whorl-x.zip\n";
+    const SIGNATURE: &str = "untrusted comment: signature from rsign secret key\nRUTjbkMPS0/k+gy6bXQsXJyEhpwZem2v/3y6tKxXGLU2u+Bi0w1PEJO+PWE9GHiXlppoDmHI+XrP3GdGDHoczW/uOytFv5Ve8QU=\ntrusted comment: timestamp:1796785565\tfile:/tmp/tmp.EjcHJwJf7R/l\tprehashed\ny9xXVLHxriXSJ4QyyOypa907Oa9kBBNdAg/eeCP1rx9N71rcvaBX6zPrf5oWrXxl+fzleSk8O1ToHRp/s8ifDA==\n";
+
+    #[test]
+    fn only_a_newer_signed_server_release_will_do() {
+        let server_list = "version 0.10.0\nserver abc whorl-server-linux-x86_64.tar.gz\n";
+        let parsed = parse_release(server_list, "0.9.9").unwrap();
+        assert_eq!(parsed.as_ref().map(|r| r.version.as_str()), Some("0.10.0"));
+        assert_eq!(parsed.as_ref().map(|r| r.file.as_str()), Some("whorl-server-linux-x86_64.tar.gz"));
+        assert_eq!(parsed.as_ref().map(|r| r.sha256.as_str()), Some("abc"));
+        assert!(parse_release(server_list, "0.10.0").unwrap().is_none());
+        assert!(parse_release(server_list, "1.0.0").unwrap().is_none());
+        // No server line, a path for a file, or a malformed version: refused.
+        assert!(parse_release(LIST, "0.9.9").is_err());
+        assert!(parse_release("version 0.10.0\nserver abc ../evil.tar.gz\n", "0.9.9").is_err());
+        assert!(parse_release("version x\nserver abc whorl-server.tar.gz\n", "0.9.9").is_err());
+        // The signature is checked before any of that is believed.
+        assert!(newer_release(LIST, SIGNATURE, TEST_KEY, "0.9.9").is_err());
+        assert!(newer_release(&LIST.replace("abc", "abd"), SIGNATURE, TEST_KEY, "0.9.9").is_err());
+        assert!(newer_release(LIST, SIGNATURE, UPDATE_KEY, "0.9.9").is_err());
+    }
+
+    #[test]
+    fn an_update_swaps_the_binary_and_web_app_and_rolls_back() {
+        let dir = temp_dir("install");
+        let exe_dir = dir.join("bin");
+        let staging = exe_dir.join(".whorl-server-update-1");
+        std::fs::create_dir_all(&fresh(&staging)).unwrap();
+        let exe = exe_dir.join("whorl-server");
+        std::fs::write(&exe, "old\n").unwrap();
+        let web = dir.join("web");
+        std::fs::create_dir_all(web.join("sub")).unwrap();
+        std::fs::write(web.join("index.html"), "old").unwrap();
+        let new_binary = fresh(&staging).join("whorl-server");
+        std::fs::write(&new_binary, "new\n").unwrap();
+        let new_web = fresh(&staging).join("web");
+        std::fs::create_dir_all(&new_web).unwrap();
+        std::fs::write(new_web.join("index.html"), "new").unwrap();
+
+        install_release(&new_binary, Some(&new_web), &exe, &web, &staging).unwrap();
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "new\n");
+        assert_eq!(std::fs::read_to_string(web.join("index.html")).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(staging.join("old-server")).unwrap(), "old\n");
+
+        // A web folder that can't be taken aside (its parent is a file)
+        // leaves the program exactly as it was.
+        let blocked_web = dir.join("a-file").join("web");
+        std::fs::write(dir.join("a-file"), "not a folder").unwrap();
+        let newer = fresh(&staging).join("whorl-server-2");
+        std::fs::write(&newer, "newer\n").unwrap();
+        let newer_web = fresh(&staging).join("web-2");
+        std::fs::create_dir_all(&newer_web).unwrap();
+        let result = install_release(&newer, Some(&newer_web), &exe, &blocked_web, &staging);
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "new\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fresh(staging: &Path) -> PathBuf {
+        staging.join("new")
     }
 
     #[test]
