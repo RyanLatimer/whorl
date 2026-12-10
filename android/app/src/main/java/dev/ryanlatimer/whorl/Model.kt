@@ -191,50 +191,6 @@ class Vault(val root: File) {
     fun dayFile(date: LocalDate): File = File(root, "$date.whorl")
     fun noteFile(fileName: String): File = File(notesDir, fileName)
 
-    fun ensureSeeded() {
-        root.mkdirs()
-        notesDir.mkdirs()
-        if (dayFiles().isNotEmpty() || noteFiles().isNotEmpty()) return
-        val today = journalToday()
-        save(today, WhorlFormat.parse(SAMPLE_TODAY))
-        save(today.minusDays(1), WhorlFormat.parse(SAMPLE_YESTERDAY))
-        save(today.minusDays(3), WhorlFormat.parse(SAMPLE_THREE_DAYS_AGO))
-        save(today.minusDays(6), WhorlFormat.parse(SAMPLE_SIX_DAYS_AGO))
-        saveNote("On walking.whorl", "On walking", WhorlFormat.parse(SAMPLE_NOTE_WALKING.replace("YESTERDAY", today.minusDays(1).toString())))
-        saveNote("Bread.whorl", "Bread", WhorlFormat.parse(SAMPLE_NOTE_BREAD))
-        saveNote(
-            "Things to ask Sam.whorl", "Things to ask Sam: a list",
-            WhorlFormat.parse(SAMPLE_NOTE_SAM),
-        )
-        // A little written history behind the curated days, so the drawer and
-        // the statistics have something to show on a first launch.
-        val pool = listOf(
-            "Up early for no reason. The kitchen was cold and the light was good.",
-            "Called Sam about the ladder. He has had it since April and denies everything.",
-            "A plain day: work, then the long way home, then reading until it got late.",
-            "Cooked the lentil thing again. It is better when I do not substitute anything.",
-            "Went to the library and came back with four books and no plan for any of them.",
-            "The bus was twenty minutes late and nobody minded. Small mercies.",
-            "Writing in the morning works better than at midnight. Noted for the tenth time.",
-            "Rain all day, the good kind: steady, not dramatic. The garden approves.",
-            "[ ] Book the train tickets before they go up again.\n- [x] Check the passport drawer first",
-            "Long walk, no phone. Came home with the whole problem solved and promptly forgot it on the stairs.\n- Write it down first next time.",
-            "Mum rang. We talked about the house, and about nothing at all, which was better.",
-            "Bread day. The starter is finally behaving like it lives here.",
-            "- [ ] Mow before the weekend\n- Things are growing faster than I am keeping up with",
-            "Finished the report draft at last and did not read it again. Growth.",
-        )
-        for (back in 2..200) {
-            val date = today.minusDays(back.toLong())
-            if (dayFile(date).exists()) continue
-            val hash = (date.toEpochDay() * 2654435761L % 100 + 100) % 100
-            if (back > 6 && hash >= 55) continue
-            val count = 1 + (hash % 3).toInt()
-            val chosen = (0 until count).map { pool[((hash.toInt() + it * 5) % pool.size + pool.size) % pool.size] }
-            save(date, WhorlFormat.parse(chosen.joinToString("\n\n") + "\n"))
-        }
-    }
-
     fun dayFiles(): List<File> =
         (root.listFiles() ?: emptyArray())
             .filter { it.isFile && Regex("\\d{4}-\\d{2}-\\d{2}\\.whorl").matches(it.name) }
@@ -423,56 +379,3 @@ class Vault(val root: File) {
         return WhorlFormat.parse(file.readText()).sumOf { it.wordCount() }
     }
 }
-
-private const val SAMPLE_YESTERDAY = """Walked to work the long way today instead of taking the bus. It only adds twenty minutes, and I got in feeling like I'd already had a morning. I used to do this every day and I want to know why I ever stopped.
-- I stopped in winter, which was fair enough. But then it was spring and I never started again. The reason went away and the habit stayed.
-  - What else am I still not doing because of a winter that ended?
-  - Which good habits have I only kept because nothing has knocked them out yet?
-- Twenty minutes is nothing. I lose more than that looking at my phone before I get up.
-- I could leave my bus pass at home.
-
-It was one of those mornings where everything is wet but it isn't raining. The river was high and brown and moving fast, and there was nobody on the path except a man with two dogs who said good morning as if he did this every day.
-- Nobody has said good morning to me on the bus in four years.
-
-Somewhere around the bridge I noticed I'd solved the thing with the report. I hadn't been thinking about it. I'd been looking at the water. It just turned up, whole, as if someone had handed it to me.
-- I think better when I'm moving. It isn't really the exercise. It's that there's nothing to answer.
-  - Try it on purpose: take one question with me tomorrow and see what comes back.
-  - My head seems to need about **ten minutes** of that before it stops.
-- Same thing happens in the shower. No wonder.
-"""
-
-private const val SAMPLE_TODAY = """The bakery on the corner has gone. New people have the lease; there's a sign up saying something about sourdough.
-- I liked the old one. The window was always steamed up.
-  - [ ] Ask Sam if he heard anything
-
-Rain by lunch, then clear. The light on the way home was worth the walk."""
-
-private const val SAMPLE_THREE_DAYS_AGO = """Long call with Mum. She asked about the house, and about whether I'm sleeping, in that order, which tells you everything.
-- She was right about the course, though. Annoying.
-"""
-
-private const val SAMPLE_SIX_DAYS_AGO = """First frost. The car windows were white at seven and gone by eight.
-
-- [x] Untangle the hose before it freezes solid
-- [ ] Salt for the step
-"""
-
-private const val SAMPLE_NOTE_WALKING = """Came from [[YESTERDAY]].
-
-Walking somewhere instead of through it. The long way is only twenty minutes and buys back the morning.
-
-See [[Bread]] for what the walk is for, some days.
-"""
-
-private const val SAMPLE_NOTE_BREAD = """Flour, water, salt, time. The bread has never once needed me to be clever, only to be there when it rises.
-
-- [ ] Feed the starter on Sundays
-- [x] Ask Sam where the flour tins went ==note: top shelf==
-"""
-
-private const val SAMPLE_NOTE_SAM = """==Things that only Sam knows==
-
-- [ ] The good plumber's name
-- [ ] Whether the flat above really floods every spring
-- Where he got the ladder.
-"""

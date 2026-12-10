@@ -38,6 +38,37 @@ class EditorState(val vault: Vault) {
 
     fun requesterFor(id: Long): FocusRequester = focusers.getOrPut(id) { FocusRequester() }
 
+    /** Typed but not yet written to the page's file. */
+    val isDirty: Boolean get() = dirty
+
+    /**
+     * Read the open page again from disk, for when a sync changed its file
+     * and nobody is writing in it. Does nothing while edits are waiting.
+     */
+    fun reloadFromDisk() {
+        if (dirty) return
+        when (val ref = page) {
+            is PageRef.Day -> {
+                paragraphs.clear()
+                paragraphs.addAll(vault.readDay(ref.date))
+                title = ""
+                titleAtOpen = ""
+                titleField = TextFieldValue("")
+            }
+            is PageRef.Note -> {
+                val (noteTitle, blocks) = vault.readNote(ref.fileName)
+                val shown = if (noteTitle == "Untitled") "" else noteTitle
+                title = shown
+                titleAtOpen = shown
+                titleField = TextFieldValue(shown)
+                paragraphs.clear()
+                paragraphs.addAll(blocks)
+            }
+        }
+        structural++
+        sidebarTick++
+    }
+
     fun open(ref: PageRef, focusTitleField: Boolean = false) {
         // Whatever was typed in the last moments goes to the page it was typed on.
         flush()

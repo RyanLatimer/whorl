@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.Search
@@ -32,13 +33,18 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -288,6 +294,11 @@ fun SettingsScreen(
     onThemeMode: (ThemeMode) -> Unit,
     onZoom: (Float) -> Unit,
     onBack: () -> Unit,
+    syncConfig: SyncConfig,
+    syncStatus: String,
+    syncing: Boolean,
+    onSyncConfig: (url: String, token: String, vaultName: String) -> Unit,
+    onSyncNow: () -> Unit,
 ) {
     val scroll = rememberScrollState()
     val context = LocalContext.current
@@ -343,6 +354,44 @@ fun SettingsScreen(
                 }
             }
 
+            SettingsSection(colors, "Sync") {
+                var urlField by remember { mutableStateOf(TextFieldValue(syncConfig.url)) }
+                var tokenField by remember { mutableStateOf(TextFieldValue(syncConfig.token)) }
+                var vaultField by remember { mutableStateOf(TextFieldValue(syncConfig.vaultName)) }
+                fun saveSync() = onSyncConfig(urlField.text, tokenField.text, vaultField.text)
+                SyncField(colors, "Server", urlField) { urlField = it; saveSync() }
+                Spacer(Modifier.height(10.dp))
+                SyncField(colors, "Token", tokenField, PasswordVisualTransformation()) {
+                    tokenField = it; saveSync()
+                }
+                Spacer(Modifier.height(10.dp))
+                SyncField(colors, "Vault", vaultField) { vaultField = it; saveSync() }
+                Text(
+                    syncStatus,
+                    fontFamily = Geist, fontSize = 13.sp, color = colors.muted,
+                    modifier = Modifier.padding(top = 10.dp),
+                )
+                Spacer(Modifier.height(10.dp))
+                Box(
+                    Modifier.fillMaxWidth().height(44.dp)
+                        .clip(RoundedCornerShape(Metrics.corner))
+                        .border(1.dp, colors.line, RoundedCornerShape(Metrics.corner))
+                        .then(if (syncing) Modifier else Modifier.clickable { saveSync(); onSyncNow() }),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        if (syncing) "Syncing…" else "Sync now",
+                        fontFamily = Geist, fontSize = 14.sp,
+                        color = if (syncing) colors.muted else colors.ink,
+                    )
+                }
+                Text(
+                    "One self-hosted server for every device. Plain http is allowed only to localhost.",
+                    fontFamily = Geist, fontSize = 14.sp, lineHeight = 21.sp, color = colors.muted,
+                    modifier = Modifier.padding(top = 10.dp),
+                )
+            }
+
             SettingsSection(colors, "Journal") {
                 Column(
                     Modifier.fillMaxWidth()
@@ -382,6 +431,34 @@ fun SettingsScreen(
             }
             Spacer(Modifier.height(24.dp))
         }
+    }
+}
+
+/** One labelled settings field, boxed like the Journal path under it. */
+@Composable
+private fun SyncField(
+    colors: WhorlColors,
+    label: String,
+    value: TextFieldValue,
+    visualTransformation: VisualTransformation = VisualTransformation.None,
+    onValueChange: (TextFieldValue) -> Unit,
+) {
+    Column {
+        SectionLabel(colors, label, Modifier.padding(bottom = 6.dp))
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            singleLine = true,
+            visualTransformation = visualTransformation,
+            textStyle = androidx.compose.ui.text.TextStyle(
+                fontFamily = GeistMono, fontSize = 13.sp, color = colors.ink,
+            ),
+            modifier = Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(Metrics.corner))
+                .background(colors.surface)
+                .border(1.dp, colors.line, RoundedCornerShape(Metrics.corner))
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+        )
     }
 }
 

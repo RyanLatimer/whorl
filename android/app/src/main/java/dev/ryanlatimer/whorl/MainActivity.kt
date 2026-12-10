@@ -32,6 +32,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 import android.graphics.Color as AndroidColor
@@ -76,7 +78,7 @@ fun WhorlApp(activity: ComponentActivity) {
 
     val vault = remember {
         val base = context.getExternalFilesDir(null) ?: context.filesDir
-        Vault(File(base, "Journal")).also { it.ensureSeeded() }
+        Vault(File(base, "Journal"))
     }
     val state = remember { EditorState(vault).also { it.open(PageRef.Day(journalToday())) } }
     var route by remember { mutableStateOf(Route.Page) }
@@ -84,14 +86,62 @@ fun WhorlApp(activity: ComponentActivity) {
     var atHome by remember { mutableStateOf(true) }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+    val sync = remember { SyncController(context, vault) }
+    var syncJob by remember { mutableStateOf<Job?>(null) }
+    var foreground by remember { mutableStateOf(true) }
+
+    /**
+     * Sync in the background, never overlapping. The page is written first,
+     * and while it is being written in, sync keeps its text (see Sync.kt).
+     * Afterwards a changed page on screen is read again, unless writing in
+     * it has started since.
+     */
+    fun triggerSync() {
+        if (syncJob?.isActive == true) return
+        syncJob = scope.launch {
+            val edited = state.focusedId != null || state.isDirty
+            state.flush()
+            val editedPath = if (edited) vaultPathOf(state.page) else null
+            val changed = sync.syncNow(editedPath)
+            if (changed.isNotEmpty()) {
+                state.sidebarTick++
+                val stillEdited = state.focusedId != null || state.isDirty
+                if (!stillEdited && vaultPathOf(state.page) in changed) state.reloadFromDisk()
+            }
+        }
+    }
+
     // Kept here, so a trip to Settings and back leaves the page where it was.
     val pageScroll = rememberScrollState()
     LaunchedEffect(state.opened) { pageScroll.scrollTo(0) }
 
+    // Sync on launch, a few seconds after the writing settles, on return,
+    // and every thirty seconds while the app is in front.
+    LaunchedEffect(Unit) { triggerSync() }
+    LaunchedEffect(state.saveSignal) {
+        if (state.saveSignal > 0) {
+            delay(3_000)
+            triggerSync()
+        }
+    }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(30_000)
+            if (foreground) triggerSync()
+        }
+    }
+
     // Never lose the last few words: write as soon as the app leaves the screen.
-    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { state.flush() }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
+        state.flush()
+        foreground = false
+    }
     // The files may have changed while away (a sync, the desktop): read again.
-    LifecycleEventEffect(Lifecycle.Event.ON_START) { state.sidebarTick++ }
+    LifecycleEventEffect(Lifecycle.Event.ON_START) {
+        state.sidebarTick++
+        foreground = true
+        triggerSync()
+    }
 
     fun persistTheme(mode: ThemeMode) {
         themeMode = mode
@@ -205,6 +255,13 @@ fun WhorlApp(activity: ComponentActivity) {
                             onThemeMode = ::persistTheme,
                             onZoom = ::persistZoom,
                             onBack = { route = Route.Page },
+                            syncConfig = sync.config(),
+                            syncStatus = sync.status,
+                            syncing = sync.syncing,
+                            onSyncConfig = { url, token, vaultName ->
+                                sync.saveConfig(SyncConfig(url, token, vaultName))
+                            },
+                            onSyncNow = { triggerSync() },
                         )
                     }
                 }
