@@ -13,6 +13,90 @@ crate-type = ["cdylib", "rlib"]
 name = "whorl"
 path = "src/main.rs"
 
+[features]
+# The screenshot suites (tests/shot_*.rs) and the perf suite are #[ignore]d at runtime, but a plain
+# `cargo test` still compiles and links every one of those binaries against the whole Rune/wgpu
+# graph. They are opt-in so the default test build doesn't pay for them:
+#   cargo test --features shots --test shot_home -- --ignored
+#   cargo test --release --features perf --test perf -- --ignored --nocapture
+shots = []
+perf = []
+
+[[test]]
+name = "shot_blocks"
+path = "tests/shot_blocks.rs"
+required-features = ["shots"]
+
+[[test]]
+name = "shot_example"
+path = "tests/shot_example.rs"
+required-features = ["shots"]
+
+[[test]]
+name = "shot_find"
+path = "tests/shot_find.rs"
+required-features = ["shots"]
+
+[[test]]
+name = "shot_history"
+path = "tests/shot_history.rs"
+required-features = ["shots"]
+
+[[test]]
+name = "shot_home"
+path = "tests/shot_home.rs"
+required-features = ["shots"]
+
+[[test]]
+name = "shot_images"
+path = "tests/shot_images.rs"
+required-features = ["shots"]
+
+[[test]]
+name = "shot_inline"
+path = "tests/shot_inline.rs"
+required-features = ["shots"]
+
+[[test]]
+name = "shot_links"
+path = "tests/shot_links.rs"
+required-features = ["shots"]
+
+[[test]]
+name = "shot_lock"
+path = "tests/shot_lock.rs"
+required-features = ["shots"]
+
+[[test]]
+name = "shot_map"
+path = "tests/shot_map.rs"
+required-features = ["shots"]
+
+[[test]]
+name = "shot_pinexport"
+path = "tests/shot_pinexport.rs"
+required-features = ["shots"]
+
+[[test]]
+name = "shot_settings"
+path = "tests/shot_settings.rs"
+required-features = ["shots"]
+
+[[test]]
+name = "shot_stats"
+path = "tests/shot_stats.rs"
+required-features = ["shots"]
+
+[[test]]
+name = "shot_watch"
+path = "tests/shot_watch.rs"
+required-features = ["shots"]
+
+[[test]]
+name = "perf"
+path = "tests/perf.rs"
+required-features = ["perf"]
+
 [dev-dependencies]
 tear-pbt = { git = "https://github.com/anomalyco/tear" }
 
@@ -62,14 +146,63 @@ accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "2d22c4ee3d
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "2d22c4ee3dfedaa2256873abd6e3b4698609ddb9" }
 accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "2d22c4ee3dfedaa2256873abd6e3b4698609ddb9" }
 
+# Full debug info for this crate made test builds write debuginfo for every test binary;
+# line tables keep backtraces and file:line in panics at a fraction of the link time and disk.
+# (Rune's own dev profile does the same; config and profiles do not inherit from a git
+# dependency, so each app copies what it wants into its root manifest.)
+[profile.dev]
+debug = "line-tables-only"
+
 # Dependencies are optimised even in debug: text shaping is unusably slow otherwise.
+# opt-level 2, not 1: rustc 1.99.1 on aarch64 miscompiles a safe #[derive(PartialEq)]
+# comparison at opt-level 1 (see anomalyco/rune's test profile).
 [profile.dev.package."*"]
 opt-level = 2
 debug = false
+
+# Fast local iteration when running the app: no debuginfo at all, and many more codegen
+# units so the whorl crate itself compiles in parallel instead of in a few long passes.
+# Dependencies stay optimised as in dev, so a warm dev-fast build reuses dev's profile
+# shape without the debuginfo writes. Not for debugging with a debugger attached.
+[profile.dev-fast]
+inherits = "dev"
+debug = 0
+codegen-units = 64
+
+[profile.dev-fast.package."*"]
+opt-level = 2
+debug = false
+
+# Rapid targeted test loop (`cargo test --profile test-quick --test app some_filter`):
+# dependencies stay at opt-level 2 so layout/text suites remain fast, while whorl itself
+# compiles at opt-level 0 with no debuginfo. Mirrors rune's test-quick profile.
+[profile.test-quick]
+inherits = "dev"
+debug = 0
+strip = "debuginfo"
+
+[profile.test-quick.package."*"]
+opt-level = 2
+debug = false
+
+[profile.test-quick.package.whorl]
+opt-level = 0
+debug = 0
 
 # Thin LTO and several codegen units: nearly the same binary as fat LTO over one unit, but the
 # link runs in parallel instead of one long serial pass over the whole Rune/wgpu graph.
 [profile.release]
 lto = "thin"
+codegen-units = 16
+strip = true
+
+# Fast optimised iteration locally: no LTO pass and incremental codegen, so an edit
+# rebuilds in seconds-to-a-minute instead of re-running thin LTO over the Rune/wgpu
+# graph. Shipped downloads still come from `release` above; this profile's binary is
+# only for local checks (incremental release binaries are not what gets packaged).
+[profile.release-quick]
+inherits = "release"
+lto = false
+incremental = true
 codegen-units = 16
 strip = true

@@ -1,3 +1,5 @@
+//! Screenshot of the bundled example. Run with `cargo test --features shots --test shot_example -- --ignored`.
+
 mod shot;
 
 #[test]

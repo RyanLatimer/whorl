@@ -1,4 +1,4 @@
-//! Screenshot of find and replace. Run with `cargo test --test shot_find -- --ignored`.
+//! Screenshot of find and replace. Run with `cargo test --features shots --test shot_find -- --ignored`.
 mod shot;
 
 use rune::Key;

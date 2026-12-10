@@ -1,4 +1,4 @@
-//! Frame-time measurements, headless: run with `cargo test --release --test perf -- --ignored --nocapture`.
+//! Frame-time measurements, headless: run with `cargo test --release --features perf --test perf -- --ignored --nocapture`.
 //! Prints medians; asserts nothing about speed (machine-dependent), everything about not hanging.
 
 use std::path::PathBuf;

@@ -43,6 +43,8 @@ jobs:
             kill $app'
       # The full suite lives here: Linux links fast, and this is the job that proves the code on a
       # cold-ish cache. No debug info, so the linker isn't writing it for every test binary.
+      # The shot_* screenshot suites and perf are behind the `shots`/`perf` features (see
+      # Cargo.toml), so they are not compiled or linked here; they are #[ignore]d anyway.
       - run: cargo test --locked
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"
@@ -55,8 +57,8 @@ jobs:
   windows:
     runs-on: windows-latest
     timeout-minutes: 90
-    env:
-      RUSTFLAGS: -Ctarget-feature=+crt-static # Nothing else to install.
+    # +crt-static and rust-lld come from .cargo/config.toml. Do not set RUSTFLAGS here:
+    # the environment variable overrides config rustflags wholesale.
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install 1.99.1 --profile minimal; rustup default 1.99.1
@@ -84,11 +86,12 @@ jobs:
           } catch { Write-Host "No screenshot: $_" }
           if ($app.HasExited) { throw "It closed with code $($app.ExitCode)" }
           Stop-Process $app
-      # Not the whole suite: linking fourteen dev test binaries against MSVC took ~21 minutes, and
-      # the execution is seconds. Linux runs everything; here the lib plus the suites that drive the
-      # real interface on this platform are what count. No debug info: MSVC spends a long time
-      # writing PDBs for binaries nobody debugs in CI.
-      - run: cargo test --locked --lib --test app --test motion
+      # The whole suite, now that linking is no longer the bottleneck: rust-lld (from
+      # .cargo/config.toml) instead of link.exe, no debug info (MSVC spends a long time
+      # writing PDBs for binaries nobody debugs in CI), and the shot_*/perf suites are
+      # feature-gated out of the default build. Linking fourteen dev test binaries against
+      # MSVC used to take ~21 minutes; execution of the suite is seconds.
+      - run: cargo test --locked
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"
       - uses: actions/upload-artifact@v4
@@ -129,7 +132,10 @@ jobs:
           dmg/Whorl.app/Contents/MacOS/whorl & app=$!
           sleep 12; screencapture -x smoke/macos.png || true
           kill $app
+      # No debug info, as on Linux/Windows: the linker isn't writing it for the test binary.
       - run: cargo test --locked --lib
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
       - uses: actions/upload-artifact@v4
         with: { name: "whorl-macos-apple-silicon", path: out }
       - uses: actions/upload-artifact@v4
@@ -186,11 +192,22 @@ jobs:
       - name: Build the server
         working-directory: server
         run: cargo build --release --locked
+      # wasm-bindgen-cli is rebuilt from source on every run otherwise; cache the installed
+      # binaries keyed on the lockfile pin (tools/web.sh reuses them when already on PATH).
+      - uses: actions/cache@v4
+        id: wasm-bindgen-cli
+        with:
+          path: |
+            ~/.cargo/bin/wasm-bindgen
+            ~/.cargo/bin/wasm-bindgen-test-runner
+          key: wasm-bindgen-cli-${{ hashFiles('Cargo.lock') }}
       - name: Build the web app it serves
         run: |
           rustup target add wasm32-unknown-unknown
-          version=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("Cargo.lock","rb"))["package"] if p["name"]=="wasm-bindgen"))')
-          cargo install wasm-bindgen-cli --version "$version" --locked
+          if [ "${{ steps.wasm-bindgen-cli.outputs.cache-hit }}" != "true" ]; then
+            version=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("Cargo.lock","rb"))["package"] if p["name"]=="wasm-bindgen"))')
+            cargo install wasm-bindgen-cli --version "$version" --locked
+          fi
           ./tools/web.sh
       - name: Package
         run: |

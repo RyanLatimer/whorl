@@ -1,4 +1,4 @@
-//! Screenshots of the map, for showing it off. Run with `cargo test --test shot_map -- --ignored`;
+//! Screenshots of the map, for showing it off. Run with `cargo test --features shots --test shot_map -- --ignored`;
 //! the pictures land in `target/shots`.
 mod shot;
 

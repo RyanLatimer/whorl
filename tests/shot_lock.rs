@@ -1,4 +1,5 @@
 //! Screenshots of the lock screen and the encrypt dialog, in a vault called Journal.
+//! Run with `cargo test --features shots --test shot_lock -- --ignored`.
 
 use std::path::PathBuf;
 

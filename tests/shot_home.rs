@@ -1,4 +1,4 @@
-//! Screenshots of home, light and dark. Run with `cargo test --test shot_home -- --ignored`.
+//! Screenshots of home, light and dark. Run with `cargo test --features shots --test shot_home -- --ignored`.
 mod shot;
 
 #[test]

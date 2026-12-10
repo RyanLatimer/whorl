@@ -1,5 +1,5 @@
 //! Screenshots for links between pages and thoughts turned into notes. Run with
-//! `cargo test --test shot_links -- --ignored`; the PNGs go to `target/shots`.
+//! `cargo test --features shots --test shot_links -- --ignored`; the PNGs go to `target/shots`.
 mod shot;
 
 use shot::Shot;

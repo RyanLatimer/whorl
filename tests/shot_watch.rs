@@ -1,5 +1,6 @@
 //! The window after a page has changed outside Whorl, from sync: it's read again, a note has
 //! appeared in the sidebar, and the toast says what happened.
+//! Run with `cargo test --features shots --test shot_watch -- --ignored`.
 
 mod shot;
 

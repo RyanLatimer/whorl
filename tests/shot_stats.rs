@@ -1,4 +1,5 @@
 //! The statistics panel, over a year of writing that's been kept up unevenly.
+//! Run with `cargo test --features shots --test shot_stats -- --ignored`.
 mod shot;
 
 use jiff::ToSpan;

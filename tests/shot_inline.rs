@@ -1,5 +1,5 @@
 //! Screenshots of checkboxes, highlights and spell check. Run with
-//! `cargo test --test shot_inline -- --ignored`; the pictures land in `target/shots`.
+//! `cargo test --features shots --test shot_inline -- --ignored`; the pictures land in `target/shots`.
 
 mod shot;
 

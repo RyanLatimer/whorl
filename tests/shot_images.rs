@@ -1,4 +1,4 @@
-//! Screenshots of pictures in a day. Run with `cargo test --test shot_images -- --ignored`, and
+//! Screenshots of pictures in a day. Run with `cargo test --features shots --test shot_images -- --ignored`, and
 //! it writes `target/shots/images.png`.
 
 mod shot;

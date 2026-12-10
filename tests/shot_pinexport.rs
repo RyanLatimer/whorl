@@ -1,5 +1,5 @@
 //! Screenshots for pinned pages and export, in a vault that looks lived in. Run with
-//! `cargo test --test shot_pinexport -- --ignored`. The PNGs land in `target/shots`.
+//! `cargo test --features shots --test shot_pinexport -- --ignored`. The PNGs land in `target/shots`.
 mod shot;
 
 use std::path::PathBuf;

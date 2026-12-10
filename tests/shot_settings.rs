@@ -1,4 +1,4 @@
-//! Screenshots of the settings, light and dark. Run with `cargo test --test shot_settings -- --ignored`.
+//! Screenshots of the settings, light and dark. Run with `cargo test --features shots --test shot_settings -- --ignored`.
 mod shot;
 
 #[test]

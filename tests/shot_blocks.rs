@@ -1,4 +1,4 @@
-//! Screenshots of tables, footnotes and maths. Run with `cargo test --test shot_blocks -- --ignored`;
+//! Screenshots of tables, footnotes and maths. Run with `cargo test --features shots --test shot_blocks -- --ignored`;
 //! the PNGs land in `target/shots`.
 
 mod shot;

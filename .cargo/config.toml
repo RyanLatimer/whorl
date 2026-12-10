@@ -1,0 +1,30 @@
+# Build configuration for this workspace. Cargo does not inherit config (or profiles)
+# from a git dependency, so the relevant parts of anomalyco/rune's .cargo/config.toml
+# are copied here; keep the Windows linker lines in step with a Rune rev bump.
+
+# Windows MSVC: rustc's bundled rust-lld instead of link.exe (zero extra installs),
+# and a statically linked CRT so the exe needs no Visual C++ Redistributable.
+# Keep these in target tables, not a global RUSTFLAGS: a RUSTFLAGS environment
+# variable overrides config rustflags wholesale, so CI must not set one here.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
+
+[target.aarch64-pc-windows-msvc]
+linker = "rust-lld"
+
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# macOS: the deployment target the bundle declares (LSMinimumSystemVersion 13.0 in
+# macos/Info.plist), not the toolchain default. From 12.0 the linker writes chained
+# fixups instead of rebase opcodes: less work before main, and a faster link.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "13.0"
+
+# Deliberately not here, because they are per-machine rather than per-project
+# (put them in ~/.cargo/config.toml instead; see anomalyco/opencode-rune's
+# docs/fast-builds.md):
+#   [build] rustc-wrapper = "sccache"
+#   [target.'cfg(target_os = "linux")'] rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+# Linux x86_64 on rustc 1.90+ already links with rust-lld by default, and macOS's
+# stock linker is not the bottleneck, so neither needs a repo-wide override.

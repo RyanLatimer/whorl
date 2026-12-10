@@ -1,3 +1,5 @@
+//! Run with `cargo test --features shots --test shot_history -- --ignored`.
+
 mod shot;
 
 use jiff::ToSpan;
