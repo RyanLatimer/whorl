@@ -1,0 +1,20 @@
+[Unit]
+Description=Whorl sync server
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/whorl-server
+Environment=WHORL_DATA=/var/lib/whorl
+Environment=WHORL_PORT=8080
+Environment=WHORL_LISTEN=127.0.0.1
+#Environment=WHORL_WEB=/var/lib/whorl-web
+DynamicUser=yes
+StateDirectory=whorl
+Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/whorl
+
+[Install]
+WantedBy=multi-user.target

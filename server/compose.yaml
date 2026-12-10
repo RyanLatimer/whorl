@@ -1,0 +1,26 @@
+# Run behind a Cloudflare Tunnel: no ports are published. Put your tunnel
+# token in server/.env as TUNNEL_TOKEN=... (see .env.example), and point a
+# public hostname at http://whorl-server:8080 in the Cloudflare dashboard.
+services:
+  whorl-server:
+    build: .
+    image: whorl-server
+    environment:
+      WHORL_DATA: /data
+      WHORL_PORT: "8080"
+      WHORL_LISTEN: 0.0.0.0
+      # WHORL_WEB: /web
+    volumes:
+      - whorl-data:/data
+      # - ./web:/web:ro
+    expose:
+      - "8080"
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    command: tunnel --no-autoupdate run --token ${TUNNEL_TOKEN}
+    depends_on:
+      - whorl-server
+
+volumes:
+  whorl-data:
