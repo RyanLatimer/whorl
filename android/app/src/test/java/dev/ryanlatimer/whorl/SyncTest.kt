@@ -93,6 +93,24 @@ class SyncTest {
         assertFalse(SyncLogic.isSyncPath("scratch.txt"))
         assertFalse(SyncLogic.isSyncPath(".hidden"))
         assertFalse(SyncLogic.isSyncPath("Attachments"))
+        // A backslash in a name would be a path separator to the server (400):
+        // one such file must not poison every sync.
+        assertFalse(SyncLogic.isSyncPath("Notes/a\\b.whorl"))
+        assertFalse(SyncLogic.isSyncPath("Attachments/a\\b.png"))
+    }
+
+    @Test
+    fun collectsNothingThroughALinkedFolder() {
+        val root = tmp.newFolder("vault")
+        File(root, "2026-12-09.whorl").writeText("day")
+        File(root, "Notes").mkdirs()
+        File(root, "Notes/Bread.whorl").writeText("note")
+        // A link back to the vault itself must not be walked round and round.
+        java.nio.file.Files.createSymbolicLink(File(root, "loop").toPath(), root.toPath())
+        assertEquals(
+            setOf("2026-12-09.whorl", "Notes/Bread.whorl"),
+            SyncLogic.collectLocalFiles(root).keys,
+        )
     }
 
     @Test
@@ -119,6 +137,8 @@ class SyncTest {
         assertEquals("My%20Journal", SyncLogic.encodeSegment("My Journal"))
         assertEquals("caf%C3%A9.whorl", SyncLogic.encodeSegment("café.whorl"))
         assertEquals("a-b_c.d~e", SyncLogic.encodeSegment("a-b_c.d~e"))
+        assertEquals("a%2Bb%26c%3Fd%23e%25f", SyncLogic.encodeSegment("a+b&c?d#e%f"))
+        assertEquals("%F0%9F%93%93.whorl", SyncLogic.encodeSegment("\uD83D\uDCD3.whorl"))
     }
 
     @Test
@@ -131,6 +151,9 @@ class SyncTest {
         assertFalse(SyncLogic.cleartextAllowed("http://sync.example.com"))
         assertFalse(SyncLogic.cleartextAllowed("not a url"))
         assertTrue(SyncLogic.isLocalHost("http://LOCALHOST:8080"))
+        assertTrue(SyncLogic.cleartextAllowed("http://[::1]:8080"))
+        // The host is the part after @: localhost there is not this machine.
+        assertFalse(SyncLogic.cleartextAllowed("http://127.0.0.1@sync.example.com"))
     }
 
     @Test
@@ -138,9 +161,14 @@ class SyncTest {
         assertTrue(SyncLogic.isValidVaultName("Journal"))
         assertTrue(SyncLogic.isValidVaultName("My Journal 2"))
         assertTrue(SyncLogic.isValidVaultName("a-b_c"))
+        // Letters are letters in any script, as the server and desktop allow.
+        assertTrue(SyncLogic.isValidVaultName("Café au lait"))
+        assertTrue(SyncLogic.isValidVaultName("日本語"))
         assertFalse(SyncLogic.isValidVaultName(""))
         assertFalse(SyncLogic.isValidVaultName("a/b"))
         assertFalse(SyncLogic.isValidVaultName("a.b"))
+        assertFalse(SyncLogic.isValidVaultName("---"))
+        assertFalse(SyncLogic.isValidVaultName("   "))
     }
 
     @Test
@@ -151,6 +179,9 @@ class SyncTest {
         assertFalse(SyncLogic.isSafeRelativePath("/etc/passwd"))
         assertFalse(SyncLogic.isSafeRelativePath(""))
         assertFalse(SyncLogic.isSafeRelativePath("Notes//Bread.whorl"))
+        assertFalse(SyncLogic.isSafeRelativePath("Notes/a\u0000b.whorl"))
+        assertFalse(SyncLogic.isSafeRelativePath("Notes\\Bread.whorl"))
+        assertFalse(SyncLogic.isSafeRelativePath("./Notes/Bread.whorl"))
     }
 
     @Test
@@ -162,6 +193,25 @@ class SyncTest {
         assertEquals(base, SyncLogic.decodeBase(SyncLogic.encodeBase(base)))
         assertEquals(emptyMap<String, String>(), SyncLogic.decodeBase(null))
         assertEquals(emptyMap<String, String>(), SyncLogic.decodeBase("  \nbrokenline"))
+        // A saved base from before the escaping still reads the same way.
+        assertEquals(
+            mapOf("Notes/Bread and butter.whorl" to "bbb"),
+            SyncLogic.decodeBase("bbb Notes/Bread and butter.whorl"),
+        )
+    }
+
+    @Test
+    fun baseMapSurvivesAwkwardPaths() {
+        // File names may hold a newline or a literal backslash-n; the stored
+        // base must not lose the entry or invent one (a bogus entry would be
+        // pushed as a delete of a file that never changed).
+        val base = mapOf(
+            "Notes/a\nb c.whorl" to "aaa",
+            "Notes/a\\nb.whorl" to "bbb",
+            "Notes/tab\there.whorl" to "ccc",
+            "Notes/trail\\.whorl" to "ddd",
+        )
+        assertEquals(base, SyncLogic.decodeBase(SyncLogic.encodeBase(base)))
     }
 
     @Test
@@ -178,8 +228,6 @@ class SyncTest {
         assertEquals("Bread", SyncLogic.pageTitle("Notes/Bread.whorl", "# Bread\n\nbody"))
         assertEquals("Bread", SyncLogic.pageTitle("Notes/Bread.whorl", "no heading"))
         assertEquals("2026-12-09", SyncLogic.pageTitle("2026-12-09.whorl", "# A heading\n\nbody"))
-        assertTrue(SyncLogic.isDayPath("2026-12-09.whorl"))
-        assertFalse(SyncLogic.isDayPath("Notes/2026-12-09.whorl"))
     }
 
     @Test

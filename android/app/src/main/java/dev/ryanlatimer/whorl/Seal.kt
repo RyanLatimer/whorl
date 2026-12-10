@@ -37,21 +37,21 @@ object Seal {
         private var wiped = false
 
         /** `text` as a sealed page. */
-        fun seal(text: String): ByteArray {
+        fun seal(text: String): ByteArray = synchronized(this) {
             check(!wiped) { "The key was wiped" }
-            return sealBytes(bytes, PAGE_HEADER, text.toByteArray(Charsets.UTF_8))
+            sealBytes(bytes, PAGE_HEADER, text.toByteArray(Charsets.UTF_8))
         }
 
         /** The text of a sealed page, or null if it isn't one this key opens. */
-        fun open(bytes: ByteArray): String? {
-            if (wiped) return null
-            val plain = openBytes(this.bytes, PAGE_HEADER, bytes) ?: return null
-            return decodeUtf8(plain)
+        fun open(bytes: ByteArray): String? = synchronized(this) {
+            if (wiped) return@synchronized null
+            val plain = openBytes(this.bytes, PAGE_HEADER, bytes) ?: return@synchronized null
+            decodeUtf8(plain)
         }
 
-        fun wipe() {
-            bytes.fill(0)
+        fun wipe() = synchronized(this) {
             wiped = true
+            bytes.fill(0)
         }
     }
 
@@ -89,7 +89,8 @@ object Seal {
         // A file that says a cost that can't be used, or one nobody would honestly use — trying
         // an unreasonable one would take the memory or the time it asks for — is damaged, not a
         // wrong passphrase. And a check too short to be a seal isn't one.
-        if (cost[0] < 0 || cost[0] > 256 * 1024 || cost[1] > 16 || cost[2] > 8 || check.size < NONCE + TAG) return null
+        if (cost[0] <= 0 || cost[0] > 256 * 1024 || cost[1] <= 0 || cost[1] > 16 ||
+            cost[2] <= 0 || cost[2] > 8 || cost[0] < 8 * cost[2] || check.size < NONCE + TAG) return null
         // The same limits the desktop's Argon2 parameters refuse, so the two agree on a damaged lock.
         runCatching { argon2Parameters(cost, salt) }.getOrNull() ?: return null
         return Lock(cost[0], cost[1], cost[2], salt, check)

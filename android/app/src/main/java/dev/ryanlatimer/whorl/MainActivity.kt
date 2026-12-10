@@ -99,7 +99,11 @@ fun WhorlApp(activity: ComponentActivity) {
      * Afterwards a changed page on screen is read again, unless writing in
      * it has started since.
      */
-    fun triggerSync() {
+    fun triggerSync(force: Boolean = false) {
+        // Settings saves the server as it is typed, half a vault name at a
+        // time: no automatic sync may use that. Sync now, and the lock
+        // screen (sealed bytes move without the key), still may.
+        if (!force && route == Route.Settings && !vault.locked) return
         if (syncJob?.isActive == true) return
         syncJob = scope.launch {
             val edited = state.focusedId != null || state.isDirty
@@ -294,7 +298,7 @@ fun WhorlApp(activity: ComponentActivity) {
                             onSyncConfig = { url, token, vaultName ->
                                 sync.saveConfig(SyncConfig(url, token, vaultName))
                             },
-                            onSyncNow = { triggerSync() },
+                            onSyncNow = { triggerSync(force = true) },
                             onLockVault = ::lockVault,
                         )
                     }

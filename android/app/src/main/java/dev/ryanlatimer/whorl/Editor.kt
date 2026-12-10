@@ -47,26 +47,7 @@ class EditorState(val vault: Vault) {
      */
     fun reloadFromDisk() {
         if (dirty) return
-        when (val ref = page) {
-            is PageRef.Day -> {
-                paragraphs.clear()
-                paragraphs.addAll(vault.readDay(ref.date))
-                title = ""
-                titleAtOpen = ""
-                titleField = TextFieldValue("")
-            }
-            is PageRef.Note -> {
-                val (noteTitle, blocks) = vault.readNote(ref.fileName)
-                val shown = if (noteTitle == "Untitled") "" else noteTitle
-                title = shown
-                titleAtOpen = shown
-                titleField = TextFieldValue(shown)
-                paragraphs.clear()
-                paragraphs.addAll(blocks)
-            }
-        }
-        structural++
-        sidebarTick++
+        loadPage(page)
     }
 
     fun open(ref: PageRef, focusTitleField: Boolean = false) {
@@ -77,6 +58,13 @@ class EditorState(val vault: Vault) {
         focusedId = null
         deleted = null
         focusers.clear()
+        loadPage(ref, selectTitle = focusTitleField)
+        opened++
+        focusTitle = focusTitleField
+    }
+
+    /** Reads [ref] into the fields; the title comes selected when asked to rename. */
+    private fun loadPage(ref: PageRef, selectTitle: Boolean = false) {
         when (ref) {
             is PageRef.Day -> {
                 paragraphs.clear()
@@ -90,8 +78,7 @@ class EditorState(val vault: Vault) {
                 val shown = if (noteTitle == "Untitled") "" else noteTitle
                 title = shown
                 titleAtOpen = shown
-                // Asked to rename: the title comes selected, ready to type over.
-                titleField = if (focusTitleField && shown.isNotEmpty()) {
+                titleField = if (selectTitle && shown.isNotEmpty()) {
                     TextFieldValue(shown, TextRange(0, shown.length))
                 } else {
                     TextFieldValue(shown)
@@ -102,8 +89,6 @@ class EditorState(val vault: Vault) {
         }
         structural++
         sidebarTick++
-        opened++
-        focusTitle = focusTitleField
     }
 
     /**
@@ -113,20 +98,13 @@ class EditorState(val vault: Vault) {
     fun lockVault() {
         flush()
         vault.lock()
-        paragraphs.clear()
-        paragraphs.add(Block(""))
-        title = ""
-        titleAtOpen = ""
-        titleField = TextFieldValue("")
-        focusedId = null
-        deleted = null
-        dirty = false
-        structural++
-        sidebarTick++
+        clearScreen()
     }
 
     /** A sync brought a lock file: drop what is on screen without writing it back. */
-    fun clearForLock() {
+    fun clearForLock() = clearScreen()
+
+    private fun clearScreen() {
         paragraphs.clear()
         paragraphs.add(Block(""))
         title = ""

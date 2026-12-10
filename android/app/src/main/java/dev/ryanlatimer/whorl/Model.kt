@@ -210,7 +210,9 @@ class Vault(val root: File) {
     /** Re-reads the lock file, for when a sync or the desktop put one there (or took it away). */
     fun refreshSeal() {
         val file = File(root, Seal.LOCK_FILE)
-        if (!file.isFile) {
+        // Exists but not a readable file (a folder, a permission): damaged, and
+        // locked, never a plain vault whose pages would be read as text.
+        if (!file.exists()) {
             if (lock != null || lockDamaged) {
                 lock = null
                 lockBytes = null
@@ -273,7 +275,11 @@ class Vault(val root: File) {
     private fun sealPlainPages() {
         val opened = key ?: return
         if (!root.isDirectory) return
-        for (file in root.walkTopDown()) {
+        // Never through a linked folder: sealing follows the walk out of the vault.
+        val walk = root.walkTopDown().onEnter { dir ->
+            dir == root || !runCatching { java.nio.file.Files.isSymbolicLink(dir.toPath()) }.getOrDefault(false)
+        }
+        for (file in walk) {
             if (!file.isFile || !file.name.endsWith(".whorl")) continue
             val bytes = runCatching { file.readBytes() }.getOrNull() ?: continue
             if (Seal.isSealedPage(bytes)) continue
@@ -473,23 +479,11 @@ class Vault(val root: File) {
         return newName
     }
 
-    /** Every page's folded text, for search and backlinks. */
-    fun allTexts(): List<Pair<PageRef, String>> {
-        val out = mutableListOf<Pair<PageRef, String>>()
-        if (isLocked()) return out
-        for (date in days()) {
-            val blocks = WhorlFormat.parse(readPageTextOrEmpty(dayFile(date)))
-            out.add(PageRef.Day(date) to blocks.flatMap { flatten(it) }.joinToString("\n") { it.text })
+    /** Every page's text, for search and backlinks: as [index] reads them, notes titled. */
+    fun allTexts(): List<Pair<PageRef, String>> =
+        index().map { page ->
+            page.ref to if (page.ref is PageRef.Note) page.title + "\n" + page.text else page.text
         }
-        for (note in notes()) {
-            val blocks = WhorlFormat.parse(bodyOf(readPageTextOrEmpty(note.file)))
-            out.add(
-                PageRef.Note(note.file.name) to
-                    (note.title + "\n" + blocks.flatMap { flatten(it) }.joinToString("\n") { it.text }),
-            )
-        }
-        return out
-    }
 
     /** Every page with its title and text, read once, for search and backlinks. */
     fun index(): List<PageText> {

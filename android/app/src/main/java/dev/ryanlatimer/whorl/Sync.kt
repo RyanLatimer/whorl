@@ -35,13 +35,12 @@ enum class PushAction { Put, Delete, None }
  * can be tested on the JVM.
  */
 object SyncLogic {
-    private val vaultNameChars = Regex("^[A-Za-z0-9 _-]+$")
-    private val dayFile = Regex("\\d{4}-\\d{2}-\\d{2}\\.whorl")
     private val conflictWhen: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH.mm")
 
+    private fun hex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
+
     fun sha256Hex(bytes: ByteArray): String =
-        MessageDigest.getInstance("SHA-256").digest(bytes)
-            .joinToString("") { "%02x".format(it) }
+        hex(MessageDigest.getInstance("SHA-256").digest(bytes))
 
     fun sha256Hex(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
@@ -53,13 +52,14 @@ object SyncLogic {
                 digest.update(buffer, 0, read)
             }
         }
-        return digest.digest().joinToString("") { "%02x".format(it) }
+        return hex(digest.digest())
     }
 
     /** Whether [path] (vault-relative, `/` between parts) is one that syncs. */
     fun isSyncPath(path: String): Boolean {
         val segments = path.split("/")
-        if (segments.any { it == ".history" || it == ".sync" }) return false
+        if (path.isEmpty() || path.contains('\\') || path.contains('\u0000')) return false
+        if (segments.any { it.isEmpty() || it == ".history" || it == ".sync" }) return false
         val name = segments.last()
         if (name.endsWith(".part", ignoreCase = true) || name.endsWith(".tmp", ignoreCase = true)) return false
         if (path == ".whorl-lock") return true
@@ -75,7 +75,9 @@ object SyncLogic {
             for (child in children) {
                 val path = if (prefix.isEmpty()) child.name else "$prefix/${child.name}"
                 if (child.isDirectory) {
-                    if (child.name != ".history" && child.name != ".sync") walk(child, path)
+                    // Never through a linked folder: it could loop or leave the vault.
+                    val linked = runCatching { java.nio.file.Files.isSymbolicLink(child.toPath()) }.getOrDefault(false)
+                    if (!linked && child.name != ".history" && child.name != ".sync") walk(child, path)
                 } else if (child.isFile && isSyncPath(path)) {
                     out[path] = child
                 }
@@ -85,9 +87,11 @@ object SyncLogic {
         return out
     }
 
-    /** Local and server hashes for every path we know about. */
+    /** Local hashes for every synced file that is still there to be hashed. */
     fun localHashes(root: File): Map<String, String> =
-        collectLocalFiles(root).mapValues { sha256Hex(it.value) }
+        collectLocalFiles(root).mapNotNull { (path, file) ->
+            runCatching { path to sha256Hex(file) }.getOrNull()
+        }.toMap()
 
     /**
      * The pull decision for one path. A null hash means the file is absent
@@ -127,10 +131,13 @@ object SyncLogic {
     /** A vault-relative path as a URL path, each part encoded. */
     fun encodePath(path: String): String = path.split("/").joinToString("/") { encodeSegment(it) }
 
-    fun isValidVaultName(name: String): Boolean = name.isNotBlank() && vaultNameChars.matches(name)
+    /** Letters and digits in any script, spaces, `-` and `_`, with a letter or digit somewhere. */
+    fun isValidVaultName(name: String): Boolean =
+        name.any { it.isLetterOrDigit() } &&
+            name.all { it.isLetterOrDigit() || it == ' ' || it == '-' || it == '_' }
 
     private fun hostOf(url: String): String? =
-        runCatching { URI(url.trim()).host?.lowercase() }.getOrNull()
+        runCatching { URI(url.trim()).host?.lowercase()?.removePrefix("[")?.removeSuffix("]") }.getOrNull()
 
     fun isLocalHost(url: String): Boolean =
         hostOf(url) in setOf("localhost", "127.0.0.1", "::1", "10.0.2.2")
@@ -143,23 +150,46 @@ object SyncLogic {
 
     /** A path the server gave us that stays inside the vault. */
     fun isSafeRelativePath(path: String): Boolean {
-        if (path.isEmpty() || path.startsWith("/") || path.contains('\\')) return false
+        if (path.isEmpty() || path.startsWith("/") || path.contains('\\') || path.contains('\u0000')) return false
         return path.split("/").none { it.isEmpty() || it == "." || it == ".." }
     }
 
-    /** The base map as text: one `hash path` line each, paths may hold spaces. */
+    /**
+     * The base map as text: a `#v2` line, then one `hash path` line each.
+     * Backslashes and newlines in paths are escaped, so no path can split
+     * into an invented entry. A base saved before escaping still reads.
+     */
     fun encodeBase(base: Map<String, String>): String =
-        base.entries.sortedBy { it.key }.joinToString("\n") { "${it.value} ${it.key}" }
+        (listOf("#v2") + base.entries.sortedBy { it.key }.map { "${it.value} ${escapePath(it.key)}" })
+            .joinToString("\n")
 
     fun decodeBase(text: String?): Map<String, String> {
         if (text.isNullOrBlank()) return emptyMap()
+        val lines = text.lines()
+        val escaped = lines.firstOrNull() == "#v2"
         val out = mutableMapOf<String, String>()
-        for (line in text.lines()) {
+        for (line in if (escaped) lines.drop(1) else lines) {
             val split = line.indexOf(' ')
-            if (split > 0 && split < line.lastIndex) out[line.substring(split + 1)] = line.substring(0, split)
+            if (split > 0 && split < line.lastIndex) {
+                val path = line.substring(split + 1)
+                out[if (escaped) unescapePath(path) else path] = line.substring(0, split)
+            }
         }
         return out
     }
+
+    private fun escapePath(path: String): String =
+        path.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
+
+    private fun unescapePath(path: String): String =
+        Regex("\\\\(.)").replace(path) { match ->
+            when (match.groupValues[1]) {
+                "n" -> "\n"
+                "r" -> "\r"
+                "\\" -> "\\"
+                else -> match.value
+            }
+        }
 
     /** The page's own title, for naming a conflict copy. */
     fun pageTitle(path: String, sourceText: String?): String {
@@ -183,8 +213,6 @@ object SyncLogic {
             .joinToString(" ").take(30).trim()
         return plain.ifEmpty { "Android" }
     }
-
-    fun isDayPath(path: String): Boolean = '/' !in path && dayFile.matches(path.substringAfterLast('/'))
 }
 
 /** The vault-relative path of the page a [PageRef] opens, for comparing with sync's. */
@@ -218,11 +246,19 @@ class SyncController(private val context: Context, val vault: Vault) {
     )
 
     fun saveConfig(config: SyncConfig) {
-        prefs.edit()
+        // Rev and base are only true of the server they were taken from: a new
+        // server under the same vault name starts again from rev 0, so nothing
+        // there is skipped and nothing here is a first-sync conflict but keeps.
+        val vaultName = config.vaultName.trim().ifEmpty { "Journal" }
+        val oldUrl = prefs.getString("server_url", "") ?: ""
+        val edit = prefs.edit()
             .putString("server_url", config.url.trim())
             .putString("token", config.token.trim())
-            .putString("vault_name", config.vaultName.trim().ifEmpty { "Journal" })
-            .apply()
+            .putString("vault_name", vaultName)
+        if (oldUrl.trim().trimEnd('/') != config.url.trim().trimEnd('/')) {
+            edit.remove("rev_$vaultName").remove("base_$vaultName")
+        }
+        edit.apply()
     }
 
     private fun revOf(vaultName: String): Long = prefs.getLong("rev_$vaultName", 0L)
@@ -230,10 +266,13 @@ class SyncController(private val context: Context, val vault: Vault) {
     private fun baseOf(vaultName: String): MutableMap<String, String> =
         SyncLogic.decodeBase(prefs.getString("base_$vaultName", null)).toMutableMap()
 
-    private fun saveState(vaultName: String, rev: Long, base: Map<String, String>) {
+    /** Saves [rev] and [base] for [config]'s vault — unless the settings moved to another server mid-sync. */
+    private fun saveState(config: SyncConfig, rev: Long, base: Map<String, String>) {
+        val storedUrl = (prefs.getString("server_url", "") ?: "").trim().trimEnd('/')
+        if (storedUrl != config.url.trim().trimEnd('/')) return
         prefs.edit()
-            .putLong("rev_$vaultName", rev)
-            .putString("base_$vaultName", SyncLogic.encodeBase(base))
+            .putLong("rev_${config.vaultName}", rev)
+            .putString("base_${config.vaultName}", SyncLogic.encodeBase(base))
             .apply()
     }
 
@@ -274,12 +313,18 @@ class SyncController(private val context: Context, val vault: Vault) {
             try {
                 // A 409 on push means the server moved under us: pull again.
                 var round = 0
+                var again = false
                 while (round < 3) {
                     round++
-                    if (!syncRound(config, editedPath, changed)) break
+                    again = syncRound(config, editedPath, changed)
+                    if (!again) break
                 }
-                val time = java.time.LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm"))
-                showStatus("Synced at $time")
+                if (again) {
+                    showStatus("Couldn't finish. Sync again.")
+                } else {
+                    val time = java.time.LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm"))
+                    showStatus("Synced at $time")
+                }
             } catch (e: SyncFailure) {
                 showStatus(e.message ?: "Sync failed")
             } catch (e: IOException) {
@@ -295,17 +340,28 @@ class SyncController(private val context: Context, val vault: Vault) {
 
     /** Returns true when a push met a 409 and another round should follow. */
     private fun syncRound(config: SyncConfig, editedPath: String?, changed: MutableSet<String>): Boolean {
+        // The settings are saved as they are typed: a sync begun under one
+        // config must not carry on under another (a vault switched mid-sync).
+        if (config() != config) throw SyncFailure("Sync settings changed")
         val vaultName = config.vaultName
         var rev = revOf(vaultName)
         val base = baseOf(vaultName)
         val changes = getChanges(config, rev)
+        // The server's rev only counts up: a lower one is a fresh vault (or a
+        // different server) under this name. Start again from rev 0 rather
+        // than skipping its files for good and meeting 409s it cannot resolve.
+        if (changes.rev < rev) {
+            saveState(config, 0, emptyMap())
+            return true
+        }
         var deferred = false
 
         for (change in changes.files) {
             val path = change.path
-            if (!SyncLogic.isSafeRelativePath(path)) continue
+            if (!SyncLogic.isSafeRelativePath(path) || !SyncLogic.isSyncPath(path)) continue
             val file = File(vault.root, path)
-            val localHash = if (file.isFile) SyncLogic.sha256Hex(file) else null
+            // Gone or unreadable since the check above: read as absent, as on desktop.
+            val localHash = if (file.isFile) runCatching { SyncLogic.sha256Hex(file) }.getOrNull() else null
             val action = SyncLogic.pullDecision(base[path], localHash, change.hash, path == editedPath)
             when (action) {
                 PullAction.AlreadyEqual -> setBase(base, path, change.hash)
@@ -318,7 +374,9 @@ class SyncController(private val context: Context, val vault: Vault) {
                 PullAction.Conflict -> {
                     // The local text is kept as a copy before the server's takes its place.
                     if (file.isFile) {
-                        changed += writeConflictCopy(path, file.readBytes())
+                        runCatching { file.readBytes() }.getOrNull()?.let { bytes ->
+                            writeConflictCopy(path, bytes)?.let { changed += it }
+                        }
                     }
                     applyServer(config, path, change.hash)
                     setBase(base, path, change.hash)
@@ -328,15 +386,15 @@ class SyncController(private val context: Context, val vault: Vault) {
                     // The page is being written in: their text stays and goes up,
                     // and the server's version is kept as the copy.
                     val serverBytes = download(config, path, change.hash)
-                    if (serverBytes != null) changed += writeConflictCopy(path, serverBytes)
+                    if (serverBytes != null) writeConflictCopy(path, serverBytes)?.let { changed += it }
                     setBase(base, path, change.hash)
                 }
             }
-            saveState(vaultName, rev, base)
+            saveState(config, rev, base)
         }
         if (!deferred) {
             rev = maxOf(rev, changes.rev)
-            saveState(vaultName, rev, base)
+            saveState(config, rev, base)
         }
 
         // Push whatever differs from base, including the conflict copies just made.
@@ -345,23 +403,30 @@ class SyncController(private val context: Context, val vault: Vault) {
             when (SyncLogic.pushDecision(base[path], local[path])) {
                 PushAction.None -> continue
                 PushAction.Put -> {
-                    val bytes = File(vault.root, path).readBytes()
+                    // Gone or unreadable since the scan: leave it for the next sync.
+                    val bytes = runCatching { File(vault.root, path).readBytes() }.getOrNull() ?: continue
                     val uploaded = upload(config, path, bytes, base[path])
                     if (uploaded == null) {
-                        saveState(vaultName, rev, base)
+                        saveState(config, rev, base)
                         return true
                     }
-                    base[path] = uploaded
+                    base[path] = uploaded.first
+                    // While a pull is deferred the saved rev must not pass it,
+                    // or that change is never seen again. Ours is re-read as
+                    // already-equal next time instead.
+                    if (!deferred) rev = maxOf(rev, uploaded.second)
                 }
                 PushAction.Delete -> {
-                    if (!deleteRemote(config, path, base[path])) {
-                        saveState(vaultName, rev, base)
+                    val deletedRev = deleteRemote(config, path, base[path])
+                    if (deletedRev == null) {
+                        saveState(config, rev, base)
                         return true
                     }
+                    if (!deferred) rev = maxOf(rev, deletedRev)
                     base.remove(path)
                 }
             }
-            saveState(vaultName, rev, base)
+            saveState(config, rev, base)
         }
         return false
     }
@@ -397,7 +462,9 @@ class SyncController(private val context: Context, val vault: Vault) {
         if (expectedHash == null) return null
         val url = fileUrl(config, path)
         val (code, body, headers) = request(config, "GET", url)
-        if (code == 404) return null
+        // Listed in the changes but not there: fail this sync rather than
+        // take the absence as a deletion of the only copy.
+        if (code == 404) throw SyncFailure("$path is on the server's list but isn't there")
         if (code != 200) throw failure(code)
         val headerHash = headers["x-hash"]
         if (headerHash != null && headerHash != expectedHash) {
@@ -412,40 +479,38 @@ class SyncController(private val context: Context, val vault: Vault) {
     private fun applyServer(config: SyncConfig, path: String, hash: String?) {
         val file = File(vault.root, path)
         if (hash == null) {
-            file.delete()
+            if (file.exists() && !file.delete()) throw SyncFailure("Couldn't delete $path")
             return
         }
         val bytes = download(config, path, hash)
-        if (bytes == null) {
-            file.delete()
-            return
-        }
+            ?: throw SyncFailure("$path is on the server's list but isn't there")
         writeAtomic(file, bytes)
     }
 
-    /** The hash the server now holds, or null on a 409. */
-    private fun upload(config: SyncConfig, path: String, body: ByteArray, base: String?): String? {
+    /** The hash of the bytes sent and the server's rev, or null on a 409. */
+    private fun upload(config: SyncConfig, path: String, body: ByteArray, base: String?): Pair<String, Long>? {
         val (code, response, _) = request(
             config, "PUT", fileUrl(config, path), body,
             extra = mapOf("X-Base" to (base ?: "none")),
         )
         if (code == 409) return null
         if (code != 200) throw failure(code)
-        val hash = runCatching {
-            JSONObject(response.toString(Charsets.UTF_8)).optString("hash")
-        }.getOrNull()
-        return hash?.ifEmpty { null } ?: SyncLogic.sha256Hex(body)
+        return SyncLogic.sha256Hex(body) to revIn(response)
     }
 
-    /** False on a 409. */
-    private fun deleteRemote(config: SyncConfig, path: String, base: String?): Boolean {
-        val (code, _, _) = request(
+    private fun revIn(body: ByteArray): Long = runCatching {
+        JSONObject(body.toString(Charsets.UTF_8)).optLong("rev", -1L)
+    }.getOrDefault(-1L)
+
+    /** The server's rev, or null on a 409. */
+    private fun deleteRemote(config: SyncConfig, path: String, base: String?): Long? {
+        val (code, response, _) = request(
             config, "DELETE", fileUrl(config, path),
             extra = mapOf("X-Base" to (base ?: "none")),
         )
-        if (code == 409) return false
+        if (code == 409) return null
         if (code != 200) throw failure(code)
-        return true
+        return revIn(response)
     }
 
     private fun fileUrl(config: SyncConfig, path: String): String =
@@ -511,7 +576,9 @@ class SyncController(private val context: Context, val vault: Vault) {
      * (SYNC.md), a sibling file beside anything else. Sealed and other
      * non-text bytes are copied as they are.
      */
-    private fun writeConflictCopy(path: String, bytes: ByteArray): String {
+    private fun writeConflictCopy(path: String, bytes: ByteArray): String? {
+        // The lock file is the vault's, not writing: no copy, as on desktop.
+        if (path == ".whorl-lock") return null
         val now = LocalDateTime.now()
         if (path.endsWith(".whorl")) {
             val text = decodeText(bytes)
@@ -533,8 +600,9 @@ class SyncController(private val context: Context, val vault: Vault) {
         }
         val dir = path.substringBeforeLast('/', "")
         val fileName = path.substringAfterLast('/')
-        val stem = fileName.substringBeforeLast('.', fileName)
-        val extension = fileName.substringAfterLast('.', "").let { if (it.isEmpty()) "" else ".$it" }
+        val dot = fileName.lastIndexOf('.')
+        val stem = if (dot > 0) fileName.substring(0, dot) else fileName
+        val extension = if (dot > 0) fileName.substring(dot) else ""
         val stamp = SyncLogic.conflictStamp(deviceName(), now)
         var candidate = "$stem ($stamp)$extension"
         var n = 2
@@ -551,13 +619,6 @@ class SyncController(private val context: Context, val vault: Vault) {
     }
 
     /** The bytes as text, or null when they are not valid UTF-8 text. */
-    private fun decodeText(bytes: ByteArray): String? {
-        if (bytes.contains(0)) return null
-        return runCatching {
-            Charsets.UTF_8.newDecoder()
-                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
-                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
-                .decode(java.nio.ByteBuffer.wrap(bytes)).toString()
-        }.getOrNull()
-    }
+    private fun decodeText(bytes: ByteArray): String? =
+        if (bytes.contains(0)) null else Seal.decodeUtf8(bytes)
 }

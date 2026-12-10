@@ -56,6 +56,30 @@ class SealTest {
     }
 
     @Test
+    fun sealingWhileTheKeyIsWipedNeverMakesUnreadableBytes() {
+        val key = lock().unlock(passphrase)!!
+        // A second key from the same passphrase: the same bytes, never wiped.
+        val sameBytes = lock().unlock(passphrase)!!
+        val text = "x".repeat(200_000)
+        val sealed = java.util.concurrent.ConcurrentLinkedQueue<ByteArray>()
+        val threads = (1..4).map {
+            Thread {
+                try {
+                    while (true) sealed.add(key.seal(text))
+                } catch (e: IllegalStateException) {
+                    // Wiped under us: refusing is fine, half-sealing is not.
+                }
+            }
+        }
+        threads.forEach { it.start() }
+        Thread.sleep(100)
+        key.wipe()
+        threads.forEach { it.join() }
+        assertTrue(sealed.isNotEmpty())
+        for (bytes in sealed) assertEquals(text, sameBytes.open(bytes))
+    }
+
+    @Test
     fun aWrongPassphraseDoesNotOpenTheVault() {
         assertNull(lock().unlock("cafe au lait"))
         assertNull(lock().unlock("wrong passphrase"))
@@ -68,6 +92,26 @@ class SealTest {
         val inflated = fixture(".whorl-lock").copyOf()
             .also { it[11] = 0xff.toByte() } // memory word, top byte: past anything honest
         assertNull(Seal.lockFromBytes(inflated))
+        // Costs below anything usable (zero, or a word read as negative) are
+        // damaged too, not a passphrase to try.
+        for (at in listOf(8, 12, 16)) {
+            val zeroed = fixture(".whorl-lock").copyOf()
+            for (i in at until at + 4) zeroed[i] = 0
+            assertNull(Seal.lockFromBytes(zeroed))
+        }
+        val negative = fixture(".whorl-lock").copyOf()
+        for (i in 12 until 16) negative[i] = 0xff.toByte()
+        assertNull(Seal.lockFromBytes(negative))
+    }
+
+    @Test
+    fun aLockFileThatCannotBeReadKeepsTheVaultLocked() {
+        val root = tmp.newFolder("vault")
+        File(root, ".whorl-lock").mkdirs()
+        val vault = Vault(root)
+        assertTrue(vault.lockDamaged)
+        assertTrue(vault.locked)
+        assertTrue(vault.isSealedVault())
     }
 
     @Test
@@ -135,6 +179,18 @@ class SealTest {
         val before = dayFile.readBytes()
         assertFalse(vault.writePageText(dayFile, "plain text\n"))
         assertTrue(before.contentEquals(dayFile.readBytes()))
+    }
+
+    @Test
+    fun unlockingSealsNothingOutsideTheVault() {
+        val root = tmp.newFolder("vault")
+        File(root, ".whorl-lock").writeBytes(fixture(".whorl-lock"))
+        val outside = tmp.newFolder("outside")
+        val outsidePage = File(outside, "plain.whorl").apply { writeText("Not the vault's.\n") }
+        java.nio.file.Files.createSymbolicLink(File(root, "Linked").toPath(), outside.toPath())
+        val vault = Vault(root)
+        assertTrue(vault.unlock(passphrase))
+        assertEquals("Not the vault's.\n", outsidePage.readText())
     }
 
     @Test
