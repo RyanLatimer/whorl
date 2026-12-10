@@ -18,26 +18,26 @@ pub fn hash(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Whether `path` (relative to the vault, with `/` between parts) is one that syncs:
-/// every `*.whorl` but under a hidden folder, everything in `Attachments/`, and
-/// `.whorl-lock`. No other dotfiles, and no temp files.
+/// Whether `path` (relative to the vault, with `/` between parts) is one that syncs,
+/// as SYNC.md sets out: `.whorl-lock`, every `*.whorl`, and everything in
+/// `Attachments/`, with no part empty, starting with `.` or over 255 bytes, no
+/// `\` or NUL, and no `.part`/`.tmp` name. All case-sensitive.
 pub fn is_syncable(path: &str) -> bool {
-    let parts: Vec<&str> = path.split('/').collect();
-    if parts.iter().any(|p| p.is_empty() || *p == "..") {
-        return false;
-    }
     if path == ".whorl-lock" {
         return true;
     }
-    // Hidden folders, `.history` among them, hold nothing that syncs.
-    if parts.iter().any(|p| p.starts_with('.')) {
+    if path.is_empty() || path.contains('\\') || path.contains('\0') {
         return false;
     }
-    let name = parts[parts.len() - 1].to_lowercase();
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts.iter().any(|p| p.is_empty() || p.starts_with('.') || p.len() > 255) {
+        return false;
+    }
+    let name = parts[parts.len() - 1];
     if name.ends_with(".part") || name.ends_with(".tmp") {
         return false;
     }
-    parts[0] == "Attachments" || name.ends_with(".whorl")
+    (parts.len() > 1 && parts[0] == "Attachments") || name.ends_with(".whorl")
 }
 
 /// Percent-encodes `path` for a URL, keeping `/` between its parts.
@@ -158,16 +158,21 @@ impl SyncState {
             last: None,
         };
         let Ok(text) = crate::vfs::read_to_string(folder.join(STATE_FILE)) else { return state };
+        // A `v\t2` first line means fields are escaped (see `escape_field`).
+        let mut escaped = false;
+        let value = |v: &str, escaped: bool| if escaped { unescape_field(v) } else { v.to_owned() };
         for line in text.lines() {
             let mut fields = line.splitn(3, '\t');
             match (fields.next(), fields.next(), fields.next()) {
-                (Some("server"), Some(v), _) => state.server = v.trim().to_owned(),
-                (Some("vault"), Some(v), _) => state.vault = v.trim().to_owned(),
-                (Some("device"), Some(v), _) => state.device = v.trim().to_owned(),
+                (Some("v"), Some("2"), _) => escaped = true,
+                (Some("server"), Some(v), _) => state.server = value(v, escaped),
+                (Some("vault"), Some(v), _) => state.vault = value(v, escaped),
+                (Some("device"), Some(v), _) => state.device = value(v, escaped),
                 (Some("rev"), Some(v), _) => state.rev = v.trim().parse().unwrap_or(0),
                 (Some("last"), Some(v), _) => state.last = v.trim().parse().ok(),
                 (Some("base"), Some(h), Some(p)) => {
-                    state.base.insert(p.to_owned(), h.trim().to_owned());
+                    let path = value(p, escaped);
+                    state.base.insert(path, h.trim().to_owned());
                 }
                 _ => {}
             }
@@ -184,14 +189,17 @@ impl SyncState {
     /// Writes `.whorl-sync` beside itself first, then swaps it in.
     pub fn save(&self, folder: &Path) -> std::io::Result<()> {
         let mut out = format!(
-            "server\t{}\nvault\t{}\ndevice\t{}\nrev\t{}\n",
-            self.server, self.vault, self.device, self.rev
+            "v\t2\nserver\t{}\nvault\t{}\ndevice\t{}\nrev\t{}\n",
+            escape_field(&self.server),
+            escape_field(&self.vault),
+            escape_field(&self.device),
+            self.rev
         );
         if let Some(last) = self.last {
             out.push_str(&format!("last\t{last}\n"));
         }
         for (path, hash) in &self.base {
-            out.push_str(&format!("base\t{hash}\t{path}\n"));
+            out.push_str(&format!("base\t{hash}\t{}\n", escape_field(path)));
         }
         let part = folder.join(format!("{STATE_FILE}.part"));
         crate::vfs::write(&part, out)?;
@@ -204,16 +212,84 @@ impl SyncState {
     }
 }
 
-/// A vault name on the server is letters, digits, spaces, `-` and `_`.
+/// Escapes a state field so tabs and newlines in it (a path can hold both) stay in its line.
+fn escape_field(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', "\\r")
+}
+
+fn unescape_field(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some(other) => out.push_str(&format!("\\{other}")),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Saves `state` unless the settings in its file changed under it mid-sync:
+/// another server or vault was pointed at while this sync was running, and
+/// that newer file must not be overwritten with this sync's older place.
+fn save_state(folder: &Path, state: &SyncState) {
+    if let Ok(text) = crate::vfs::read_to_string(folder.join(STATE_FILE)) {
+        let mut escaped = false;
+        for line in text.lines() {
+            let mut fields = line.splitn(2, '\t');
+            let (key, value) = (fields.next(), fields.next());
+            match (key, value) {
+                (Some("v"), Some("2")) => escaped = true,
+                (Some("server"), Some(v)) if unescape_field_if(v, escaped) != state.server => return,
+                (Some("vault"), Some(v)) if unescape_field_if(v, escaped) != state.vault => return,
+                _ => {}
+            }
+        }
+    }
+    let _ = state.save(folder);
+}
+
+fn unescape_field_if(text: &str, escaped: bool) -> String {
+    if escaped { unescape_field(text) } else { text.to_owned() }
+}
+
+/// A vault name on the server is letters, digits, spaces, `-` and `_`, with a
+/// letter or digit somewhere and at most 255 bytes, as the server asks.
 pub fn vault_name_ok(name: &str) -> bool {
-    !name.trim().is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == ' ' || c == '-' || c == '_')
+    !name.is_empty()
+        && name.len() <= 255
+        && name.chars().any(|c| c.is_alphanumeric())
+        && name.chars().all(|c| c.is_alphanumeric() || c == ' ' || c == '-' || c == '_')
+}
+
+/// A device name as it can sit in a title: controls and file-name characters
+/// out, spaces single, at most 30 characters.
+fn clean_device(device: &str) -> String {
+    let plain: String = device.chars().map(|c| if c.is_control() || "/\\:*?\"<>|".contains(c) { ' ' } else { c }).collect();
+    plain.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(30).collect::<String>().trim().to_owned()
+}
+
+fn device_label(device: &str) -> String {
+    let cleaned = clean_device(device);
+    if cleaned.is_empty() { device_name() } else { cleaned }
 }
 
 /// This device's name, for a conflict copy's title: the machine's, or just the platform's.
 pub fn device_name() -> String {
     for var in ["WHORL_DEVICE", "COMPUTERNAME", "HOSTNAME"] {
         if let Some(name) = std::env::var_os(var).filter(|v| !v.is_empty()) {
-            return name.to_string_lossy().trim().to_owned();
+            let cleaned = clean_device(&name.to_string_lossy());
+            if !cleaned.is_empty() {
+                return cleaned;
+            }
         }
     }
     if cfg!(target_os = "macos") {
@@ -242,7 +318,7 @@ pub fn scan(folder: &Path) -> BTreeMap<String, String> {
                 }
             } else if held.is_some_and(|t| t.is_file() || t.is_symlink()) {
                 let Ok(rel) = path.strip_prefix(folder) else { continue };
-                let name = rel.to_string_lossy().replace('\\', "/");
+                let name = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/");
                 if is_syncable(&name)
                     && let Ok(bytes) = crate::vfs::read(&path)
                 {
@@ -288,15 +364,13 @@ pub fn now_stamp() -> String {
     jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H.%M").to_string()
 }
 
-/// What to call a page in a conflict copy: a day by its long name, a note by its
+/// What to call a page in a conflict copy: a day by its ISO date, a note by its
 /// heading or its file, anything sealed or unreadable by its file.
 pub fn page_title(path: &str, bytes: &[u8]) -> String {
     let file = Path::new(path);
     let stem = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-    if !path.contains('/')
-        && let Ok(day) = stem.parse::<jiff::civil::Date>()
-    {
-        return crate::journal::long(day);
+    if !path.contains('/') && stem.parse::<jiff::civil::Date>().is_ok() {
+        return stem;
     }
     if let Ok(text) = std::str::from_utf8(bytes) {
         let (title, _) = crate::journal::titled(text, file);
@@ -310,7 +384,7 @@ pub fn page_title(path: &str, bytes: &[u8]) -> String {
 
 /// A conflict copy's title: `<page title> (conflict <device> <when>)`.
 pub fn conflict_title(path: &str, bytes: &[u8], device: &str, when: &str) -> String {
-    format!("{} (conflict {} {})", page_title(path, bytes), device.trim(), when)
+    format!("{} (conflict {} {})", page_title(path, bytes), device_label(device), when)
 }
 
 /// Keeps `bytes`, which is what's here at `path`, as its own copy before the server's
@@ -353,13 +427,13 @@ pub fn write_conflict_copy(folder: &Path, path: &str, bytes: &[u8], device: &str
         Some(at) if at > 0 => (&name[..at], &name[at..]),
         _ => (name.as_str(), ""),
     };
-    let label = format!("{stem} (conflict {} {when}){ext}", device.trim());
+    let label = format!("{stem} (conflict {} {when}){ext}", device_label(device));
     let mut file = parent.join(&label);
     for n in 2u32.. {
         if !crate::vfs::exists(&file) {
             break;
         }
-        file = parent.join(format!("{stem} (conflict {} {when}) {n}{ext}", device.trim()));
+        file = parent.join(format!("{stem} (conflict {} {when}) {n}{ext}", device_label(device)));
     }
     crate::vfs::create_dir_all(parent).ok()?;
     crate::vfs::write(&file, bytes).ok().map(|()| file)
@@ -392,37 +466,61 @@ impl Outcome {
 pub fn sync_once(folder: &Path, state: &mut SyncState, server: &dyn Server) -> Result<Outcome, String> {
     let when = now_stamp();
     let mut out = Outcome { pulled: 0, pushed: 0, conflicts: vec![], complete: true, state: state.clone() };
-    // Two rounds at most: a push that meets a 409 stops, and the next round's pull
-    // resolves it as a conflict or not.
-    for _ in 0..2 {
-        let changes = server.changes(&state.vault, state.rev)?;
+    // Rounds of pull-then-push. `since` only ever takes a rev a `changes` answer
+    // gave: a push answer's rev may already cover a change that landed before
+    // our push and that we have not seen, so one more pull (since the last
+    // `changes`) confirms it and brings rev up to date.
+    let mut since = state.rev;
+    for _ in 0..4 {
+        out.complete = true;
+        let changes = server.changes(&state.vault, since)?;
+        if changes.rev < since {
+            // The server's rev went backwards (it was reset or replaced):
+            // forget ours and start again, so nothing there is skipped for good.
+            state.rev = 0;
+            state.base.clear();
+            since = 0;
+            save_state(folder, state);
+            continue;
+        }
         for remote in &changes.files {
             if !is_syncable(&remote.path) {
                 continue;
             }
             let local_bytes = read_local(folder, &remote.path);
             let local = local_bytes.as_deref().map(hash);
-            let base = state.base.get(&remote.path).map(String::as_str);
-            match decide_pull(local.as_deref(), base, remote.hash.as_deref()) {
+            let base = state.base.get(&remote.path).cloned();
+            let action = decide_pull(local.as_deref(), base.as_deref(), remote.hash.as_deref());
+            match action {
                 Pull::Already => record(&mut state.base, &remote.path, &remote.hash),
-                Pull::Apply => {
-                    apply(folder, &remote.path, &remote.hash, server, &state.vault)?;
-                    record(&mut state.base, &remote.path, &remote.hash);
-                    out.pulled += 1;
-                }
-                Pull::Conflict => {
-                    if let Some(bytes) = &local_bytes {
-                        write_conflict_copy(folder, &remote.path, bytes, &state.device, &when);
+                Pull::Apply | Pull::Conflict => {
+                    let force = action == Pull::Conflict;
+                    let kept;
+                    match &remote.hash {
+                        Some(want) => {
+                            let bytes = server.fetch(&state.vault, &remote.path)?.ok_or_else(|| format!("{} is on the server's list but not there", remote.path))?;
+                            if hash(&bytes) != *want {
+                                return Err(format!("{} came down different from its hash", remote.path));
+                            }
+                            kept = keep_copy(folder, &remote.path, &local_bytes, &remote.hash, force, &state.device, &when)?;
+                            write_local(folder, &remote.path, &bytes).map_err(|e| format!("couldn't write {}: {e}", remote.path))?;
+                        }
+                        None => {
+                            kept = keep_copy(folder, &remote.path, &local_bytes, &remote.hash, force, &state.device, &when)?;
+                            delete_local(folder, &remote.path).map_err(|e| format!("couldn't delete {}: {e}", remote.path))?;
+                        }
                     }
-                    apply(folder, &remote.path, &remote.hash, server, &state.vault)?;
                     record(&mut state.base, &remote.path, &remote.hash);
                     out.pulled += 1;
-                    out.conflicts.push(remote.path.clone());
+                    if force || kept {
+                        out.conflicts.push(remote.path.clone());
+                    }
                 }
             }
         }
         state.rev = changes.rev;
-        let _ = state.save(folder);
+        since = changes.rev;
+        save_state(folder, state);
 
         // Push whatever's here that the base doesn't have.
         let here = scan(folder);
@@ -430,6 +528,7 @@ pub fn sync_once(folder: &Path, state: &mut SyncState, server: &dyn Server) -> R
         paths.sort();
         paths.dedup();
         let mut stopped = false;
+        let mut pushed = false;
         for path in &paths {
             let base = state.base.get(path).cloned();
             match decide_push(here.get(path).map(String::as_str), base.as_deref()) {
@@ -438,10 +537,10 @@ pub fn sync_once(folder: &Path, state: &mut SyncState, server: &dyn Server) -> R
                     let Some(bytes) = read_local(folder, path) else { continue };
                     let mine = hash(&bytes);
                     match server.put(&state.vault, path, &bytes, base.as_deref())? {
-                        WriteOutcome::Done { rev, .. } => {
-                            state.rev = state.rev.max(rev);
+                        WriteOutcome::Done { .. } => {
                             state.base.insert(path.clone(), mine);
                             out.pushed += 1;
+                            pushed = true;
                         }
                         WriteOutcome::Conflict { .. } => {
                             stopped = true;
@@ -450,10 +549,10 @@ pub fn sync_once(folder: &Path, state: &mut SyncState, server: &dyn Server) -> R
                     }
                 }
                 Some(Push::Delete) => match server.erase(&state.vault, path, base.as_deref())? {
-                    WriteOutcome::Done { rev, .. } => {
-                        state.rev = state.rev.max(rev);
+                    WriteOutcome::Done { .. } => {
                         state.base.remove(path);
                         out.pushed += 1;
+                        pushed = true;
                     }
                     WriteOutcome::Conflict { .. } => {
                         stopped = true;
@@ -462,15 +561,20 @@ pub fn sync_once(folder: &Path, state: &mut SyncState, server: &dyn Server) -> R
                 },
             }
         }
-        if !stopped {
+        if stopped {
+            out.complete = false;
+            continue;
+        }
+        if !pushed {
             break;
         }
-        out.complete = false;
+        // Ours went up: pull once more so rev covers our pushes (and any change
+        // that landed while they went up) before we call this done.
     }
     if out.complete {
         state.last = Some(jiff::Timestamp::now().as_second());
     }
-    let _ = state.save(folder);
+    save_state(folder, state);
     out.state = state.clone();
     Ok(out)
 }
@@ -482,19 +586,24 @@ fn record(base: &mut BTreeMap<String, String>, path: &str, hash: &Option<String>
     }
 }
 
-/// Puts the server's version of `path` here, or deletes ours when it has none.
-fn apply(folder: &Path, path: &str, remote: &Option<String>, server: &dyn Server, vault: &str) -> Result<(), String> {
-    match remote {
-        None => delete_local(folder, path).map_err(|e| format!("couldn't delete {path}: {e}")),
-        Some(want) => {
-            let bytes = server.fetch(vault, path)?.ok_or_else(|| format!("{path} is on the server's list but not there"))?;
-            if hash(&bytes) != *want {
-                return Err(format!("{path} came down different from its hash"));
-            }
-            write_local(folder, path, &bytes).map_err(|e| format!("couldn't write {path}: {e}"))?;
-            Ok(())
-        }
+/// Keeps what's here now at `path` as a conflict copy when the server's version
+/// is about to take its place: always on a conflict (`force`, with what's here
+/// as first read), and also when the file changed since that read — an edit
+/// saved while the download was in flight — and differs from the server's.
+/// True when a copy was made. Fails rather than overwrite when a needed copy
+/// can't be written.
+fn keep_copy(folder: &Path, path: &str, snapshot: &Option<Vec<u8>>, remote: &Option<String>, force: bool, device: &str, when: &str) -> Result<bool, String> {
+    let fresh = read_local(folder, path);
+    let changed = fresh.as_deref().map(hash) != snapshot.as_deref().map(hash);
+    let local = if changed { &fresh } else { snapshot };
+    let Some(bytes) = local else { return Ok(false) };
+    if path == ".whorl-lock" {
+        return Ok(false);
     }
+    if !force && !(changed && local.as_deref().map(hash).as_deref() != remote.as_deref()) {
+        return Ok(false);
+    }
+    write_conflict_copy(folder, path, bytes, device, when).map(|_| true).ok_or_else(|| format!("couldn't keep a conflict copy of {path}"))
 }
 
 // ---- running it in the background ----
@@ -592,43 +701,29 @@ pub(crate) fn url_for(state: &SyncState, rest: &str) -> String {
     format!("{}/api/v/{}/{rest}", state.server.trim_end_matches('/'), encode_segment(&state.vault))
 }
 
-/// Puts the server's version of `path` in the vault, or takes ours away when it has none.
-#[cfg(target_arch = "wasm32")]
-async fn apply_web(folder: &Path, state: &SyncState, token: &str, path: &str, remote: &Option<String>) -> Result<(), String> {
-    match remote {
-        None => delete_local(folder, path).map_err(|e| format!("couldn't delete {path}: {e}")),
-        Some(want) => {
-            let url = url_for(state, &format!("file/{}", encode_path(path)));
-            let (status, bytes) = http("GET", &url, token, None, None).await?;
-            match status {
-                200 => {}
-                404 => return Err(format!("{path} is on the server's list but not there")),
-                401 => return Err("the server said the token isn't one of its devices".into()),
-                code => return Err(format!("the server answered {code} for {path}")),
-            }
-            if hash(&bytes) != *want {
-                return Err(format!("{path} came down different from its hash"));
-            }
-            write_local(folder, path, &bytes).map_err(|e| format!("couldn't write {path}: {e}"))?;
-            Ok(())
-        }
-    }
-}
-
 /// One sync in a browser: `sync_once`'s decisions, with each request awaited instead of
 /// blocking a thread that isn't there.
 #[cfg(target_arch = "wasm32")]
 async fn sync_web(folder: &Path, mut state: SyncState, token: &str) -> Result<Outcome, String> {
     let when = now_stamp();
     let mut out = Outcome { pulled: 0, pushed: 0, conflicts: vec![], complete: true, state: state.clone() };
-    for _ in 0..2 {
-        let url = url_for(&state, &format!("changes?since={}", state.rev));
+    let mut since = state.rev;
+    for _ in 0..4 {
+        out.complete = true;
+        let url = url_for(&state, &format!("changes?since={since}"));
         let (status, bytes) = http("GET", &url, token, None, None).await?;
         let changes = match status {
             200 => parse_changes(&bytes)?,
             401 => return Err("the server said the token isn't one of its devices".into()),
             code => return Err(format!("the server answered {code} for its changes")),
         };
+        if changes.rev < since {
+            state.rev = 0;
+            state.base.clear();
+            since = 0;
+            save_state(folder, &state);
+            continue;
+        }
         for remote in &changes.files {
             if !is_syncable(&remote.path) {
                 continue;
@@ -636,32 +731,51 @@ async fn sync_web(folder: &Path, mut state: SyncState, token: &str) -> Result<Ou
             let local_bytes = read_local(folder, &remote.path);
             let local = local_bytes.as_deref().map(hash);
             let base = state.base.get(&remote.path).cloned();
-            match decide_pull(local.as_deref(), base.as_deref(), remote.hash.as_deref()) {
+            let action = decide_pull(local.as_deref(), base.as_deref(), remote.hash.as_deref());
+            match action {
                 Pull::Already => record(&mut state.base, &remote.path, &remote.hash),
-                Pull::Apply => {
-                    apply_web(folder, &state, token, &remote.path, &remote.hash).await?;
-                    record(&mut state.base, &remote.path, &remote.hash);
-                    out.pulled += 1;
-                }
-                Pull::Conflict => {
-                    if let Some(bytes) = &local_bytes {
-                        write_conflict_copy(folder, &remote.path, bytes, &state.device, &when);
+                Pull::Apply | Pull::Conflict => {
+                    let force = action == Pull::Conflict;
+                    let kept;
+                    match &remote.hash {
+                        Some(want) => {
+                            let url = url_for(&state, &format!("file/{}", encode_path(&remote.path)));
+                            let (status, bytes) = http("GET", &url, token, None, None).await?;
+                            match status {
+                                200 => {}
+                                404 => return Err(format!("{} is on the server's list but not there", remote.path)),
+                                401 => return Err("the server said the token isn't one of its devices".into()),
+                                code => return Err(format!("the server answered {code} for {}", remote.path)),
+                            }
+                            if hash(&bytes) != *want {
+                                return Err(format!("{} came down different from its hash", remote.path));
+                            }
+                            kept = keep_copy(folder, &remote.path, &local_bytes, &remote.hash, force, &state.device, &when)?;
+                            write_local(folder, &remote.path, &bytes).map_err(|e| format!("couldn't write {}: {e}", remote.path))?;
+                        }
+                        None => {
+                            kept = keep_copy(folder, &remote.path, &local_bytes, &remote.hash, force, &state.device, &when)?;
+                            delete_local(folder, &remote.path).map_err(|e| format!("couldn't delete {}: {e}", remote.path))?;
+                        }
                     }
-                    apply_web(folder, &state, token, &remote.path, &remote.hash).await?;
                     record(&mut state.base, &remote.path, &remote.hash);
                     out.pulled += 1;
-                    out.conflicts.push(remote.path.clone());
+                    if force || kept {
+                        out.conflicts.push(remote.path.clone());
+                    }
                 }
             }
         }
         state.rev = changes.rev;
-        let _ = state.save(folder);
+        since = changes.rev;
+        save_state(folder, &state);
 
         let here = scan(folder);
         let mut paths: Vec<String> = here.keys().chain(state.base.keys()).cloned().collect();
         paths.sort();
         paths.dedup();
         let mut stopped = false;
+        let mut pushed = false;
         for path in &paths {
             let base = state.base.get(path).cloned();
             match decide_push(here.get(path).map(String::as_str), base.as_deref()) {
@@ -672,10 +786,10 @@ async fn sync_web(folder: &Path, mut state: SyncState, token: &str) -> Result<Ou
                     let url = url_for(&state, &format!("file/{}", encode_path(path)));
                     let (status, body) = http("PUT", &url, token, Some(base.as_deref().unwrap_or("none")), Some(&bytes)).await?;
                     match parse_write(status, &body)? {
-                        WriteOutcome::Done { rev, .. } => {
-                            state.rev = state.rev.max(rev);
+                        WriteOutcome::Done { .. } => {
                             state.base.insert(path.clone(), mine);
                             out.pushed += 1;
+                            pushed = true;
                         }
                         WriteOutcome::Conflict { .. } => {
                             stopped = true;
@@ -687,10 +801,10 @@ async fn sync_web(folder: &Path, mut state: SyncState, token: &str) -> Result<Ou
                     let url = url_for(&state, &format!("file/{}", encode_path(path)));
                     let (status, body) = http("DELETE", &url, token, Some(base.as_deref().unwrap_or("none")), None).await?;
                     match parse_write(status, &body)? {
-                        WriteOutcome::Done { rev, .. } => {
-                            state.rev = state.rev.max(rev);
+                        WriteOutcome::Done { .. } => {
                             state.base.remove(path);
                             out.pushed += 1;
+                            pushed = true;
                         }
                         WriteOutcome::Conflict { .. } => {
                             stopped = true;
@@ -700,15 +814,18 @@ async fn sync_web(folder: &Path, mut state: SyncState, token: &str) -> Result<Ou
                 }
             }
         }
-        if !stopped {
+        if stopped {
+            out.complete = false;
+            continue;
+        }
+        if !pushed {
             break;
         }
-        out.complete = false;
     }
     if out.complete {
         state.last = Some(jiff::Timestamp::now().as_second());
     }
-    let _ = state.save(folder);
+    save_state(folder, &state);
     out.state = state.clone();
     Ok(out)
 }
@@ -717,18 +834,20 @@ async fn sync_web(folder: &Path, mut state: SyncState, token: &str) -> Result<Ou
 
 /// The answers, read as JSON. `hash` may be a string or null, and `rev` counts up.
 fn parse_changes(bytes: &[u8]) -> Result<Changes, String> {
+    let bad = |what: &str| format!("the server's changes didn't read: {what}");
     let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| format!("the server's changes didn't read: {e}"))?;
-    let rev = value.get("rev").and_then(|v| v.as_u64()).unwrap_or(0);
+    let rev = value.get("rev").and_then(|v| v.as_u64()).ok_or_else(|| bad("no rev"))?;
+    let list = value.get("files").and_then(|v| v.as_array()).ok_or_else(|| bad("no files"))?;
     let mut files = vec![];
-    if let Some(list) = value.get("files").and_then(|v| v.as_array()) {
-        for entry in list {
-            let Some(path) = entry.get("path").and_then(|v| v.as_str()) else { continue };
-            files.push(RemoteFile {
-                path: path.to_owned(),
-                hash: entry.get("hash").and_then(|v| v.as_str()).map(str::to_owned),
-                rev: entry.get("rev").and_then(|v| v.as_u64()).unwrap_or(0),
-            });
-        }
+    for entry in list {
+        let path = entry.get("path").and_then(|v| v.as_str()).ok_or_else(|| bad("a file with no path"))?;
+        // A missing or non-string hash is not a delete: read strictly, or stop.
+        let hash = match entry.get("hash") {
+            Some(serde_json::Value::String(h)) => Some(h.to_ascii_lowercase()),
+            Some(serde_json::Value::Null) => None,
+            _ => return Err(bad("a file with no hash")),
+        };
+        files.push(RemoteFile { path: path.to_owned(), hash, rev: entry.get("rev").and_then(|v| v.as_u64()).unwrap_or(0) });
     }
     Ok(Changes { rev, files })
 }
@@ -895,8 +1014,8 @@ mod tests {
             conflict_title("Notes/Bread.whorl", b"# Bread\n\nFlour.\n", "Desktop", "2026-12-09 14.03"),
             "Bread (conflict Desktop 2026-12-09 14.03)"
         );
-        // A day is called by its long name, as keep_copy calls it.
-        assert!(conflict_title("2026-12-07.whorl", b"Walked to work.\n", "Phone", "2026-12-09 14.03").starts_with("Monday, December 7 (conflict Phone 2026-12-09 14.03)"));
+        // A day is called by its ISO date, as Android calls it.
+        assert!(conflict_title("2026-12-07.whorl", b"Walked to work.\n", "Phone", "2026-12-09 14.03").starts_with("2026-12-07 (conflict Phone 2026-12-09 14.03)"));
         // No heading: the file's name.
         assert_eq!(conflict_title("Notes/Soup.whorl", b"Hot.\n", "Desktop", "2026-12-09 14.03"), "Soup (conflict Desktop 2026-12-09 14.03)");
     }
@@ -1068,6 +1187,56 @@ mod tests {
         }
     }
 
+    /// Edits a local file the first time it's fetched, as the app saving while a sync runs.
+    struct EditOnFetch {
+        server: Fake,
+        folder: PathBuf,
+        edited: std::cell::Cell<bool>,
+    }
+
+    impl Server for EditOnFetch {
+        fn changes(&self, vault: &str, since: u64) -> Result<Changes, String> {
+            self.server.changes(vault, since)
+        }
+        fn fetch(&self, vault: &str, path: &str) -> Result<Option<Vec<u8>>, String> {
+            if self.edited.take() {
+                put(&self.folder, path, "# Bread\n\nEdited during sync.\n");
+            }
+            self.server.fetch(vault, path)
+        }
+        fn put(&self, vault: &str, path: &str, bytes: &[u8], base: Option<&str>) -> Result<WriteOutcome, String> {
+            self.server.put(vault, path, bytes, base)
+        }
+        fn erase(&self, vault: &str, path: &str, base: Option<&str>) -> Result<WriteOutcome, String> {
+            self.server.erase(vault, path, base)
+        }
+    }
+
+    /// Points the vault's state file at another server the first time changes are asked.
+    struct ChangeSettingsOnChanges {
+        server: Fake,
+        folder: PathBuf,
+    }
+
+    impl Server for ChangeSettingsOnChanges {
+        fn changes(&self, vault: &str, since: u64) -> Result<Changes, String> {
+            let mut other = state_for(&self.folder);
+            other.server = "http://new.test".into();
+            other.vault = "Other".into();
+            other.save(&self.folder).unwrap();
+            self.server.changes(vault, since)
+        }
+        fn fetch(&self, vault: &str, path: &str) -> Result<Option<Vec<u8>>, String> {
+            self.server.fetch(vault, path)
+        }
+        fn put(&self, vault: &str, path: &str, bytes: &[u8], base: Option<&str>) -> Result<WriteOutcome, String> {
+            self.server.put(vault, path, bytes, base)
+        }
+        fn erase(&self, vault: &str, path: &str, base: Option<&str>) -> Result<WriteOutcome, String> {
+            self.server.erase(vault, path, base)
+        }
+    }
+
     fn state_for(folder: &Path) -> SyncState {
         let mut state = SyncState::load(folder);
         state.server = "http://example.test".into();
@@ -1161,6 +1330,173 @@ mod tests {
         assert_eq!(crate::vfs::read_to_string(folder.join("Notes/Bread.whorl")).unwrap(), "# Bread\n\nTheirs.\n");
         assert_eq!(out.conflicts, ["Notes/Bread.whorl"]);
         assert!(server.files().values().any(|b| b.starts_with(b"# Bread (conflict")));
+        crate::vfs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn syncable_paths_are_case_sensitive_and_have_no_dot_parts() {
+        for path in ["Attachments/cat.PNG.PART", "Notes/Café/déjà.whorl", "Notes/My Bread.whorl"] {
+            assert!(is_syncable(path), "{path}");
+        }
+        for path in [
+            ".hidden/x.whorl",
+            "Notes/.draft.whorl",
+            "Attachments/.cat.png",
+            "X.WHORL",
+            "Notes/Bread.Whorl",
+            "Attachments/cat.png.part",
+            "Attachments/cat.png.tmp",
+            "Notes/a\\b.whorl",
+            "Notes/./Bread.whorl",
+        ] {
+            assert!(!is_syncable(path), "{path}");
+        }
+        assert!(!is_syncable(&format!("Notes/{}.whorl", "a".repeat(252))));
+    }
+
+    #[test]
+    fn a_days_conflict_title_is_its_iso_date() {
+        assert_eq!(
+            conflict_title("2026-12-07.whorl", b"# A heading\n\nWalked.\n", "Phone", "2026-12-09 14.03"),
+            "2026-12-07 (conflict Phone 2026-12-09 14.03)"
+        );
+        // A device name can't break the heading or the file name.
+        assert_eq!(
+            conflict_title("Notes/Bread.whorl", b"# Bread\n", "My\tMac\nPro/x", "2026-12-09 14.03"),
+            "Bread (conflict My Mac Pro x 2026-12-09 14.03)"
+        );
+    }
+
+    #[test]
+    fn vault_names_need_a_letter_or_digit_and_fit() {
+        assert!(!vault_name_ok("---"));
+        assert!(!vault_name_ok("___"));
+        assert!(!vault_name_ok(&"a".repeat(256)));
+        assert!(vault_name_ok("Café"));
+    }
+
+    #[test]
+    fn state_survives_paths_with_tabs_newlines_and_backslashes() {
+        let folder = temp("awkward");
+        let mut state = SyncState::load(&folder);
+        state.server = "http://127.0.0.1:8080".into();
+        state.vault = " Journal ".into();
+        state.device = "My Mac".into();
+        state.rev = 3;
+        for path in ["Notes/a\nb\tc.whorl", "Notes/a\\nb.whorl", "Notes/trail\\.whorl", "Notes/ leading.whorl"] {
+            state.base.insert(path.into(), "abc".into());
+        }
+        state.save(&folder).unwrap();
+        assert_eq!(SyncState::load(&folder), state);
+        crate::vfs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_change_without_a_hash_is_not_a_delete() {
+        assert!(parse_changes(br#"{"rev":1,"files":[{"path":"Notes/A.whorl","rev":1}]}"#).is_err());
+        assert!(parse_changes(br#"{"files":[]}"#).is_err());
+    }
+
+    #[test]
+    fn scanning_doesnt_turn_a_backslash_in_a_name_into_a_folder() {
+        let folder = temp("backslash");
+        put(&folder, "Notes/a\\b.whorl", "# A\n");
+        put(&folder, "Notes/Bread.whorl", "# Bread\n");
+        let found = scan(&folder);
+        assert!(!found.contains_key("Notes/a/b.whorl"), "{found:?}");
+        assert!(!found.contains_key("Notes/a\\b.whorl"), "{found:?}");
+        assert!(found.contains_key("Notes/Bread.whorl"));
+        crate::vfs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_server_whose_rev_went_backwards_starts_again() {
+        let folder = temp("reset");
+        put(&folder, "Notes/A.whorl", "# A\n\nOne.\n");
+        put(&folder, "Notes/B.whorl", "# B\n\nOne.\n");
+        let server = Fake::new();
+        server.seed("Notes/A.whorl", "# A\n\nOne.\n");
+        server.seed("Notes/B.whorl", "# B\n\nOne.\n");
+        let mut state = state_for(&folder);
+        sync_once(&folder, &mut state, &server).unwrap();
+        // The server is reset and rebuilt: rev 1, holding a new A and no B.
+        {
+            let mut inner = server.inner.lock().unwrap();
+            inner.files.clear();
+            inner.log.clear();
+            inner.rev = 0;
+            inner.seed("Notes/A.whorl", b"# A\n\nReset.\n");
+        }
+        let out = sync_once(&folder, &mut state, &server).unwrap();
+        assert!(out.complete);
+        assert_eq!(crate::vfs::read_to_string(folder.join("Notes/A.whorl")).unwrap(), "# A\n\nReset.\n");
+        // B was only here: it goes back up, and the old A is kept as a copy.
+        assert_eq!(server.files()["Notes/B.whorl"], b"# B\n\nOne.\n");
+        assert!(server.files().values().any(|b| b.starts_with(b"# A (conflict")));
+        assert_eq!(state.rev, server.rev());
+        crate::vfs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_push_rev_doesnt_skip_a_change_that_landed_before_it() {
+        let folder = temp("skip");
+        put(&folder, "Notes/A.whorl", "# A\n\nMine.\n");
+        put(&folder, "Notes/B.whorl", "# B\n\nMine.\n");
+        let server = Fake::new();
+        // Pushing A first lands Theirs-B on the server, then A gets a higher rev.
+        server.inner.lock().unwrap().hijack = Some(("Notes/B.whorl".into(), b"# B\n\nTheirs.\n".to_vec()));
+        let mut state = state_for(&folder);
+        let out = sync_once(&folder, &mut state, &server).unwrap();
+        assert!(out.complete, "{out:?}");
+        assert_eq!(crate::vfs::read_to_string(folder.join("Notes/B.whorl")).unwrap(), "# B\n\nTheirs.\n");
+        assert!(server.files().values().any(|b| b.starts_with(b"# B (conflict")));
+        crate::vfs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_edit_saved_during_the_pull_is_kept() {
+        let folder = temp("fresh");
+        put(&folder, "Notes/Bread.whorl", "# Bread\n\nOne.\n");
+        let inner = Fake::new();
+        inner.seed("Notes/Bread.whorl", "# Bread\n\nOne.\n");
+        let wrapper = EditOnFetch { server: inner, folder: folder.clone(), edited: std::cell::Cell::new(false) };
+        let mut state = state_for(&folder);
+        sync_once(&folder, &mut state, &wrapper).unwrap();
+        wrapper.server.seed("Notes/Bread.whorl", "# Bread\n\nTwo.\n");
+        wrapper.edited.set(true);
+        let out = sync_once(&folder, &mut state, &wrapper).unwrap();
+        assert_eq!(out.conflicts, ["Notes/Bread.whorl"]);
+        assert_eq!(crate::vfs::read_to_string(folder.join("Notes/Bread.whorl")).unwrap(), "# Bread\n\nTwo.\n");
+        assert!(wrapper.server.files().values().any(|b| b.windows(18).any(|w| w == b"Edited during sync")), "{:?}", wrapper.server.files());
+        crate::vfs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_conflict_copy_that_cant_be_kept_stops_the_overwrite() {
+        let folder = temp("nocopy");
+        put(&folder, "2026-12-07.whorl", "Mine.\n");
+        // Notes is a file, so no copy can be kept in it.
+        put(&folder, "Notes", "not a folder\n");
+        let server = Fake::new();
+        server.seed("2026-12-07.whorl", "Theirs.\n");
+        let mut state = state_for(&folder);
+        let err = sync_once(&folder, &mut state, &server).unwrap_err();
+        assert!(err.contains("conflict"), "{err}");
+        assert_eq!(crate::vfs::read_to_string(folder.join("2026-12-07.whorl")).unwrap(), "Mine.\n");
+        crate::vfs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn settings_changed_mid_sync_are_not_overwritten() {
+        let folder = temp("midset");
+        put(&folder, "Notes/Bread.whorl", "# Bread\n\nMine.\n");
+        let inner = Fake::new();
+        let wrapper = ChangeSettingsOnChanges { server: inner, folder: folder.clone() };
+        let mut state = state_for(&folder);
+        let _ = sync_once(&folder, &mut state, &wrapper).unwrap();
+        let saved = SyncState::load(&folder);
+        assert_eq!(saved.server, "http://new.test");
+        assert_eq!(saved.vault, "Other");
         crate::vfs::remove_dir_all(folder).unwrap();
     }
 }

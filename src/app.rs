@@ -2140,7 +2140,9 @@ impl App {
     /// The server and vault name as typed, kept in this vault's `.whorl-sync`. Pointing
     /// at another server or vault starts again there: rev and base are that place's,
     /// and a first sync keeps both sides.
-    fn apply_sync_fields(&mut self) {
+    /// False when the typed vault name is one no server accepts: the saved
+    /// place (rev and base) is then left alone, not cleared for a typo.
+    fn apply_sync_fields(&mut self) -> bool {
         self.remember_token();
         let mut server = self.sync_server.text.trim().trim_end_matches('/').to_owned();
         if !server.is_empty() && !server.starts_with("http://") && !server.starts_with("https://") {
@@ -2148,16 +2150,26 @@ impl App {
         }
         let vault = self.sync_vault.text.trim().to_owned();
         let vault = if vault.is_empty() { vault_name(&self.journal.folder) } else { vault };
+        if !server.is_empty() && !sync::vault_name_ok(&vault) {
+            return false;
+        }
         if server != self.sync_state.server || vault != self.sync_state.vault {
             self.sync_state.server = server;
             self.sync_state.vault = vault;
             self.sync_state.rev = 0;
             self.sync_state.base.clear();
             self.sync_state.last = None;
+            // A sync already running is for the old place: its result must not
+            // land (it would put the old server and vault back).
+            if self.syncing {
+                self.syncing = false;
+                self.sync_gen += 1;
+            }
             let _ = self.sync_state.save(&self.journal.folder);
             #[cfg(target_arch = "wasm32")]
             crate::web::remember_state(&self.journal.folder);
         }
+        true
     }
 
     /// Whether there's a server, a token and a usable vault name to sync to.
@@ -2183,7 +2195,11 @@ impl App {
 
     /// Syncs now, with what's in the settings fields.
     pub fn sync_now(&mut self, tx: &mut Tx) {
-        self.apply_sync_fields();
+        if !self.apply_sync_fields() {
+            self.sync_status = SyncStatus::Failed("That vault name isn’t allowed on a server".into());
+            self.sync_at = None;
+            return;
+        }
         self.sync_at = None;
         self.start_sync(tx);
     }
@@ -3116,7 +3132,7 @@ impl App {
     }
 
     /// Asks where to put the page, as a file of `format`, and writes it there.
-    fn export_page(&mut self, format: Format, tx: &mut Tx) {
+    fn export_page(&mut self, format: Format, _tx: &mut Tx) {
         let (title, kicker) = self.heading();
         let bytes = export::render(format, &title, kicker, &self.tree);
         let stem = match &self.page {
@@ -3135,18 +3151,22 @@ impl App {
             self.toast = Some(Toast { text: format!("Exported “{name}”."), act: None, until: None });
             return;
         }
-        let mut options = rune::FileDialogOptions::new();
-        options.title = format!("Export as {}", format.name());
-        options.file_name = Some(format!("{stem}.{}", format.ext()));
-        options.directory = self.prefs.get::<PathBuf>("exported").filter(|d| crate::vfs::is_dir(d));
-        let options = options.filter(format.name(), &[format.ext()]);
-        tx.save_file(options, move |s: &mut App, answer, _| match answer {
-            Ok(Some(path)) => s.exported(&path, &bytes),
-            Ok(None) => {}
-            Err(e) => s.say(format!("Couldn’t show the save dialog: {e}.")),
-        });
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut options = rune::FileDialogOptions::new();
+            options.title = format!("Export as {}", format.name());
+            options.file_name = Some(format!("{stem}.{}", format.ext()));
+            options.directory = self.prefs.get::<PathBuf>("exported").filter(|d| crate::vfs::is_dir(d));
+            let options = options.filter(format.name(), &[format.ext()]);
+            _tx.save_file(options, move |s: &mut App, answer, _| match answer {
+                Ok(Some(path)) => s.exported(&path, &bytes),
+                Ok(None) => {}
+                Err(e) => s.say(format!("Couldn’t show the save dialog: {e}.")),
+            });
+        }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn exported(&mut self, path: &Path, bytes: &[u8]) {
         if let Err(e) = crate::vfs::write(path, bytes) {
             return self.say(format!("Couldn’t export to {}: {e}.", path.display()));
@@ -3164,12 +3184,15 @@ impl App {
         {
             return self.say("Printing isn’t available in the browser. Export HTML instead.".into());
         }
-        let (title, kicker) = self.heading();
-        let bytes = export::render(Format::Pdf, &title, kicker, &self.tree);
-        match rune::PrintJob::pdf(bytes).job_name(title.clone()).print() {
-            Ok(rune::PrintOutcome::Unsupported) => self.say("Printing isn’t set up here. Export a PDF instead.".into()),
-            Ok(_) => {}
-            Err(e) => self.say(format!("Couldn’t print “{title}”: {e}.")),
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (title, kicker) = self.heading();
+            let bytes = export::render(Format::Pdf, &title, kicker, &self.tree);
+            match rune::PrintJob::pdf(bytes).job_name(title.clone()).print() {
+                Ok(rune::PrintOutcome::Unsupported) => self.say("Printing isn’t set up here. Export a PDF instead.".into()),
+                Ok(_) => {}
+                Err(e) => self.say(format!("Couldn’t print “{title}”: {e}.")),
+            }
         }
     }
 
@@ -3484,9 +3507,12 @@ impl App {
             let _ = (path, tx);
             return self.say("This vault is on your server.".into());
         }
-        let path = if crate::vfs::exists(path) { path } else { &self.journal.folder };
-        if tx.reveal_path(path).is_err() {
-            self.say(format!("Journal: {}", self.journal.folder.display()));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = if crate::vfs::exists(path) { path } else { &self.journal.folder };
+            if tx.reveal_path(path).is_err() {
+                self.say(format!("Journal: {}", self.journal.folder.display()));
+            }
         }
     }
 
@@ -3610,14 +3636,17 @@ impl App {
                 // No local folders to choose between in a browser.
                 #[cfg(target_arch = "wasm32")]
                 return self.say("This vault is on your server: its name is in the sync settings.".into());
-                let mut options = rune::FileDialogOptions::new();
-                options.title = "Choose a folder for the vault".into();
-                options.directory = self.journal.folder.parent().filter(|f| f.is_dir()).map(Path::to_owned);
-                tx.open_folder(options, |s: &mut App, answer, tx| match answer {
-                    Ok(Some(folder)) => s.open_vault(folder, tx),
-                    Err(e) => s.say(format!("Couldn’t show the folder dialog: {e}.")),
-                    _ => {}
-                });
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let mut options = rune::FileDialogOptions::new();
+                    options.title = "Choose a folder for the vault".into();
+                    options.directory = self.journal.folder.parent().filter(|f| f.is_dir()).map(Path::to_owned);
+                    tx.open_folder(options, |s: &mut App, answer, tx| match answer {
+                        Ok(Some(folder)) => s.open_vault(folder, tx),
+                        Err(e) => s.say(format!("Couldn’t show the folder dialog: {e}.")),
+                        _ => {}
+                    });
+                }
             }
         }
         if let Some(me) = self.me {

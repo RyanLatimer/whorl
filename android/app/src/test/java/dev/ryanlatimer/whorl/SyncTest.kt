@@ -93,6 +93,16 @@ class SyncTest {
         assertFalse(SyncLogic.isSyncPath("scratch.txt"))
         assertFalse(SyncLogic.isSyncPath(".hidden"))
         assertFalse(SyncLogic.isSyncPath("Attachments"))
+        // No dot parts anywhere, case-sensitive throughout, as on desktop and the server.
+        assertFalse(SyncLogic.isSyncPath(".hidden/x.whorl"))
+        assertFalse(SyncLogic.isSyncPath("Notes/.draft.whorl"))
+        assertFalse(SyncLogic.isSyncPath("Attachments/.cat.png"))
+        assertFalse(SyncLogic.isSyncPath("X.WHORL"))
+        assertFalse(SyncLogic.isSyncPath("Notes/Bread.Whorl"))
+        assertFalse(SyncLogic.isSyncPath("Attachments/cat.png.part"))
+        assertFalse(SyncLogic.isSyncPath("Attachments/cat.png.tmp"))
+        assertTrue(SyncLogic.isSyncPath("Attachments/cat.PNG.PART"))
+        assertFalse(SyncLogic.isSyncPath("Notes/" + "a".repeat(252) + ".whorl"))
         // A backslash in a name would be a path separator to the server (400):
         // one such file must not poison every sync.
         assertFalse(SyncLogic.isSyncPath("Notes/a\\b.whorl"))
@@ -228,6 +238,10 @@ class SyncTest {
         assertEquals("Bread", SyncLogic.pageTitle("Notes/Bread.whorl", "# Bread\n\nbody"))
         assertEquals("Bread", SyncLogic.pageTitle("Notes/Bread.whorl", "no heading"))
         assertEquals("2026-12-09", SyncLogic.pageTitle("2026-12-09.whorl", "# A heading\n\nbody"))
+        // A day is its ISO date even sealed (no text), and a heading only counts at the start.
+        assertEquals("2026-12-09", SyncLogic.pageTitle("2026-12-09.whorl", null))
+        assertEquals("Bread", SyncLogic.pageTitle("Bread.whorl", "# Bread\n\nbody"))
+        assertEquals("Bread", SyncLogic.pageTitle("Notes/Bread.whorl", "a paragraph\n# Not a title"))
     }
 
     @Test

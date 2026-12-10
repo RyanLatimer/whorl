@@ -29,18 +29,18 @@ pub fn store(dir: &Path, ext: &str, write: impl FnOnce(&Path) -> std::io::Result
 }
 
 /// `path` as a link from the folder `from`: `../` for each step up, then down to it. Spaces are
-/// written `%20`, as a link can't hold them.
+/// written `%20` and `%` itself `%25`, as a link can't hold a space and a name may hold a `%`.
 pub fn link(from: &Path, to: &Path) -> String {
     let (from, to) = (std::path::absolute(from).unwrap_or(from.into()), std::path::absolute(to).unwrap_or(to.into()));
     let common = from.components().zip(to.components()).take_while(|(a, b)| a == b).count();
     let mut parts = vec!["..".to_owned(); from.components().count() - common];
     parts.extend(to.components().skip(common).map(|c| c.as_os_str().to_string_lossy().into_owned()));
-    parts.join("/").replace(' ', "%20")
+    parts.join("/").replace('%', "%25").replace(' ', "%20")
 }
 
 /// Where a link in a page goes, from the folder the page is in.
 pub fn resolve(from: &Path, src: &str) -> PathBuf {
-    from.join(src.replace("%20", " "))
+    from.join(src.replace("%20", " ").replace("%25", "%"))
 }
 
 /// How many pixels wide and tall a picture is, read from its header without decoding it. `None`
@@ -129,6 +129,9 @@ mod tests {
         assert_eq!(link(&vault.join("Notes"), &vault.join("Attachments/a.png")), "../Attachments/a.png");
         assert_eq!(link(Path::new("/elsewhere"), &Path::new("/home/me/My Journal").join("Attachments/a.png")), "../home/me/My%20Journal/Attachments/a.png");
         assert_eq!(resolve(Path::new("/x/Notes"), "../Attachments/a%20b.png"), Path::new("/x/Notes/../Attachments/a b.png"));
+        // A literal `%20` (or `%`) in a name round-trips instead of becoming a space.
+        let pct = vault.join("Attachments/a%20b%c.png");
+        assert_eq!(resolve(&vault.join("Notes"), &link(&vault.join("Notes"), &pct)), Path::new("/home/me/Journal/Notes/../Attachments/a%20b%c.png"));
     }
 
     #[test]

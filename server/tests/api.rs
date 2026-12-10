@@ -486,6 +486,9 @@ fn sync_flow() {
         "/api/v/Journal/file/.sync/log",
         "/api/v/Journal/file/notes.txt",
         "/api/v/Journal/file/%2fetc%2fpasswd.whorl",
+        "/api/v/Journal/file/.hidden/x.whorl",
+        "/api/v/Journal/file/X.WHORL",
+        "/api/v/Journal/file/Attachments/cat.png.part",
     ] {
         let r = request(port, "PUT", path, auth, Some("none"), b"evil\n");
         assert_eq!(r.status, 400, "{path}: {}", r.text());

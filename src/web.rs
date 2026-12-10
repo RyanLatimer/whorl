@@ -1,6 +1,6 @@
 //! The browser itself: where the page was served from, the settings the app keeps between
-//! visits in `localStorage`, and saving a file by download. On desktop none of this is used:
-//! the vault is a folder there, and prefs are a file.
+//! visits in `localStorage`, the vault kept in IndexedDB (see below), and saving a file by
+//! download. On desktop none of this is used: the vault is a folder there, and prefs are a file.
 
 use std::path::Path;
 
@@ -20,20 +20,30 @@ pub fn init() -> crate::app::App {
 
 use crate::app::App;
 
-/// Runs the app in the browser. If this vault is known (a token in prefs, and its server and
-/// name kept from the last visit), its lock file is fetched first: a sealed vault must open
-/// locked, not as an empty plain one while its pages are still on the server.
+/// Runs the app in the browser. The kept vault is restored first, so edits that
+/// never reached the server are still here. Then, if this vault is known (a token
+/// in prefs, and its server and name kept from the last visit), its lock file is
+/// fetched — unless the lock here is one the server hasn't seen (it differs from
+/// the base hash): a sealed vault must open locked, not as an empty plain one
+/// while its pages are still on the server.
 #[cfg(target_arch = "wasm32")]
 pub fn run() {
     wasm_bindgen_futures::spawn_local(async move {
         let folder = std::path::PathBuf::from("vault");
+        load_vault().await;
         restore_state(&folder);
         let state = crate::sync::SyncState::load(&folder);
         let token: String = rune::prefs::Prefs::open("whorl").get("sync_token").unwrap_or_default();
         if state.configured() && !token.trim().is_empty() {
-            let url = crate::sync::url_for(&state, "file/.whorl-lock");
-            if let Ok((200, bytes)) = crate::sync::http("GET", &url, &token, None, None).await {
-                let _ = crate::vfs::write(folder.join(crate::seal::LOCK_FILE), bytes);
+            let lock_path = folder.join(crate::seal::LOCK_FILE);
+            let local = crate::vfs::read(&lock_path).ok();
+            let base_hash = state.base.get(crate::seal::LOCK_FILE).map(String::as_str);
+            let keep_local = local.as_deref().map(crate::sync::hash).as_deref() != base_hash && local.is_some();
+            if !keep_local {
+                let url = crate::sync::url_for(&state, "file/.whorl-lock");
+                if let Ok((200, bytes)) = crate::sync::http("GET", &url, &token, None, None).await {
+                    let _ = crate::vfs::write(&lock_path, bytes);
+                }
             }
         }
         rune::set_app_id("whorl");
@@ -69,6 +79,10 @@ fn storage() -> Option<web_sys::Storage> {
 /// sync reads everything from the server again.
 #[cfg(target_arch = "wasm32")]
 pub fn restore_state(folder: &Path) {
+    // The vault kept in IndexedDB may already hold a newer `.whorl-sync`.
+    if crate::vfs::exists(&folder.join(crate::sync::STATE_FILE)) {
+        return;
+    }
     let Some(text) = storage().and_then(|s| s.get_item("whorl.sync-state").ok().flatten()) else { return };
     let _ = crate::vfs::write(&folder.join(crate::sync::STATE_FILE), text);
 }
@@ -89,6 +103,193 @@ pub fn remember_state(folder: &Path) {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn remember_state(_folder: &Path) {}
+
+// ---- the vault in IndexedDB ----
+//
+// The in-memory vault (vfs.rs) is kept in IndexedDB beside it, one record per
+// file or folder, so a reload finds edits that never reached the server.
+// Writes queue in order and go one at a time; reads happen once, at startup.
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_vault() {}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn persist_file(_path: &str, _bytes: &[u8], _modified: std::time::SystemTime) {}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn persist_dir(_path: &str) {}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn persist_delete(_path: &str) {}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone)]
+struct Record {
+    bytes: Vec<u8>,
+    dir: bool,
+    modified: std::time::SystemTime,
+}
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static QUEUE: std::cell::RefCell<std::collections::VecDeque<(String, Option<Record>)>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    static PUMPING: std::cell::RefCell<bool> = const { std::cell::RefCell::new(false) };
+    static DB: std::cell::RefCell<Option<web_sys::IdbDatabase>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn persist_file(path: &str, bytes: &[u8], modified: std::time::SystemTime) {
+    enqueue(path, Some(Record { bytes: bytes.to_vec(), dir: false, modified }));
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn persist_dir(path: &str) {
+    enqueue(path, Some(Record { bytes: vec![], dir: true, modified: std::time::SystemTime::UNIX_EPOCH }));
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn persist_delete(path: &str) {
+    enqueue(path, None);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn enqueue(path: &str, record: Option<Record>) {
+    QUEUE.with(|queue| {
+        let mut queue = queue.borrow_mut();
+        if let Some(slot) = queue.iter_mut().rev().find(|(p, _)| p == path) {
+            slot.1 = record;
+        } else {
+            queue.push_back((path.to_owned(), record));
+        }
+    });
+    pump();
+}
+
+#[cfg(target_arch = "wasm32")]
+fn pump() {
+    if PUMPING.with(|pumping| *pumping.borrow()) {
+        return;
+    }
+    PUMPING.with(|pumping| *pumping.borrow_mut() = true);
+    wasm_bindgen_futures::spawn_local(async {
+        loop {
+            let next = QUEUE.with(|queue| queue.borrow_mut().pop_front());
+            let Some((path, record)) = next else { break };
+            let Some(db) = database().await else {
+                QUEUE.with(|queue| queue.borrow_mut().clear());
+                break;
+            };
+            apply(&db, &path, record).await;
+        }
+        PUMPING.with(|pumping| *pumping.borrow_mut() = false);
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn database() -> Option<web_sys::IdbDatabase> {
+    if let Some(db) = DB.with(|db| db.borrow().clone()) {
+        return Some(db);
+    }
+    let db = open_database().await?;
+    DB.with(|cached| *cached.borrow_mut() = Some(db.clone()));
+    Some(db)
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn open_database() -> Option<web_sys::IdbDatabase> {
+    use wasm_bindgen::JsCast;
+    let factory = web_sys::window()?.indexed_db().ok()??;
+    let request = factory.open_with_u32("whorl-vault", 1).ok()?;
+    {
+        let upgrade = request.clone();
+        let callback = wasm_bindgen::closure::Closure::once(move || {
+            if let Ok(result) = upgrade.result()
+                && let Ok(db) = result.dyn_into::<web_sys::IdbDatabase>()
+            {
+                let params = web_sys::IdbObjectStoreParameters::new();
+                params.set_key_path_opt_str(Some("path"));
+                let _ = db.create_object_store_with_optional_parameters("files", &params);
+            }
+        });
+        request.set_onupgradeneeded(Some(callback.as_ref().unchecked_ref::<js_sys::Function>()));
+        callback.forget();
+    }
+    await_request(&request).await?.dyn_into::<web_sys::IdbDatabase>().ok()
+}
+
+/// The request's result when it succeeds (an IndexedDB request has no promise
+/// of its own, so one is made for it).
+#[cfg(target_arch = "wasm32")]
+async fn await_request(request: &web_sys::IdbRequest) -> Option<wasm_bindgen::JsValue> {
+    use wasm_bindgen::JsCast;
+    let promise = js_sys::Promise::new(&mut |resolve, reject| {
+        let succeeded = request.clone();
+        let on_success = wasm_bindgen::closure::Closure::once(move || {
+            let _ = resolve.call1(&wasm_bindgen::JsValue::NULL, &succeeded.result().unwrap_or_default());
+        });
+        request.set_onsuccess(Some(on_success.as_ref().unchecked_ref::<js_sys::Function>()));
+        on_success.forget();
+        let on_error = wasm_bindgen::closure::Closure::once(move || {
+            let _ = reject.call1(&wasm_bindgen::JsValue::NULL, &wasm_bindgen::JsValue::from_str("an IndexedDB request failed"));
+        });
+        request.set_onerror(Some(on_error.as_ref().unchecked_ref::<js_sys::Function>()));
+        on_error.forget();
+    });
+    wasm_bindgen_futures::JsFuture::from(promise).await.ok()
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn apply(db: &web_sys::IdbDatabase, path: &str, record: Option<Record>) {
+    let Ok(tx) = db.transaction_with_str_and_mode("files", web_sys::IdbTransactionMode::Readwrite) else { return };
+    let Ok(store) = tx.object_store("files") else { return };
+    let request = match record {
+        None => store.delete(&wasm_bindgen::JsValue::from_str(path)),
+        Some(record) => {
+            let value = js_sys::Object::new();
+            let set = |key: &str, item: wasm_bindgen::JsValue| {
+                let _ = js_sys::Reflect::set(&value, &wasm_bindgen::JsValue::from_str(key), &item);
+            };
+            let span = record.modified.duration_since(std::time::SystemTime::UNIX_EPOCH).unwrap_or_default();
+            set("path", wasm_bindgen::JsValue::from_str(path));
+            set("dir", wasm_bindgen::JsValue::from_bool(record.dir));
+            set("t", wasm_bindgen::JsValue::from_f64(span.as_secs() as f64));
+            set("n", wasm_bindgen::JsValue::from_f64(span.subsec_nanos() as f64));
+            set("bytes", wasm_bindgen::JsValue::from(js_sys::Uint8Array::from(record.bytes.as_slice())));
+            store.put(&value.into())
+        }
+    };
+    if let Ok(request) = request {
+        await_request(&request).await;
+    }
+}
+
+/// Restores the kept vault into memory. Nothing is written yet at startup, so
+/// this replaces whatever (nothing) is there.
+#[cfg(target_arch = "wasm32")]
+pub async fn load_vault() {
+    use wasm_bindgen::JsCast;
+    let Some(db) = database().await else { return };
+    let Ok(tx) = db.transaction_with_str("files") else { return };
+    let Ok(store) = tx.object_store("files") else { return };
+    let Ok(request) = store.get_all() else { return };
+    let Some(value) = await_request(&request).await else { return };
+    let Ok(array) = value.dyn_into::<js_sys::Array>() else { return };
+    let mut stored = vec![];
+    for item in array.iter() {
+        let get = |key: &str| js_sys::Reflect::get(&item, &wasm_bindgen::JsValue::from_str(key)).unwrap_or_default();
+        let Some(path) = get("path").as_string() else { continue };
+        let dir = get("dir").as_bool().unwrap_or(false);
+        let secs = get("t").as_f64().unwrap_or(0.0).max(0.0) as u64;
+        let nanos = get("n").as_f64().unwrap_or(0.0).max(0.0) as u32;
+        let modified = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::new(secs, nanos);
+        let bytes = if dir { None } else { Some(js_sys::Uint8Array::new(&get("bytes")).to_vec()) };
+        stored.push(crate::vfs::Stored { path, bytes, modified });
+    }
+    if !stored.is_empty() {
+        crate::vfs::restore(&stored);
+    }
+}
 
 /// Offers `bytes` to the browser as a file called `name` to save.
 #[cfg(target_arch = "wasm32")]

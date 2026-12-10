@@ -55,14 +55,16 @@ object SyncLogic {
         return hex(digest.digest())
     }
 
-    /** Whether [path] (vault-relative, `/` between parts) is one that syncs. */
+    /** Whether [path] (vault-relative, `/` between parts) is one that syncs (SYNC.md). */
     fun isSyncPath(path: String): Boolean {
-        val segments = path.split("/")
-        if (path.isEmpty() || path.contains('\\') || path.contains('\u0000')) return false
-        if (segments.any { it.isEmpty() || it == ".history" || it == ".sync" }) return false
-        val name = segments.last()
-        if (name.endsWith(".part", ignoreCase = true) || name.endsWith(".tmp", ignoreCase = true)) return false
         if (path == ".whorl-lock") return true
+        if (path.isEmpty() || path.contains('\\') || path.contains('\u0000')) return false
+        val segments = path.split("/")
+        if (segments.any {
+                it.isEmpty() || it.startsWith(".") || it.toByteArray(Charsets.UTF_8).size > 255
+            }) return false
+        val name = segments.last()
+        if (name.endsWith(".part") || name.endsWith(".tmp")) return false
         if (segments.size > 1 && segments.first() == "Attachments") return true
         return name.endsWith(".whorl")
     }
@@ -191,14 +193,22 @@ object SyncLogic {
             }
         }
 
-    /** The page's own title, for naming a conflict copy. */
+    /**
+     * The page's own title, for naming a conflict copy (SYNC.md): a day by its
+     * ISO date, a page starting with a `# ` heading by that heading, anything
+     * else (sealed pages have no text here) by its file name without `.whorl`.
+     */
     fun pageTitle(path: String, sourceText: String?): String {
-        val name = path.substringAfterLast('/')
-        if (path.startsWith("Notes/") && sourceText != null) {
-            val first = sourceText.lineSequence().firstOrNull { it.isNotBlank() } ?: ""
-            if (first.startsWith("# ")) return first.drop(2).trim()
+        val stem = path.substringAfterLast('/').removeSuffix(".whorl")
+        val isDay = !path.contains('/') &&
+            runCatching { java.time.LocalDate.parse(stem) }.isSuccess
+        if (isDay || sourceText == null) return stem
+        val start = sourceText.trimStart('\uFEFF', '\n', '\r')
+        if (start.startsWith("# ")) {
+            val title = start.substring(2).substringBefore('\n').trim()
+            if (title.isNotEmpty()) return title
         }
-        return name.removeSuffix(".whorl")
+        return stem
     }
 
     fun conflictStamp(device: String, when_: LocalDateTime): String =

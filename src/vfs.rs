@@ -1,7 +1,9 @@
 //! Files, as the journal and sync read and write them. On desktop it's the folder on disk. In a
-//! browser there's no folder, so on wasm32 it's memory: an empty vault that sync fills from the
-//! server and writes back to. Every path is a path in that one in-memory tree.
+//! browser there's no folder, so on wasm32 it's memory, backed by IndexedDB (see web.rs):
+//! an empty vault that sync fills from the server and writes back to. Every path is a
+//! path in that one in-memory tree.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 
 /// When it is now. std's clock doesn't run on wasm32-unknown-unknown, so there jiff's own clock
@@ -166,6 +168,35 @@ mod mem {
         ensure_parents(tree, key);
         let at = stamp(tree);
         tree.files.insert(key.to_owned(), (bytes.to_vec(), at));
+        crate::web::persist_file(key, bytes, at);
+    }
+
+    /// One file or folder of the tree, as stored for the browser (see web.rs).
+    pub struct Stored {
+        pub path: String,
+        /// Nothing for a folder.
+        pub bytes: Option<Vec<u8>>,
+        pub modified: SystemTime,
+    }
+
+    /// Replaces the tree with a stored one (at startup, before anything is written).
+    pub fn restore(stored: &[Stored]) {
+        with(|tree| {
+            tree.files.clear();
+            tree.dirs.clear();
+            for entry in stored {
+                match &entry.bytes {
+                    Some(bytes) => {
+                        ensure_parents(tree, &entry.path);
+                        tree.files.insert(entry.path.clone(), (bytes.clone(), entry.modified));
+                        tree.last_stamp = tree.last_stamp.max(entry.modified);
+                    }
+                    None => {
+                        tree.dirs.insert(entry.path.clone());
+                    }
+                }
+            }
+        });
     }
 
     pub struct Permissions;
@@ -323,7 +354,9 @@ mod mem {
                     at.push('/');
                 }
                 at.push_str(part);
-                tree.dirs.insert(at.clone());
+                if tree.dirs.insert(at.clone()) {
+                    crate::web::persist_dir(&at);
+                }
             }
             if key.is_empty() {
                 tree.dirs.insert(key);
@@ -333,7 +366,7 @@ mod mem {
     }
     pub fn remove_file(path: impl AsRef<Path>) -> std::io::Result<()> {
         let key = key(path);
-        with(|tree| tree.files.remove(&key)).map(|_| ()).ok_or_else(not_found)
+        with(|tree| tree.files.remove(&key)).map(|_| crate::web::persist_delete(&key)).ok_or_else(not_found)
     }
     pub fn remove_dir(path: impl AsRef<Path>) -> std::io::Result<()> {
         let key = key(path);
@@ -344,16 +377,23 @@ mod mem {
         if busy {
             return Err(Error::new(ErrorKind::DirectoryNotEmpty, "the folder isn't empty"));
         }
-        with(|tree| { let _ = tree.dirs.remove(&key); });
+        if with(|tree| tree.dirs.remove(&key)) {
+            crate::web::persist_delete(&key);
+        }
         Ok(())
     }
     pub fn remove_dir_all(path: impl AsRef<Path>) -> std::io::Result<()> {
         let key = key(path);
         let prefix = format!("{key}/");
-        with(|tree| {
+        let gone: Vec<String> = with(|tree| {
+            let gone: Vec<String> = tree.files.keys().chain(tree.dirs.iter()).filter(|k| *k == &key || k.starts_with(&prefix)).cloned().collect();
             tree.files.retain(|k, _| k != &key && !k.starts_with(&prefix));
             tree.dirs.retain(|d| d != &key && !d.starts_with(&prefix));
+            gone
         });
+        for path in &gone {
+            crate::web::persist_delete(path);
+        }
         Ok(())
     }
     pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io::Result<()> {
@@ -365,6 +405,8 @@ mod mem {
             ensure_parents(tree, &b);
             if let Some((bytes, _)) = tree.files.remove(&a) {
                 let at = stamp(tree);
+                crate::web::persist_delete(&a);
+                crate::web::persist_file(&b, &bytes, at);
                 tree.files.insert(b.clone(), (bytes, at));
                 return true;
             }
@@ -376,12 +418,18 @@ mod mem {
             }
             for k in moved {
                 let (bytes, at) = tree.files.remove(&k).unwrap();
-                tree.files.insert(format!("{b}{}", &k[a.len()..]), (bytes, at));
+                let there = format!("{b}{}", &k[a.len()..]);
+                crate::web::persist_delete(&k);
+                crate::web::persist_file(&there, &bytes, at);
+                tree.files.insert(there, (bytes, at));
             }
             let dirs: Vec<String> = tree.dirs.iter().filter(|d| *d == &a || d.starts_with(&prefix)).cloned().collect();
             for d in dirs {
                 tree.dirs.remove(&d);
-                tree.dirs.insert(format!("{b}{}", &d[a.len()..]));
+                let there = format!("{b}{}", &d[a.len()..]);
+                crate::web::persist_delete(&d);
+                crate::web::persist_dir(&there);
+                tree.dirs.insert(there);
             }
             true
         })
@@ -458,9 +506,9 @@ mod mem {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use mem::{DirEntry, File, FileType, Metadata, Permissions, ReadDir};
+pub use mem::{DirEntry, File, FileType, Metadata, Permissions, ReadDir, Stored};
 #[cfg(target_arch = "wasm32")]
 pub use mem::{
     canonicalize, copy, create_dir, create_dir_all, exists, is_dir, is_file, metadata, read, read_dir, read_to_string,
-    remove_dir, remove_dir_all, remove_file, rename, set_permissions, write,
+    remove_dir, remove_dir_all, remove_file, rename, restore, set_permissions, write,
 };

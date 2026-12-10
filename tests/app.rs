@@ -890,3 +890,19 @@ fn double_clicking_a_note_in_the_sidebar_renames_it() {
     assert!(notes.join("Stew.whorl").exists() && !notes.join("Soup.whorl").exists());
     assert_eq!(read(&notes.join("Stew.whorl")), "# Stew\n\nHot.\n");
 }
+
+#[test]
+fn an_unusable_vault_name_in_settings_leaves_the_saved_sync_place_alone() {
+    let saved = "server\thttp://127.0.0.1:9\nvault\tJournal\ndevice\tDesktop\nrev\t7\nbase\tabc\tNotes/A.whorl\n";
+    let mut w = Window::day_files("syncbadname", "One.\n", &[(".whorl-sync", saved)]);
+    w.click("settings-open");
+    w.rt.update(|s, _| {
+        s.sync_server = rune::TextEdit::new("http://127.0.0.1:9");
+        s.sync_vault = rune::TextEdit::new("Bad.Name");
+    });
+    w.settle();
+    w.rt.update(|s, tx| s.sync_now(tx));
+    w.settle();
+    assert!(matches!(w.rt.state.sync_status, whorl::app::SyncStatus::Failed(_)), "{:?}", w.rt.state.sync_status);
+    assert_eq!(read(&w.folder.join(".whorl-sync")), saved, "rev and base survive a typo");
+}

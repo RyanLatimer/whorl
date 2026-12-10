@@ -61,30 +61,25 @@ fn valid_vault(name: &str) -> bool {
             .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
 }
 
-/// Only what SYNC.md says syncs: every `*.whorl` except under `.history/`,
-/// everything in `Attachments/`, and `.whorl-lock`.
+/// Only what SYNC.md says syncs: `.whorl-lock`, every `*.whorl`, and everything
+/// in `Attachments/`, with no part empty, starting with `.` or over 255 bytes,
+/// no `\` or NUL, and no `.part`/`.tmp` name. All case-sensitive.
 fn syncable(path: &str) -> bool {
-    if path.is_empty() || path.contains('\\') || path.contains('\0') || path.starts_with('/') {
-        return false;
-    }
-    let parts: Vec<&str> = path.split('/').collect();
-    if parts.iter().any(|p| {
-        p.is_empty()
-            || p.len() > 255
-            || *p == "."
-            || *p == ".."
-            || *p == ".sync"
-            || *p == ".history"
-    }) {
-        return false;
-    }
     if path == ".whorl-lock" {
         return true;
     }
-    if parts[0] == "Attachments" && parts.len() >= 2 {
-        return true;
+    if path.is_empty() || path.contains('\\') || path.contains('\0') {
+        return false;
     }
-    path.ends_with(".whorl")
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts.iter().any(|p| p.is_empty() || p.starts_with('.') || p.len() > 255) {
+        return false;
+    }
+    let name = parts[parts.len() - 1];
+    if name.ends_with(".part") || name.ends_with(".tmp") {
+        return false;
+    }
+    (parts.len() > 1 && parts[0] == "Attachments") || name.ends_with(".whorl")
 }
 
 struct Entry {
@@ -1069,6 +1064,15 @@ mod tests {
         assert!(!syncable(""));
         assert!(!syncable(".whorl-lock/extra"));
         assert!(!syncable("sub/.whorl-lock"));
+        // No dot parts anywhere, case-sensitive throughout, as on the clients.
+        assert!(!syncable(".hidden/x.whorl"));
+        assert!(!syncable("Notes/.draft.whorl"));
+        assert!(!syncable("Attachments/.cat.png"));
+        assert!(!syncable("X.WHORL"));
+        assert!(!syncable("Notes/Bread.Whorl"));
+        assert!(syncable("Attachments/cat.PNG.PART"));
+        assert!(!syncable("Attachments/cat.png.part"));
+        assert!(!syncable("Attachments/cat.png.tmp"));
         // A component longer than any filesystem allows is a 400, not a 500.
         assert!(!syncable(&format!("Notes/{}.whorl", "a".repeat(300))));
         assert!(!syncable(&format!("Attachments/{}", "a".repeat(300))));
