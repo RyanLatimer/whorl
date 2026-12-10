@@ -1013,16 +1013,18 @@ fn closing_bracket(s: &str) -> Option<usize> {
 }
 
 /// Writes outermost to innermost; code is innermost because nothing inside it is parsed.
+/// Every kind has its own rank, so the order marks are written in never depends on the
+/// order they happen to be stored in.
 fn rank(mark: &Mark) -> u8 {
     match mark {
         Mark::Link(_) => 0,
         Mark::Underline => 1,
         Mark::Bold => 2,
-        Mark::Strike => 3,
-        Mark::Italic => 4,
-        Mark::Code => 5,
-        m if is_highlight(m) => 2,
-        _ => 6,
+        m if is_highlight(m) => 3,
+        Mark::Strike => 4,
+        Mark::Italic => 5,
+        Mark::Code => 6,
+        _ => 7,
     }
 }
 
@@ -1036,7 +1038,7 @@ fn write_inline(edit: &TextEdit, range: std::ops::Range<usize>, start: bool, out
     let mut marks: Vec<(usize, usize, &Mark)> = edit
         .marks()
         .iter()
-        .filter(|m| rank(&m.mark) < 6)
+        .filter(|m| rank(&m.mark) < 7)
         .filter_map(|m| {
             let (a, b) = (m.start.max(range.start), m.end.min(range.end));
             let s = text.get(a..b)?;
@@ -1233,6 +1235,14 @@ mod tests {
         stable("**bold** *italic* ~~gone~~ <u>under</u> `code` [web](https://example.com/a_b)\n");
         stable("[**bold *both* bold**](~x) and ***all***\n");
         stable("a `` `tick` `` b\n");
+    }
+
+    #[test]
+    fn bold_and_highlight_nest_the_same_way_every_time() {
+        // Bold is written outside a highlight, whichever way they were nested to begin with:
+        // the marks' stored order must not change what a save writes.
+        stable("**==both==**\n");
+        assert_eq!(rewrite("==**both**==\n"), "**==both==**\n");
     }
 
     #[test]

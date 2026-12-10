@@ -553,6 +553,11 @@ impl Tree {
                     body.set_marks(body.marks().iter().filter(|m| web(m)).cloned().collect());
                     if n == 0 && !s.title.is_empty() && !body.text.starts_with(&s.title) {
                         body = glue(&TextEdit::new(s.title.clone()).rich(), &body, ". ");
+                        // Gluing reads the body's first block as prose: what was code with no
+                        // marks in it (a wikilink among it, say) is plain words now, so link
+                        // them as words are linked, or the first save escapes them and only
+                        // the next save lets them be links.
+                        format::link_wikis(&mut body);
                     }
                     // A tangent's later paragraphs stay part of the one thought.
                     if under != ROOT && n > 0 {
@@ -731,6 +736,15 @@ mod tests {
         let last = t.settle(p).unwrap();
         assert_eq!(t.source(), "one\n\ntwo\n\nthree\n");
         assert_eq!(t[last].body.focus, 5);
+    }
+
+    #[test]
+    fn a_strand_starting_with_code_settles_in_one_save() {
+        // Gluing the strand's title onto its first block reads the code as prose, so a
+        // wikilink in it is linked at once rather than escaped on the first save only.
+        let t = Tree::parse("~~ a: A Title\n\n```\n[[Bread]] linked.\n```\n");
+        assert_eq!(t.source(), "A Title. [[Bread]] linked.\n");
+        assert_eq!(Tree::parse(&t.source()).source(), t.source());
     }
 
     #[test]

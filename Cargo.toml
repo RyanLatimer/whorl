@@ -13,6 +13,9 @@ crate-type = ["cdylib", "rlib"]
 name = "whorl"
 path = "src/main.rs"
 
+[dev-dependencies]
+tear-pbt = { git = "https://github.com/anomalyco/tear" }
+
 [dependencies]
 argon2 = "0.6"
 chacha20poly1305 = "0.11"
