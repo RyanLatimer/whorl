@@ -70,6 +70,22 @@ fn the_caret_stays_in_its_thought_when_the_page_is_read_again() {
 }
 
 #[test]
+fn syncing_leaves_the_thought_being_written_selected() {
+    // Nothing listens there, so each sync fails; what matters is that starting one doesn't take
+    // the caret's thought away, whether typing or left alone.
+    let mut w = Window::day_files("sync-keeps", "", &[(".whorl-sync", "server\thttp://127.0.0.1:9\nvault\tJournal\ndevice\tDesktop\n")]);
+    w.rt.update(|s, _| s.sync_token = rune::TextEdit::new("token"));
+    w.types("Walked.\nNow");
+    for _ in 0..4 {
+        w.wait(10.0);
+        assert_eq!(w.here(), "Now");
+    }
+    w.types(" again");
+    w.wait(5.0);
+    assert_eq!(w.here(), "Now again");
+}
+
+#[test]
 fn the_caret_does_not_jump_to_what_arrives_in_its_place() {
     // Today opens on an empty thought at the end, ready to carry on. Something arriving there
     // isn't the thought the caret was in.

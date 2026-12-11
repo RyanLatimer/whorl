@@ -2329,7 +2329,7 @@ impl App {
             self.sync_status = SyncStatus::NotSet;
             return;
         }
-        self.settle_on(None);
+        // The thought being written keeps the caret: a blank one isn't written anyway.
         if !self.save() {
             return;
         }
@@ -2562,17 +2562,20 @@ impl App {
     fn reread(&mut self, tx: &mut Tx) {
         let at = self.me.filter(|&me| self.tree.has(me)).and_then(|me| {
             let i = self.tree.order().iter().position(|&k| k == me)?;
-            Some((i, self.tree[me].body.text.clone(), self.tree[me].body.focus))
+            let body = &self.tree[me].body;
+            Some((i, body.text.clone(), (body.anchor, body.focus)))
         });
         let page = self.page.clone();
         self.load(page);
         // Whatever has the caret elsewhere, such as the palette or a folder's name, keeps it.
         let elsewhere = self.palette.is_some() || self.naming.is_some() || self.menu.is_some();
-        if let Some((i, text, at)) = at.filter(|_| !elsewhere)
+        if let Some((i, text, (anchor, at))) = at.filter(|_| !elsewhere)
             && let Some(&id) = self.tree.order().get(i)
             && self.tree[id].body.text == text
         {
             self.focus(id, Some(at), tx);
+            self.field(id).set_selection(anchor, at);
+            self.caret_moved();
         }
         tx.set_title(format!("{} – Whorl", self.name()));
     }
