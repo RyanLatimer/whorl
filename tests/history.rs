@@ -39,7 +39,8 @@ impl Window {
 }
 
 fn note_key(path: &Path) -> String {
-    format!("note-{}", path.display())
+    // Normalised, so `Notes/Bread.whorl` is `Notes\Bread.whorl` on Windows as the sidebar has it.
+    format!("note-{}", path.components().collect::<PathBuf>().display())
 }
 
 #[test]
