@@ -1,6 +1,6 @@
 [package]
 name = "whorl-server"
-version = "0.10.2"
+version = "0.10.3"
 edition = "2024"
 description = "Self-hosted sync server for Whorl"
 
