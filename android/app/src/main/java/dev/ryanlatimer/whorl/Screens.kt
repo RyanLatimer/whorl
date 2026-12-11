@@ -631,6 +631,7 @@ private fun SyncField(
             onValueChange = onValueChange,
             singleLine = true,
             visualTransformation = visualTransformation,
+            cursorBrush = SolidColor(colors.ink),
             decorationBox = { inner ->
                 Box {
                     if (value.text.isEmpty() && placeholder.isNotEmpty()) {
