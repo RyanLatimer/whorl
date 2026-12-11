@@ -126,10 +126,12 @@ fun noteTree(folders: List<String>, notes: List<NoteInfo>, closed: Collection<St
  * can still be long-pressed and deleted (it closes it).
  */
 fun drawerDays(days: List<Pair<LocalDate, String>>, today: LocalDate, openDay: LocalDate?): List<Pair<LocalDate, String>> {
-    val listed = days.toMutableList()
-    val have = listed.map { it.first }.toSet()
+    // Each date once: the drawer keys its rows by date, and a repeated key crashes it — which
+    // the open day being today, empty, did on every launch.
+    val listed = days.distinctBy { it.first }.toMutableList()
+    val have = listed.mapTo(mutableSetOf()) { it.first }
     for (date in listOf(today, openDay)) {
-        if (date != null && date !in have) listed += date to ""
+        if (date != null && have.add(date)) listed += date to ""
     }
     return listed.sortedByDescending { it.first }
 }

@@ -467,6 +467,9 @@ class SyncTest {
             listOf(today to "now", LocalDate.of(2026, 12, 9) to "ninth", LocalDate.of(2026, 12, 1) to "first"),
             drawerDays(listOf(today to "now", LocalDate.of(2026, 12, 9) to "ninth", LocalDate.of(2026, 12, 1) to "first"), today, null),
         )
+        // Today open and empty, as at launch: listed once (the drawer keys rows by date, so a
+        // second one crashed the app).
+        assertEquals(listOf(today, LocalDate.of(2026, 12, 9), LocalDate.of(2026, 12, 1)), drawerDays(written, today, today).map { it.first })
     }
 
     @Test
