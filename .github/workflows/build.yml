@@ -2,8 +2,16 @@
 name: Build
 on:
   workflow_dispatch:
+  # Pushes to main build too, and they are the only runs that save the Rust caches. GitHub
+  # scopes caches by ref: a tag run can restore from its own ref or from main, never from an
+  # earlier tag. With builds only on tags, every release compiled macOS and Windows cold.
   push:
+    branches: [main]
     tags: ["v*"]
+# A newer push to main supersedes the one still building; tag runs always finish.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
 permissions:
   contents: read
 env:
@@ -28,6 +36,9 @@ jobs:
         with:
           prefix-key: v1-linux
           cache-on-failure: true
+          # Only main saves (see `on:`): tag caches can't be restored by later tags, and at
+          # 1–2 GB each they push main's caches out of the repo's 10 GB.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --release --locked
       - name: Package
         run: |
@@ -41,13 +52,6 @@ jobs:
             whorl-linux/whorl & app=$!
             sleep 10; import -window root smoke/linux.png || true
             kill $app'
-      # The full suite lives here: Linux links fast, and this is the job that proves the code on a
-      # cold-ish cache. No debug info, so the linker isn't writing it for every test binary.
-      # The shot_* screenshot suites and perf are behind the `shots`/`perf` features (see
-      # Cargo.toml), so they are not compiled or linked here; they are #[ignore]d anyway.
-      - run: cargo test --locked
-        env:
-          CARGO_PROFILE_DEV_DEBUG: "0"
       - uses: actions/upload-artifact@v4
         with: { name: whorl-linux, path: out }
       - uses: actions/upload-artifact@v4
@@ -67,6 +71,9 @@ jobs:
         with:
           prefix-key: v1-windows
           cache-on-failure: true
+          # Only main saves (see `on:`): tag caches can't be restored by later tags, and at
+          # 1–2 GB each they push main's caches out of the repo's 10 GB.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --release --locked
       - name: Package
         run: |
@@ -86,14 +93,6 @@ jobs:
           } catch { Write-Host "No screenshot: $_" }
           if ($app.HasExited) { throw "It closed with code $($app.ExitCode)" }
           Stop-Process $app
-      # The whole suite, now that linking is no longer the bottleneck: rust-lld (from
-      # .cargo/config.toml) instead of link.exe, no debug info (MSVC spends a long time
-      # writing PDBs for binaries nobody debugs in CI), and the shot_*/perf suites are
-      # feature-gated out of the default build. Linking fourteen dev test binaries against
-      # MSVC used to take ~21 minutes; execution of the suite is seconds.
-      - run: cargo test --locked
-        env:
-          CARGO_PROFILE_DEV_DEBUG: "0"
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: whorl-windows, path: out }
@@ -113,6 +112,9 @@ jobs:
         with:
           prefix-key: v1-macos
           cache-on-failure: true
+          # Only main saves (see `on:`): tag caches can't be restored by later tags, and at
+          # 1–2 GB each they push main's caches out of the repo's 10 GB.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --release --locked
       - name: Package
         run: |
@@ -132,15 +134,49 @@ jobs:
           dmg/Whorl.app/Contents/MacOS/whorl & app=$!
           sleep 12; screencapture -x smoke/macos.png || true
           kill $app
-      # No debug info, as on Linux/Windows: the linker isn't writing it for the test binary.
-      - run: cargo test --locked --lib
-        env:
-          CARGO_PROFILE_DEV_DEBUG: "0"
       - uses: actions/upload-artifact@v4
         with: { name: "whorl-macos-apple-silicon", path: out }
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: "smoke-macos", path: smoke }
+
+  # The tests in their own jobs, beside the builds rather than after them. They build every
+  # dependency again in the dev profile (opt-level 2, see Cargo.toml), which costs about as much
+  # as the release build, so in the same job the two ran back to back (~33 min on macOS cold).
+  # Each has its own cache key, apart from its system's release build.
+  # No debug info: the linker isn't writing it (or MSVC PDBs) for every test binary.
+  # The shot_* screenshot suites and perf are behind the `shots`/`perf` features (see
+  # Cargo.toml), so they are not compiled or linked here; they are #[ignore]d anyway.
+  test:
+    name: test (${{ matrix.system }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: linux, runner: ubuntu-22.04, args: "" }
+          # rust-lld (from .cargo/config.toml) instead of link.exe keeps the full suite
+          # affordable here; linking it against MSVC used to take ~21 minutes.
+          - { system: windows, runner: windows-latest, args: "" }
+          - { system: macos, runner: macos-15, args: "--lib" }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v5
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev
+      - run: rustup toolchain install 1.99.1 --profile minimal && rustup default 1.99.1
+        shell: bash
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-test-${{ matrix.system }}
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --locked ${{ matrix.args }}
+        shell: bash
 
   android:
     runs-on: ubuntu-24.04
@@ -187,6 +223,9 @@ jobs:
         with:
           prefix-key: v1-server
           cache-on-failure: true
+          # Only main saves (see `on:`): tag caches can't be restored by later tags, and at
+          # 1–2 GB each they push main's caches out of the repo's 10 GB.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The server updates itself from this archive (POST /api/update):
       # the binary and the web app it serves, packed together.
       - name: Build the server
@@ -224,7 +263,7 @@ jobs:
   # updater downloads from there.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, windows, macos]
+    needs: [linux, windows, macos, test]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
