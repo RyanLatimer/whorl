@@ -1,7 +1,14 @@
-//! Tear property models (pass 1, bug hunt): quick invariant checks over the
-//! pure cores — `format` reading/writing, `sync` path and decision rules,
-//! `history::changes`, and checkbox pills. Oracles are the contracts in
-//! FORMAT.md / SYNC.md and the modules' own docs, not re-implementations.
+//! Tear property tests: rules that hold for every input to Whorl's pure code (reading and
+//! writing pages, sync's paths, decisions and saved state, diffs, names, sealing, search,
+//! stats). Oracles are the contracts in FORMAT.md / SYNC.md and the modules' own docs, never
+//! a second implementation.
+//!
+//! Anything that depends on what happened before (sync between devices, a page edited step
+//! by step) is a tear model test instead: examples/tear/, run by the `tear` CLI.
+//!
+//! A failure prints its minimal input and `PBT_REPLAY=tpbt1_… cargo test --test tear_props
+//! <name>`; once it's fixed, pin that input with `.example(...)`. `PBT_PROFILE=nightly` runs
+//! 1,000 cases per property, and `PBT_SEED` reruns one whole search.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -17,7 +24,7 @@ use whorl::journal::{safe, titled};
 use whorl::search::{class, fold, folded_needle, occurrences, recency};
 use whorl::seal::Lock;
 use whorl::stats::{shade, thousands, weeks};
-use whorl::sync::{Pull, Push, WriteOp, chunk_ops, decide_pull, decide_push, encode_path, encode_segment, is_syncable};
+use whorl::sync::{Pull, Push, SyncState, WriteOp, chunk_ops, decide_pull, decide_push, encode_path, encode_segment, is_syncable};
 use whorl::task;
 use whorl::tree::Tree;
 
@@ -69,7 +76,8 @@ fn typed_plain_text_round_trips() {
 /// trunk is first, and every other strand id is a valid, unique id.
 #[tear_pbt::test(runs = 300, id = "reading_never_panics")]
 fn reading_arbitrary_text_never_panics() {
-    property(r#gen::string().max_len(64), |_cx, source| {
+    let source = r#gen::one_of([r#gen::string().max_len(64), messy_markdown()]);
+    property(source, |_cx, source| {
         let strands = parse(&source);
         prop_assert!(!strands.is_empty());
         prop_assert_eq!(&strands[0].id, TRUNK);
@@ -371,7 +379,7 @@ fn wiki_spans_are_well_formed() {
     .check();
 }
 
-// ---- pass 2: whole-file stability, paths, names, sealing ----
+// ---- whole files, paths, names, sealing ----
 
 fn doc_line() -> Gen<String> {
     r#gen::one_of([
@@ -417,9 +425,15 @@ fn writing_a_page_twice_is_stable() {
         if !lines.is_empty() {
             source.push('\n');
         }
-        let once = Tree::parse(&source).source();
-        let twice = Tree::parse(&once).source();
-        prop_assert_eq!(twice, once, "source was {source:?}");
+        let read = Tree::parse(&source);
+        let once = read.source();
+        let again = Tree::parse(&once);
+        let twice = again.source();
+        prop_assert_eq!(&twice, &once, "source was {source:?}");
+        // And the first write keeps the page it read: the same blocks, depths and words,
+        // strands files included. A strands file is reshaped as it's read (titles glued
+        // on), but what that first read makes is what the next read must give back.
+        prop_assert_eq!(page_shape(&again), page_shape(&read), "source was {source:?}, written {once:?}");
     })
     // A strand whose body starts with a fence: gluing its title onto the code
     // used to escape a wikilink in it on the first write only.
@@ -428,7 +442,78 @@ fn writing_a_page_twice_is_stable() {
         "```".to_string(),
         "[[Bread]] linked.".to_string(),
     ])
+    // A strand whose first line is a task: gluing its title before the box with ". "
+    // used to write the box as a literal `\[ \]` and lose the task on the next read.
+    .example(vec!["~~ strand-one: A Title".to_string(), "- [ ] open task".to_string()])
+    .example(vec!["~~ strand-one: A Title".to_string(), "- [x] done task".to_string()])
+    // A picture after a lone `\` line in a strand: read inline it was the words `!alt text`
+    // with a link, and only a picture after a save and reopen.
+    .example(vec![
+        "~~ strand-one: A Title".to_string(),
+        "\\".to_string(),
+        "![alt text](Attachments/x.png)".to_string(),
+    ])
+    // The same picture on a broken line, then a lone `\` line of its own before more words:
+    // the picture is written with the break on its own line, and must read back as it was.
+    .example(vec![
+        "\\".to_string(),
+        "![alt text](Attachments/x.png)".to_string(),
+        "\\".to_string(),
+        "Plain words here.".to_string(),
+    ])
+    // A table followed by an unclosed empty fence: the empty fence shared the table's block on
+    // the first read, so the first save wrote it out, and the blank line before it then made it
+    // a blank block of its own, which the next save dropped. An empty fence is dropped at once.
+    .example(vec!["| a | b |".to_string(), "| --- | :-: |".to_string(), "```".to_string()])
     .check();
+}
+
+/// Every block of a page that has words or something under it, in reading order: its depth
+/// and its words (give or take spaces at the edges, which Markdown can't hold).
+fn page_shape(tree: &Tree) -> Vec<(usize, String)> {
+    tree.order()
+        .into_iter()
+        .filter(|&id| !tree[id].is_blank() || !tree.under(id).iter().all(|&k| tree[k].is_blank()))
+        .map(|id| (tree.depth(id), tree[id].body.text.trim().to_owned()))
+        .collect()
+}
+
+/// Markdown as a file edited outside Whorl might hold it: real lines with stray characters
+/// and arbitrary text between them.
+fn messy_markdown() -> Gen<String> {
+    let line = r#gen::frequency([(4, doc_line()), (1, r#gen::string().max_len(12))]);
+    r#gen::vec(line, 0..=10).map(|lines| lines.join("\n"))
+}
+
+/// Text that is hard to keep on one line of a file: tabs, line breaks, backslashes.
+fn awkward_text() -> Gen<String> {
+    let awkward = r#gen::string_of(r#gen::constant_from(['\t', '\n', '\r', '\\', 't', 'n', 'a', ' ', '/', 'é']), 0..=8);
+    r#gen::one_of([awkward, r#gen::string().max_len(12)])
+}
+
+/// `.whorl-sync` reads back as the state that was saved, whatever its fields hold: a path
+/// can hold tabs and line breaks, and a server, vault or device name can hold anything
+/// (SyncState::save escapes them, a `v\t2` file unescapes them).
+#[tear_pbt::test(runs = 200, id = "sync_state_round_trips")]
+fn sync_state_round_trips() {
+    let dir = std::env::temp_dir().join(format!("whorl-tear-state-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a temp folder");
+    let named = || awkward_text().map(|t| format!("x{t}"));
+    let hex = r#gen::string_of(r#gen::constant_from(['0', '9', 'a', 'f']), 1..=8);
+    let state = r#gen::tuple((
+        r#gen::tuple((awkward_text(), named(), named(), awkward_text())),
+        r#gen::u64_range(0..=u64::MAX),
+        r#gen::option(r#gen::i64_range(i64::MIN..=i64::MAX)),
+        r#gen::vec(r#gen::tuple((awkward_text(), hex)), 0..=4),
+    ));
+    property(state, |_cx, ((server, vault, device, etag), rev, last, base)| {
+        let state = SyncState { server, vault, device, rev, etag, chain: String::new(), pushed_rev: 0, pushed_chain: String::new(), base: base.into_iter().collect(), last };
+        prop_assert!(state.save(&dir).is_ok());
+        let back = SyncState::load(&dir);
+        prop_assert_eq!(back, state);
+    })
+    .check();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn pct_decode(s: &str) -> Vec<u8> {
@@ -455,7 +540,9 @@ fn pct_decode(s: &str) -> Vec<u8> {
 /// and the slashes between parts survive.
 #[tear_pbt::test(runs = 200)]
 fn percent_encoding_round_trips() {
-    let path = r#gen::vec(r#gen::string().max_len(16), 1..=4);
+    // A part of a path has no `/` in it: that's what splits the parts.
+    let part = r#gen::string().max_len(16).map(|p| p.replace('/', ""));
+    let path = r#gen::vec(part, 1..=4);
     property(path, |_cx, parts| {
         for part in &parts {
             prop_assert_eq!(pct_decode(&encode_segment(part)), part.as_bytes().to_vec(), "part {part:?}");
@@ -567,7 +654,7 @@ fn sealing_round_trips_and_tampering_fails() {
     .check();
 }
 
-// ---- pass 3: marked-up text, search, stats ----
+// ---- marked-up text, search, stats ----
 
 fn mark_kind() -> Gen<Mark> {
     r#gen::one_of([

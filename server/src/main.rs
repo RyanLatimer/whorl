@@ -122,6 +122,7 @@ fn syncable(path: &str) -> bool {
     (!folders.is_empty() && parts[0] == "Attachments") || name.ends_with(".whorl")
 }
 
+#[derive(Clone)]
 struct Entry {
     rev: u64,
     path: String,
@@ -132,6 +133,49 @@ struct VaultState {
     rev: u64,
     // Latest entry per path; its hash is None after a delete.
     latest: HashMap<String, Entry>,
+    // Hash chain over the log (SYNC.md): chains[r] is the chain at rev r,
+    // chains[0] the genesis. Rebuilt from the log as it loads, so logs
+    // written before chains carry no extra field.
+    chains: Vec<String>,
+}
+
+impl VaultState {
+    /// Records `entry` as landed: rev, latest per path, and the chain step
+    /// over it. Revs land in order here; a gap (a torn log's doing) repeats
+    /// the previous chain so indices stay aligned.
+    fn commit(&mut self, entry: Entry) {
+        let prev = chain_at(&self.chains, self.rev);
+        let chain = chain_step(&prev, &entry);
+        while self.chains.len() < entry.rev as usize {
+            self.chains.push(prev.clone());
+        }
+        if self.chains.len() == entry.rev as usize {
+            self.chains.push(chain);
+        } else {
+            self.chains[entry.rev as usize] = chain;
+        }
+        if entry.rev > self.rev {
+            self.rev = entry.rev;
+        }
+        self.latest.insert(entry.path.clone(), entry);
+    }
+}
+
+/// The chain before any entry: SHA-256 of nothing.
+fn genesis_chain() -> String {
+    sha256_hex(b"")
+}
+
+/// One step of the chain over a log entry (SYNC.md): SHA-256 of the previous
+/// chain, the rev, the path and the hash (empty for a delete), one per line.
+fn chain_step(prev: &str, entry: &Entry) -> String {
+    sha256_hex(format!("{prev}\n{}\n{}\n{}", entry.rev, entry.path, entry.hash.as_deref().unwrap_or("")).as_bytes())
+}
+
+/// The chain at `rev`: the last one recorded when `rev` is past the log's end
+/// (a client asking from beyond a restored server's rev resets anyway).
+fn chain_at(chains: &[String], rev: u64) -> String {
+    chains.get(rev as usize).cloned().unwrap_or_else(|| chains.last().cloned().unwrap_or_else(genesis_chain))
 }
 
 struct Device {
@@ -216,6 +260,7 @@ fn load_vault(dir: &Path) -> VaultState {
     let mut state = VaultState {
         rev: 0,
         latest: HashMap::new(),
+        chains: vec![genesis_chain()],
     };
     if let Ok(bytes) = std::fs::read(dir.join(".sync").join("log")) {
         // Per line, as bytes: a torn last line (even one split inside a
@@ -241,15 +286,11 @@ fn load_vault(dir: &Path) -> VaultState {
                 Some(serde_json::Value::Null) => None,
                 _ => continue,
             };
-            state.rev = state.rev.max(rev);
-            state.latest.insert(
-                path.to_owned(),
-                Entry {
-                    rev,
-                    path: path.to_owned(),
-                    hash,
-                },
-            );
+            state.commit(Entry {
+                rev,
+                path: path.to_owned(),
+                hash,
+            });
         }
     }
     let mut paths: Vec<String> = state.latest.keys().cloned().collect();
@@ -277,7 +318,7 @@ fn load_vault(dir: &Path) -> VaultState {
             hash: disk_hash,
         };
         let _ = append_log(dir, &entry);
-        state.latest.insert(path, entry);
+        state.commit(entry);
     }
     state
 }
@@ -488,27 +529,33 @@ fn json_response_h(
     response
 }
 
-/// The vault rev as an ETag: `"rev-7"`.
-fn rev_etag(rev: u64) -> String {
-    format!("\"rev-{rev}\"")
+/// The vault rev and its chain as an ETag: `"rev-7-<chain>"`. Carrying the
+/// chain means a restored server whose rev climbed back to the client's
+/// doesn't answer a poll 304 as if nothing had changed.
+fn rev_etag(rev: u64, chain: &str) -> String {
+    format!("\"rev-{rev}-{chain}\"")
 }
 
-fn etag_response(rev: u64) -> Header {
-    Header::from_bytes(b"ETag", rev_etag(rev).as_bytes()).unwrap()
+fn etag_response(rev: u64, chain: &str) -> Header {
+    Header::from_bytes(b"ETag", rev_etag(rev, chain).as_bytes()).unwrap()
 }
 
-/// Whether `If-None-Match` asks for exactly this rev.
-fn if_none_match(headers: &[(String, String)], rev: u64) -> bool {
+/// Whether `If-None-Match` asks for exactly this rev at this chain. The
+/// older `"rev-7"` form (no chain) is accepted too, so a client from before
+/// chains still gets its cheap 304 from a newer server.
+fn if_none_match(headers: &[(String, String)], rev: u64, chain: &str) -> bool {
+    let legacy = format!("\"rev-{rev}\"");
     header(headers, "if-none-match").is_some_and(|v| {
         let v = v.trim();
-        v == rev_etag(rev) || v.strip_prefix("W/").is_some_and(|w| w.trim() == rev_etag(rev))
+        let v = v.strip_prefix("W/").map_or(v, |w| w.trim());
+        v == rev_etag(rev, chain) || v == legacy
     })
 }
 
-fn not_modified(rev: u64) -> Response<std::io::Cursor<Vec<u8>>> {
+fn not_modified(rev: u64, chain: &str) -> Response<std::io::Cursor<Vec<u8>>> {
     Response::from_data(Vec::new())
         .with_status_code(304)
-        .with_header(etag_response(rev))
+        .with_header(etag_response(rev, chain))
 }
 
 fn text_response(status: u16, body: &str) -> Response<std::io::Cursor<Vec<u8>>> {
@@ -871,18 +918,24 @@ fn handle_changes(
     headers: &[(String, String)],
 ) -> Response<std::io::Cursor<Vec<u8>>> {
     let Some(arc) = state.vault(vault, false) else {
-        if since == 0 && if_none_match(headers, 0) {
-            return not_modified(0);
+        let genesis = genesis_chain();
+        if since == 0 && if_none_match(headers, 0, &genesis) {
+            return not_modified(0, &genesis);
         }
-        return json_response_h(headers, 200, serde_json::json!({ "rev": 0, "files": [] }))
-            .with_header(etag_response(0));
+        return json_response_h(
+            headers,
+            200,
+            serde_json::json!({ "rev": 0, "chain": genesis, "since_chain": genesis, "files": [] }),
+        )
+        .with_header(etag_response(0, &genesis));
     };
     let vault_state = lock(&arc);
-    // Cheap poll: the client already has this rev and asks with its ETag.
-    // `since` must be the rev itself, so a reset server (rev gone backwards)
-    // still answers 200 and the client starts again.
-    if since == vault_state.rev && if_none_match(headers, vault_state.rev) {
-        return not_modified(vault_state.rev);
+    let chain = chain_at(&vault_state.chains, vault_state.rev);
+    // Cheap poll: the client already has this rev (at this chain — the ETag
+    // carries it) and asks with its ETag. `since` must be the rev itself, so
+    // a reset server still answers 200 and the client starts again.
+    if since == vault_state.rev && if_none_match(headers, vault_state.rev, &chain) {
+        return not_modified(vault_state.rev, &chain);
     }
     let mut files: Vec<&Entry> = vault_state
         .latest
@@ -894,12 +947,13 @@ fn handle_changes(
         .iter()
         .map(|e| serde_json::json!({ "path": e.path, "hash": e.hash, "rev": e.rev }))
         .collect();
+    let since_chain = chain_at(&vault_state.chains, since);
     json_response_h(
         headers,
         200,
-        serde_json::json!({ "rev": vault_state.rev, "files": files }),
+        serde_json::json!({ "rev": vault_state.rev, "chain": chain, "since_chain": since_chain, "files": files }),
     )
-    .with_header(etag_response(vault_state.rev))
+    .with_header(etag_response(vault_state.rev, &chain))
 }
 
 fn handle_get_file(state: &State, vault: &str, path: &str) -> Response<std::io::Cursor<Vec<u8>>> {
@@ -943,11 +997,12 @@ fn roll_back(vault_state: &mut VaultState, dir: &Path, committed: Entry, current
         hash: current,
     };
     if append_log(dir, &back).is_ok() {
-        vault_state.rev = back.rev;
-        vault_state.latest.insert(back.path.clone(), back);
+        // Both lines are in the log now, so the chain steps over both, as
+        // it will when the log is read back.
+        vault_state.commit(committed);
+        vault_state.commit(back);
     } else {
-        vault_state.rev = committed.rev;
-        vault_state.latest.insert(committed.path.clone(), committed);
+        vault_state.commit(committed);
     }
 }
 
@@ -966,7 +1021,9 @@ fn read_body(reader: &mut dyn Read) -> Result<Vec<u8>, u64> {
 
 /// One write's fate, shared by the single-file endpoints and the batch one.
 enum Applied {
-    Done { rev: u64, hash: Option<String> },
+    /// `chain` is the vault's chain at `rev` once the write has landed (or
+    /// already stood there, for same-bytes writes).
+    Done { rev: u64, hash: Option<String>, chain: String },
     Conflict { hash: Option<String> },
 }
 
@@ -990,6 +1047,7 @@ fn apply_put(
         return Ok(Applied::Done {
             rev: vault_state.rev,
             hash: Some(hash),
+            chain: chain_at(&vault_state.chains, vault_state.rev),
         });
     }
     let dir = state.vault_dir(vault);
@@ -1007,11 +1065,12 @@ fn apply_put(
         roll_back(vault_state, &dir, entry, current);
         return Err(());
     }
-    vault_state.rev = entry.rev;
-    vault_state.latest.insert(path.to_owned(), entry);
+    let rev = entry.rev;
+    vault_state.commit(entry);
     Ok(Applied::Done {
-        rev: vault_state.rev,
+        rev,
         hash: Some(hash),
+        chain: chain_at(&vault_state.chains, rev),
     })
 }
 
@@ -1032,6 +1091,7 @@ fn apply_delete(
         return Ok(Applied::Done {
             rev: vault_state.rev,
             hash: None,
+            chain: chain_at(&vault_state.chains, vault_state.rev),
         });
     }
     let dir = state.vault_dir(vault);
@@ -1055,18 +1115,19 @@ fn apply_delete(
             return Err(());
         }
     }
-    vault_state.rev = entry.rev;
-    vault_state.latest.insert(path.to_owned(), entry);
+    let rev = entry.rev;
+    vault_state.commit(entry);
     Ok(Applied::Done {
-        rev: vault_state.rev,
+        rev,
         hash: None,
+        chain: chain_at(&vault_state.chains, rev),
     })
 }
 
 fn applied_response(applied: &Applied) -> Response<std::io::Cursor<Vec<u8>>> {
     match applied {
-        Applied::Done { rev, hash } => {
-            json_response(200, serde_json::json!({ "rev": rev, "hash": hash }))
+        Applied::Done { rev, hash, chain } => {
+            json_response(200, serde_json::json!({ "rev": rev, "hash": hash, "chain": chain }))
         }
         Applied::Conflict { hash } => conflict(hash),
     }
@@ -1074,8 +1135,8 @@ fn applied_response(applied: &Applied) -> Response<std::io::Cursor<Vec<u8>>> {
 
 fn applied_json(path: &str, applied: &Applied) -> serde_json::Value {
     match applied {
-        Applied::Done { rev, hash } => {
-            serde_json::json!({ "path": path, "status": "ok", "rev": rev, "hash": hash })
+        Applied::Done { rev, hash, chain } => {
+            serde_json::json!({ "path": path, "status": "ok", "rev": rev, "hash": hash, "chain": chain })
         }
         Applied::Conflict { hash } => {
             serde_json::json!({ "path": path, "status": "conflict", "hash": hash })
@@ -1123,7 +1184,7 @@ fn handle_delete(
     let Some(arc) = state.vault(vault, false) else {
         // An unknown vault is empty, so only a delete based on nothing matches.
         return if base.is_none() {
-            json_response(200, serde_json::json!({ "rev": 0, "hash": null }))
+            json_response(200, serde_json::json!({ "rev": 0, "hash": null, "chain": genesis_chain() }))
         } else {
             conflict(&None)
         };
@@ -1267,7 +1328,7 @@ fn handle_batch_write(
             return json_response_h(
                 headers,
                 200,
-                serde_json::json!({ "rev": 0, "results": results }),
+                serde_json::json!({ "rev": 0, "chain": genesis_chain(), "results": results }),
             );
         }
     };
@@ -1285,10 +1346,11 @@ fn handle_batch_write(
             Err(()) => return server_error(),
         }
     }
+    let chain = chain_at(&vault_state.chains, vault_state.rev);
     json_response_h(
         headers,
         200,
-        serde_json::json!({ "rev": vault_state.rev, "results": results }),
+        serde_json::json!({ "rev": vault_state.rev, "chain": chain, "results": results }),
     )
 }
 

@@ -121,11 +121,17 @@ pub struct RemoteFile {
 pub struct Changes {
     pub rev: u64,
     pub files: Vec<RemoteFile>,
-    /// The vault rev as an ETag (`"rev-M"`), when the server sent one:
-    /// sent back as `If-None-Match` on the next poll.
+    /// The vault rev as an ETag (`"rev-M-<chain>"` from a newer server,
+    /// `"rev-M"` from an older one), when the server sent one: sent back as
+    /// `If-None-Match` on the next poll.
     pub etag: String,
     /// The server answered 304: `since` already was its rev, nothing changed.
     pub not_modified: bool,
+    /// The server's hash chain at `rev` (SYNC.md), or empty from a server
+    /// that predates chains.
+    pub chain: String,
+    /// The server's hash chain at the `since` asked with, or empty as above.
+    pub since_chain: String,
 }
 
 /// One file to write in a batch (`bytes` None is a delete), with the hash
@@ -168,7 +174,9 @@ pub fn chunk_ops(ops: &[WriteOp], limit: usize) -> Vec<&[WriteOp]> {
 /// What a `PUT` or `DELETE` answers.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WriteOutcome {
-    Done { rev: u64, hash: Option<String> },
+    /// `chain` is the server's hash chain at `rev` (SYNC.md), or empty from
+    /// a server that predates chains.
+    Done { rev: u64, hash: Option<String>, chain: String },
     /// The server's hash isn't the base we sent: stop, and let the next pull sort it out.
     Conflict { hash: Option<String> },
 }
@@ -212,8 +220,16 @@ pub struct SyncState {
     pub vault: String,
     pub device: String,
     pub rev: u64,
-    /// The last changes ETag (`"rev-M"`), for the next poll's `If-None-Match`.
+    /// The last changes ETag, for the next poll's `If-None-Match`.
     pub etag: String,
+    /// The server's hash chain at `rev`, as a `changes` answer last reported
+    /// it (empty with an older server, which sends none).
+    pub chain: String,
+    /// The highest rev a push answer ever reported for this vault, and the
+    /// chain at it: proof the server once held that history, so a server now
+    /// below it (or with a different chain there) was restored (SYNC.md).
+    pub pushed_rev: u64,
+    pub pushed_chain: String,
     pub base: BTreeMap<String, String>,
     /// When the last sync finished, as seconds since the epoch.
     pub last: Option<i64>,
@@ -229,6 +245,9 @@ impl SyncState {
             device: device_name(),
             rev: 0,
             etag: String::new(),
+            chain: String::new(),
+            pushed_rev: 0,
+            pushed_chain: String::new(),
             base: BTreeMap::new(),
             last: None,
         };
@@ -245,6 +264,11 @@ impl SyncState {
                 (Some("device"), Some(v), _) => state.device = value(v, escaped),
                 (Some("rev"), Some(v), _) => state.rev = v.trim().parse().unwrap_or(0),
                 (Some("etag"), Some(v), _) => state.etag = value(v, escaped),
+                (Some("chain"), Some(v), _) => state.chain = value(v, escaped),
+                (Some("pushed"), Some(r), Some(c)) => {
+                    state.pushed_rev = r.trim().parse().unwrap_or(0);
+                    state.pushed_chain = value(c, escaped);
+                }
                 (Some("last"), Some(v), _) => state.last = v.trim().parse().ok(),
                 (Some("base"), Some(h), Some(p)) => {
                     let path = value(p, escaped);
@@ -273,6 +297,12 @@ impl SyncState {
         );
         if !self.etag.is_empty() {
             out.push_str(&format!("etag\t{}\n", escape_field(&self.etag)));
+        }
+        if !self.chain.is_empty() {
+            out.push_str(&format!("chain\t{}\n", escape_field(&self.chain)));
+        }
+        if self.pushed_rev > 0 || !self.pushed_chain.is_empty() {
+            out.push_str(&format!("pushed\t{}\t{}\n", self.pushed_rev, escape_field(&self.pushed_chain)));
         }
         if let Some(last) = self.last {
             out.push_str(&format!("last\t{last}\n"));
@@ -601,6 +631,59 @@ impl Outcome {
     }
 }
 
+/// Whether a `changes` answer says the server's history is not the one this
+/// state was built on (SYNC.md): its rev went backwards, the chain at our rev
+/// is a different one (it was restored and climbed back), or it no longer
+/// reaches a rev a push answer once reported — or reports a different chain
+/// there. Older servers send no chains, and only the rev checks apply then.
+fn restored(state: &SyncState, since: u64, changes: &Changes) -> bool {
+    if changes.rev < since {
+        return true;
+    }
+    if !state.chain.is_empty() && !changes.since_chain.is_empty() && changes.since_chain != state.chain {
+        return true;
+    }
+    if state.pushed_rev > 0 && changes.rev < state.pushed_rev {
+        return true;
+    }
+    if !state.pushed_chain.is_empty() {
+        if changes.rev == state.pushed_rev && !changes.chain.is_empty() && changes.chain != state.pushed_chain {
+            return true;
+        }
+        if since == state.pushed_rev && !changes.since_chain.is_empty() && changes.since_chain != state.pushed_chain {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a push answer's rev sits strictly inside this `changes` answer, so
+/// its chain here can't be compared with the one the push reported: ask again
+/// with `since` at that rev, whose answer reports the chain there.
+fn push_unverified(state: &SyncState, since: u64, changes: &Changes) -> bool {
+    state.pushed_rev > since && state.pushed_rev < changes.rev && !state.pushed_chain.is_empty() && !changes.chain.is_empty()
+}
+
+/// Forgets everything this state took from the server, so the next pull is a
+/// first sync from rev 0 (which keeps conflict copies, so nothing is lost).
+fn forget_history(state: &mut SyncState) {
+    state.rev = 0;
+    state.base.clear();
+    state.chain.clear();
+    state.pushed_rev = 0;
+    state.pushed_chain.clear();
+}
+
+/// Remembers the highest rev a push answer reported, and the chain at it.
+fn note_push(state: &mut SyncState, rev: u64, chain: &str) {
+    if rev > state.pushed_rev {
+        state.pushed_rev = rev;
+        state.pushed_chain = chain.to_owned();
+    } else if rev == state.pushed_rev && state.pushed_chain.is_empty() && !chain.is_empty() {
+        state.pushed_chain = chain.to_owned();
+    }
+}
+
 /// One sync: pull the server's changes, then push ours, as SYNC.md says. Pulling
 /// writes files and keeps conflict copies; rev and base are saved as it goes, so a
 /// failure part way loses nothing and the next try carries on.
@@ -619,17 +702,40 @@ pub fn sync_once(folder: &Path, state: &mut SyncState, server: &dyn Server) -> R
         if !changes.etag.is_empty() {
             state.etag = changes.etag.clone();
         }
-        if changes.rev < since {
-            // The server's rev went backwards (it was reset or replaced):
-            // forget ours and start again, so nothing there is skipped for good.
-            state.rev = 0;
-            state.base.clear();
+        if restored(&state, since, &changes) {
+            // The server was reset or restored from an older backup: forget
+            // ours and start again, so nothing there is skipped for good.
+            forget_history(&mut *state);
             since = 0;
             save_state(folder, state);
             continue;
         }
+        if push_unverified(&state, since, &changes) {
+            // A push answer once reported a rev inside this answer: ask for
+            // the chain there before trusting the base that push built.
+            let probe = server.changes(&state.vault, state.pushed_rev, "")?;
+            if probe.rev < state.pushed_rev || (!probe.since_chain.is_empty() && probe.since_chain != state.pushed_chain) {
+                forget_history(&mut *state);
+                since = 0;
+                save_state(folder, state);
+                continue;
+            }
+        }
+        if state.pushed_rev > 0 && state.pushed_rev <= changes.rev {
+            // The server's rev reaches the push proof, and the comparisons
+            // above passed (or a probe just verified the chain there).
+            state.pushed_rev = 0;
+            state.pushed_chain.clear();
+        }
         // Files to fetch, in batches; a 304 answer has none to fetch.
         let mut pending: Vec<Pending> = vec![];
+        let mut raced = false;
+        // The base as this round found it, restored if the round races: files
+        // applied before the raced one are already on disk (the next pull
+        // records them again as Already), but the base must not claim past
+        // the unmoved rev — a server restored in between would then skip
+        // them for good instead of re-deciding them.
+        let round_base = state.base.clone();
         for remote in &changes.files {
             if !is_syncable(&remote.path) {
                 continue;
@@ -645,8 +751,9 @@ pub fn sync_once(folder: &Path, state: &mut SyncState, server: &dyn Server) -> R
                     match &remote.hash {
                         Some(_) => {
                             pending.push(Pending { remote: remote.clone(), local_bytes, force });
-                            if pending.len() >= PULL_CHUNK {
-                                apply_pending(folder, state, server, &mut pending, &when, &mut out)?;
+                            if pending.len() >= PULL_CHUNK && apply_pending(folder, state, server, &mut pending, &when, &mut out)? {
+                                raced = true;
+                                break;
                             }
                         }
                         None => {
@@ -662,8 +769,24 @@ pub fn sync_once(folder: &Path, state: &mut SyncState, server: &dyn Server) -> R
                 }
             }
         }
-        apply_pending(folder, state, server, &mut pending, &when, &mut out)?;
+        if !raced && apply_pending(folder, state, server, &mut pending, &when, &mut out)? {
+            raced = true;
+        }
+        if raced {
+            // Another device pushed (or deleted) a file between the changes
+            // answer and its fetch, so fetched bytes weren't the listed ones.
+            // That file wasn't applied and nothing here overwrote or deleted
+            // it; rev and base stay where they were, so the next round pulls
+            // the new version. Incomplete until a round finishes clean.
+            out.complete = false;
+            state.base = round_base;
+            save_state(folder, state);
+            continue;
+        }
         state.rev = changes.rev;
+        if !changes.chain.is_empty() {
+            state.chain.clone_from(&changes.chain);
+        }
         since = changes.rev;
         save_state(folder, state);
 
@@ -702,7 +825,8 @@ pub fn sync_once(folder: &Path, state: &mut SyncState, server: &dyn Server) -> R
         let outcomes = if ops.is_empty() { vec![] } else { server.write_many(&state.vault, &ops)? };
         for ((op, mine), outcome) in ops.iter().zip(&mines).zip(outcomes) {
             match outcome {
-                WriteOutcome::Done { .. } => {
+                WriteOutcome::Done { rev, chain, .. } => {
+                    note_push(&mut *state, rev, &chain);
                     match mine {
                         Some(h) => drop(state.base.insert(op.path.clone(), h.clone())),
                         None => drop(state.base.remove(&op.path)),
@@ -712,6 +836,12 @@ pub fn sync_once(folder: &Path, state: &mut SyncState, server: &dyn Server) -> R
                 }
                 WriteOutcome::Conflict { .. } => stopped = true,
             }
+        }
+        if pushed {
+            // Save the base and push proof now: if the confirming pull below
+            // never arrives, the next sync still knows what the server once
+            // reported, instead of trusting this base blindly (SYNC.md).
+            save_state(folder, state);
         }
         if stopped {
             out.complete = false;
@@ -742,7 +872,12 @@ struct Pending {
 
 /// Fetches a batch of pending files in one round trip (or a few, past the
 /// server's cap) and applies them: conflict copies kept from what's here
-/// now, then the server's bytes written in.
+/// now, then the server's bytes written in. True when the server moved on
+/// mid-fetch — another device pushed a newer version of a file, or deleted
+/// it, between the `changes` answer and this fetch, so the bytes that came
+/// down aren't the listed ones (or aren't there): that file is left alone
+/// here (nothing overwritten or deleted) and the caller goes round again,
+/// rev unmoved, so the next pull picks up the new version.
 fn apply_pending(
     folder: &Path,
     state: &mut SyncState,
@@ -750,22 +885,25 @@ fn apply_pending(
     pending: &mut Vec<Pending>,
     when: &str,
     out: &mut Outcome,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if pending.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let paths: Vec<String> = pending.iter().map(|p| p.remote.path.clone()).collect();
     let fetched = server.fetch_many(&state.vault, &paths)?;
     if fetched.len() != pending.len() {
         return Err("the server sent the wrong number of files".into());
     }
+    let mut raced = false;
     for (item, bytes) in pending.drain(..).zip(fetched) {
         let want = item.remote.hash.as_deref().unwrap_or_default();
         let Some(bytes) = bytes else {
-            return Err(format!("{} is on the server's list but not there", item.remote.path));
+            raced = true;
+            break;
         };
         if hash(&bytes) != want {
-            return Err(format!("{} came down different from its hash", item.remote.path));
+            raced = true;
+            break;
         }
         let kept = keep_copy(folder, &item.remote.path, &item.local_bytes, &item.remote.hash, item.force, &state.device, when)?;
         write_local(folder, &item.remote.path, &bytes).map_err(|e| format!("couldn't write {}: {e}", item.remote.path))?;
@@ -775,7 +913,8 @@ fn apply_pending(
             out.conflicts.push(item.remote.path.clone());
         }
     }
-    Ok(())
+    pending.clear();
+    Ok(raced)
 }
 
 fn record(base: &mut BTreeMap<String, String>, path: &str, hash: &Option<String>) {
@@ -1205,7 +1344,8 @@ async fn write_many_web(state: &SyncState, token: &str, ops: &[WriteOp]) -> Resu
     Ok(outcomes)
 }
 
-/// Applies one batch of fetched files in a browser, as `apply_pending` does.
+/// Applies one batch of fetched files in a browser, as `apply_pending` does
+/// (true when the server moved on mid-fetch, as there).
 #[cfg(target_arch = "wasm32")]
 async fn apply_pending_web(
     folder: &Path,
@@ -1214,22 +1354,25 @@ async fn apply_pending_web(
     pending: &mut Vec<Pending>,
     when: &str,
     out: &mut Outcome,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if pending.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let paths: Vec<String> = pending.iter().map(|p| p.remote.path.clone()).collect();
     let fetched = fetch_many_web(state, token, &paths).await?;
     if fetched.len() != pending.len() {
         return Err("the server sent the wrong number of files".into());
     }
+    let mut raced = false;
     for (item, bytes) in pending.drain(..).zip(fetched) {
         let want = item.remote.hash.as_deref().unwrap_or_default();
         let Some(bytes) = bytes else {
-            return Err(format!("{} is on the server's list but not there", item.remote.path));
+            raced = true;
+            break;
         };
         if hash(&bytes) != want {
-            return Err(format!("{} came down different from its hash", item.remote.path));
+            raced = true;
+            break;
         }
         let kept = keep_copy(folder, &item.remote.path, &item.local_bytes, &item.remote.hash, item.force, &state.device, when)?;
         write_local(folder, &item.remote.path, &bytes).map_err(|e| format!("couldn't write {}: {e}", item.remote.path))?;
@@ -1239,7 +1382,8 @@ async fn apply_pending_web(
             out.conflicts.push(item.remote.path.clone());
         }
     }
-    Ok(())
+    pending.clear();
+    Ok(raced)
 }
 
 /// One sync in a browser: `sync_once`'s decisions, with each request awaited instead of
@@ -1258,10 +1402,16 @@ async fn sync_web(folder: &Path, mut state: SyncState, token: &str) -> Result<Ou
         let (status, bytes, got_etag) = http_h("GET", &url, token, None, None, &extra).await?;
         let changes = match status {
             // A 304's rev is the `since` we polled with, the server's rev by SYNC.md.
-            304 => Changes { rev: since, files: vec![], etag: if got_etag.is_empty() { was_etag } else { got_etag }, not_modified: true },
+            304 => Changes { rev: since, files: vec![], etag: if got_etag.is_empty() { was_etag } else { got_etag }, not_modified: true, chain: String::new(), since_chain: String::new() },
             200 => {
                 let mut c = parse_changes(&bytes)?;
-                c.etag = if got_etag.is_empty() { format!("\"rev-{}\"", c.rev) } else { got_etag };
+                c.etag = if !got_etag.is_empty() {
+                    got_etag
+                } else if c.chain.is_empty() {
+                    format!("\"rev-{}\"", c.rev)
+                } else {
+                    format!("\"rev-{}-{}\"", c.rev, c.chain)
+                };
                 c
             }
             401 => return Err("the server said the token isn't one of its devices".into()),
@@ -1270,14 +1420,33 @@ async fn sync_web(folder: &Path, mut state: SyncState, token: &str) -> Result<Ou
         if !changes.etag.is_empty() {
             state.etag = changes.etag.clone();
         }
-        if changes.rev < since {
-            state.rev = 0;
-            state.base.clear();
+        if restored(&state, since, &changes) {
+            forget_history(&mut state);
             since = 0;
             save_state(folder, &state);
             continue;
         }
+        if push_unverified(&state, since, &changes) {
+            let url = url_for(&state, &format!("changes?since={}", state.pushed_rev));
+            let (status, bytes) = http("GET", &url, token, None, None).await?;
+            let probe = match status {
+                200 => parse_changes(&bytes)?,
+                _ => Changes { rev: state.pushed_rev, files: vec![], etag: String::new(), not_modified: true, chain: String::new(), since_chain: String::new() },
+            };
+            if probe.rev < state.pushed_rev || (!probe.since_chain.is_empty() && probe.since_chain != state.pushed_chain) {
+                forget_history(&mut state);
+                since = 0;
+                save_state(folder, &state);
+                continue;
+            }
+        }
+        if state.pushed_rev > 0 && state.pushed_rev <= changes.rev {
+            state.pushed_rev = 0;
+            state.pushed_chain.clear();
+        }
         let mut pending: Vec<Pending> = vec![];
+        let mut raced = false;
+        let round_base = state.base.clone();
         for remote in &changes.files {
             if !is_syncable(&remote.path) {
                 continue;
@@ -1293,8 +1462,9 @@ async fn sync_web(folder: &Path, mut state: SyncState, token: &str) -> Result<Ou
                     match &remote.hash {
                         Some(_) => {
                             pending.push(Pending { remote: remote.clone(), local_bytes, force });
-                            if pending.len() >= PULL_CHUNK {
-                                apply_pending_web(folder, &mut state, token, &mut pending, &when, &mut out).await?;
+                            if pending.len() >= PULL_CHUNK && apply_pending_web(folder, &mut state, token, &mut pending, &when, &mut out).await? {
+                                raced = true;
+                                break;
                             }
                         }
                         None => {
@@ -1310,8 +1480,19 @@ async fn sync_web(folder: &Path, mut state: SyncState, token: &str) -> Result<Ou
                 }
             }
         }
-        apply_pending_web(folder, &mut state, token, &mut pending, &when, &mut out).await?;
+        if !raced && apply_pending_web(folder, &mut state, token, &mut pending, &when, &mut out).await? {
+            raced = true;
+        }
+        if raced {
+            out.complete = false;
+            state.base = round_base;
+            save_state(folder, &state);
+            continue;
+        }
         state.rev = changes.rev;
+        if !changes.chain.is_empty() {
+            state.chain.clone_from(&changes.chain);
+        }
         since = changes.rev;
         save_state(folder, &state);
 
@@ -1351,7 +1532,8 @@ async fn sync_web(folder: &Path, mut state: SyncState, token: &str) -> Result<Ou
         let outcomes = if ops.is_empty() { vec![] } else { write_many_web(&state, token, &ops).await? };
         for (index, outcome) in outcomes.into_iter().enumerate() {
             match outcome {
-                WriteOutcome::Done { .. } => {
+                WriteOutcome::Done { rev, chain, .. } => {
+                    note_push(&mut state, rev, &chain);
                     match &mines[index] {
                         Some(h) => drop(state.base.insert(ops[index].path.clone(), h.clone())),
                         None => drop(state.base.remove(&ops[index].path)),
@@ -1361,6 +1543,9 @@ async fn sync_web(folder: &Path, mut state: SyncState, token: &str) -> Result<Ou
                 }
                 WriteOutcome::Conflict { .. } => stopped = true,
             }
+        }
+        if pushed {
+            save_state(folder, &state);
         }
         if stopped {
             out.complete = false;
@@ -1398,7 +1583,14 @@ fn parse_changes(bytes: &[u8]) -> Result<Changes, String> {
         };
         files.push(RemoteFile { path: path.to_owned(), hash, rev: entry.get("rev").and_then(|v| v.as_u64()).unwrap_or(0) });
     }
-    Ok(Changes { rev, files, etag: String::new(), not_modified: false })
+    // Chains are newer than the rest of the answer: older servers omit
+    // them, which reads as empty here and below.
+    let chain_of = |key: &str| match value.get(key) {
+        Some(serde_json::Value::String(s)) => Ok(s.to_ascii_lowercase()),
+        None => Ok(String::new()),
+        _ => Err(bad(key)),
+    };
+    Ok(Changes { rev, files, etag: String::new(), not_modified: false, chain: chain_of("chain")?, since_chain: chain_of("since_chain")? })
 }
 
 /// One entry of a batched read answer (SYNC.md): `body` None where the
@@ -1452,8 +1644,13 @@ fn parse_batch_write(bytes: &[u8]) -> Result<Vec<WriteOutcome>, String> {
             _ => return Err(bad("a result with no hash")),
         };
         let rev = entry.get("rev").and_then(|v| v.as_u64()).unwrap_or(0);
+        let chain = match entry.get("chain") {
+            Some(serde_json::Value::String(s)) => s.to_ascii_lowercase(),
+            None => String::new(),
+            _ => return Err(bad("a result with a bad chain")),
+        };
         match entry.get("status").and_then(|v| v.as_str()) {
-            Some("ok") => outcomes.push(WriteOutcome::Done { rev, hash }),
+            Some("ok") => outcomes.push(WriteOutcome::Done { rev, hash, chain }),
             Some("conflict") => outcomes.push(WriteOutcome::Conflict { hash }),
             _ => return Err(bad("a result with no status")),
         }
@@ -1486,8 +1683,9 @@ fn parse_write(status: u16, bytes: &[u8]) -> Result<WriteOutcome, String> {
     let value: serde_json::Value = serde_json::from_slice(bytes).unwrap_or(serde_json::Value::Null);
     let hash = value.get("hash").and_then(|v| v.as_str()).map(str::to_owned);
     let rev = value.get("rev").and_then(|v| v.as_u64()).unwrap_or(0);
+    let chain = value.get("chain").and_then(|v| v.as_str()).unwrap_or_default().to_ascii_lowercase();
     match status {
-        200 => Ok(WriteOutcome::Done { rev, hash }),
+        200 => Ok(WriteOutcome::Done { rev, hash, chain }),
         409 => Ok(WriteOutcome::Conflict { hash }),
         401 => Err("the server said the token isn't one of its devices".into()),
         404 => Err("the server doesn't have that vault or file".into()),
@@ -1557,7 +1755,7 @@ impl Server for UreqServer {
                 changes.etag = got_etag;
                 Ok(changes)
             }
-            304 => Ok(Changes { rev: since, files: vec![], etag: etag.to_owned(), not_modified: true }),
+            304 => Ok(Changes { rev: since, files: vec![], etag: etag.to_owned(), not_modified: true, chain: String::new(), since_chain: String::new() }),
             401 => Err("the server said the token isn't one of its devices".into()),
             code => Err(format!("the server answered {code} for its changes")),
         }
@@ -1782,6 +1980,9 @@ mod tests {
         state.vault = "My Journal".into();
         state.device = "Desktop".into();
         state.rev = 7;
+        state.chain = "abc123".into();
+        state.pushed_rev = 9;
+        state.pushed_chain = "def456".into();
         state.last = Some(42);
         state.base.insert("Notes/My Bread.whorl".into(), "abc".into());
         state.save(&folder).unwrap();
@@ -1820,14 +2021,35 @@ mod tests {
         files: BTreeMap<String, Vec<u8>>,
         log: Vec<RemoteFile>,
         rev: u64,
+        chains: Vec<String>,
         /// Move this onto the server the first time a put is tried, to force a 409.
         hijack: Option<(String, Vec<u8>)>,
     }
 
     impl FakeInner {
+        fn chain_at(&self, rev: u64) -> String {
+            self.chains.get(rev as usize).cloned().unwrap_or_else(|| self.chains.last().cloned().unwrap_or_else(|| hash(b"")))
+        }
+
+        fn append_chain(&mut self, path: &str, entry_hash: Option<&str>) {
+            let prev = self.chain_at(self.rev - 1);
+            let chain = hash(format!("{prev}\n{}\n{path}\n{}", self.rev, entry_hash.unwrap_or("")).as_bytes());
+            if self.chains.len() == self.rev as usize {
+                self.chains.push(chain);
+            } else if self.chains.len() > self.rev as usize {
+                self.chains[self.rev as usize] = chain;
+            } else {
+                while self.chains.len() < self.rev as usize {
+                    self.chains.push(prev.clone());
+                }
+                self.chains.push(chain);
+            }
+        }
+
         fn seed(&mut self, path: &str, bytes: &[u8]) {
             self.rev += 1;
             self.log.push(RemoteFile { path: path.into(), hash: Some(hash(bytes)), rev: self.rev });
+            self.append_chain(path, Some(&hash(bytes)));
             self.files.insert(path.into(), bytes.to_vec());
         }
 
@@ -1838,7 +2060,7 @@ mod tests {
 
     impl Fake {
         fn new() -> Fake {
-            Fake { inner: std::sync::Mutex::new(FakeInner { files: BTreeMap::new(), log: vec![], rev: 0, hijack: None }) }
+            Fake { inner: std::sync::Mutex::new(FakeInner { files: BTreeMap::new(), log: vec![], rev: 0, chains: vec![hash(b"")], hijack: None }) }
         }
 
         fn seed(&self, path: &str, text: &str) {
@@ -1850,7 +2072,20 @@ mod tests {
             inner.rev += 1;
             let rev = inner.rev;
             inner.log.push(RemoteFile { path: path.into(), hash: None, rev });
+            inner.append_chain(path, None);
             inner.files.remove(path);
+        }
+
+        fn chain_at(&self, rev: u64) -> String {
+            self.inner.lock().unwrap().chain_at(rev)
+        }
+
+        fn reset(&self) {
+            let mut inner = self.inner.lock().unwrap();
+            inner.files.clear();
+            inner.log.clear();
+            inner.rev = 0;
+            inner.chains = vec![hash(b"")];
         }
 
         fn files(&self) -> BTreeMap<String, Vec<u8>> {
@@ -1865,9 +2100,9 @@ mod tests {
     impl Server for Fake {
         fn changes(&self, _vault: &str, since: u64, etag: &str) -> Result<Changes, String> {
             let inner = self.inner.lock().unwrap();
-            let mine = format!("\"rev-{}\"", inner.rev);
+            let mine = format!("\"rev-{}-{}\"", inner.rev, inner.chain_at(inner.rev));
             if since == inner.rev && etag == mine {
-                return Ok(Changes { rev: since, files: vec![], etag: mine, not_modified: true });
+                return Ok(Changes { rev: since, files: vec![], etag: mine, not_modified: true, chain: inner.chain_at(since), since_chain: inner.chain_at(since) });
             }
             let mut latest: BTreeMap<String, RemoteFile> = BTreeMap::new();
             for entry in &inner.log {
@@ -1877,7 +2112,7 @@ mod tests {
             }
             let mut files: Vec<_> = latest.into_values().collect();
             files.sort_by_key(|f| f.rev);
-            Ok(Changes { rev: inner.rev, files, etag: mine, not_modified: false })
+            Ok(Changes { rev: inner.rev, files, etag: mine, not_modified: false, chain: inner.chain_at(inner.rev), since_chain: inner.chain_at(since) })
         }
 
         fn fetch(&self, _vault: &str, path: &str) -> Result<Option<Vec<u8>>, String> {
@@ -1894,10 +2129,10 @@ mod tests {
                 return Ok(WriteOutcome::Conflict { hash: current });
             }
             if current.as_deref() == Some(hash(bytes).as_str()) {
-                return Ok(WriteOutcome::Done { rev: inner.rev, hash: current });
+                return Ok(WriteOutcome::Done { rev: inner.rev, hash: current, chain: inner.chain_at(inner.rev) });
             }
             inner.seed(path, bytes);
-            Ok(WriteOutcome::Done { rev: inner.rev, hash: Some(hash(bytes)) })
+            Ok(WriteOutcome::Done { rev: inner.rev, hash: Some(hash(bytes)), chain: inner.chain_at(inner.rev) })
         }
 
         fn erase(&self, _vault: &str, path: &str, base: Option<&str>) -> Result<WriteOutcome, String> {
@@ -1907,13 +2142,14 @@ mod tests {
                 return Ok(WriteOutcome::Conflict { hash: current });
             }
             if current.is_none() {
-                return Ok(WriteOutcome::Done { rev: inner.rev, hash: None });
+                return Ok(WriteOutcome::Done { rev: inner.rev, hash: None, chain: inner.chain_at(inner.rev) });
             }
             inner.rev += 1;
             let rev = inner.rev;
             inner.log.push(RemoteFile { path: path.into(), hash: None, rev });
+            inner.append_chain(path, None);
             inner.files.remove(path);
-            Ok(WriteOutcome::Done { rev: inner.rev, hash: None })
+            Ok(WriteOutcome::Done { rev: inner.rev, hash: None, chain: inner.chain_at(inner.rev) })
         }
     }
 
@@ -2234,13 +2470,8 @@ mod tests {
         let mut state = state_for(&folder);
         sync_once(&folder, &mut state, &server).unwrap();
         // The server is reset and rebuilt: rev 1, holding a new A and no B.
-        {
-            let mut inner = server.inner.lock().unwrap();
-            inner.files.clear();
-            inner.log.clear();
-            inner.rev = 0;
-            inner.seed("Notes/A.whorl", b"# A\n\nReset.\n");
-        }
+        server.reset();
+        server.seed("Notes/A.whorl", "# A\n\nReset.\n");
         let out = sync_once(&folder, &mut state, &server).unwrap();
         assert!(out.complete);
         assert_eq!(crate::vfs::read_to_string(folder.join("Notes/A.whorl")).unwrap(), "# A\n\nReset.\n");
@@ -2248,6 +2479,174 @@ mod tests {
         assert_eq!(server.files()["Notes/B.whorl"], b"# B\n\nOne.\n");
         assert!(server.files().values().any(|b| b.starts_with(b"# A (conflict")));
         assert_eq!(state.rev, server.rev());
+        crate::vfs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_server_restored_and_climbed_back_to_our_rev_starts_again() {
+        let folder = temp("restore-climbed");
+        put(&folder, "Notes/A.whorl", "# A\n\nOne.\n");
+        put(&folder, "Notes/B.whorl", "# B\n\nOne.\n");
+        let server = Fake::new();
+        server.seed("Notes/A.whorl", "# A\n\nOne.\n");
+        server.seed("Notes/B.whorl", "# B\n\nOne.\n");
+        let mut state = state_for(&folder);
+        sync_once(&folder, &mut state, &server).unwrap();
+        assert_eq!(state.rev, 2);
+        // Restored from an older backup, then built back to rev 2 with a
+        // different history: the rev no longer says anything went backwards,
+        // but the chain at our rev is a different one.
+        server.reset();
+        server.seed("Notes/A.whorl", "# A\n\nReset.\n");
+        server.seed("Notes/C.whorl", "# C\n\nNew.\n");
+        let out = sync_once(&folder, &mut state, &server).unwrap();
+        assert!(out.complete, "{out:?}");
+        assert_eq!(crate::vfs::read_to_string(folder.join("Notes/A.whorl")).unwrap(), "# A\n\nReset.\n");
+        // A first sync again: the old A is kept as a copy, B goes back up.
+        assert!(server.files().values().any(|b| b.starts_with(b"# A (conflict")));
+        assert_eq!(server.files()["Notes/B.whorl"], b"# B\n\nOne.\n");
+        assert_eq!(state.rev, server.rev());
+        crate::vfs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_push_proof_catches_a_server_restored_to_zero_under_us() {
+        let folder = temp("push-proof");
+        put(&folder, "Notes/A.whorl", "# A\n\nMine.\n");
+        let server = Fake::new();
+        let mut state = state_for(&folder);
+        sync_once(&folder, &mut state, &server).unwrap();
+        // As if the push landed (rev 1) but the confirming pull never did:
+        // saved rev 0, a base claiming the file is up, and the push proof.
+        state.rev = 0;
+        state.chain = hash(b"");
+        state.etag.clear();
+        state.pushed_rev = 1;
+        state.pushed_chain = server.chain_at(1);
+        // The server is restored to rev 0, where the file isn't.
+        server.reset();
+        let out = sync_once(&folder, &mut state, &server).unwrap();
+        assert!(out.complete, "{out:?}");
+        assert_eq!(server.files()["Notes/A.whorl"], b"# A\n\nMine.\n");
+        assert_eq!(state.base["Notes/A.whorl"], hash(b"# A\n\nMine.\n"));
+        crate::vfs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_push_proof_catches_a_server_restored_and_rebuilt_past_it() {
+        let folder = temp("push-proof-rebuilt");
+        put(&folder, "Notes/A.whorl", "# A\n\nMine.\n");
+        let server = Fake::new();
+        let mut state = state_for(&folder);
+        sync_once(&folder, &mut state, &server).unwrap();
+        state.rev = 0;
+        state.chain = hash(b"");
+        state.etag.clear();
+        state.pushed_rev = 1;
+        state.pushed_chain = server.chain_at(1);
+        // Restored to 0 and rebuilt past rev 1 with other files: only asking
+        // for the chain at rev 1 shows our push never landed there.
+        server.reset();
+        server.seed("Notes/X.whorl", "# X\n\nTheirs.\n");
+        server.seed("Notes/Y.whorl", "# Y\n\nTheirs.\n");
+        let out = sync_once(&folder, &mut state, &server).unwrap();
+        assert!(out.complete, "{out:?}");
+        assert_eq!(server.files()["Notes/A.whorl"], b"# A\n\nMine.\n");
+        assert_eq!(state.base["Notes/A.whorl"], hash(b"# A\n\nMine.\n"));
+        crate::vfs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Pushes a newer version of the first fetched file the first time one is
+    /// fetched, as another device syncing between `changes` and the fetch.
+    struct PushOnFetch {
+        server: Fake,
+        fired: std::cell::Cell<bool>,
+    }
+
+    impl Server for PushOnFetch {
+        fn changes(&self, vault: &str, since: u64, etag: &str) -> Result<Changes, String> {
+            self.server.changes(vault, since, etag)
+        }
+        fn fetch(&self, vault: &str, path: &str) -> Result<Option<Vec<u8>>, String> {
+            self.server.fetch(vault, path)
+        }
+        fn fetch_many(&self, vault: &str, paths: &[String]) -> Result<Vec<Option<Vec<u8>>>, String> {
+            if self.fired.take() {
+                self.server.seed(&paths[0], "# Bread\n\nNewer.\n");
+            }
+            self.server.fetch_many(vault, paths)
+        }
+        fn put(&self, vault: &str, path: &str, bytes: &[u8], base: Option<&str>) -> Result<WriteOutcome, String> {
+            self.server.put(vault, path, bytes, base)
+        }
+        fn erase(&self, vault: &str, path: &str, base: Option<&str>) -> Result<WriteOutcome, String> {
+            self.server.erase(vault, path, base)
+        }
+    }
+
+    #[test]
+    fn a_fetch_raced_by_a_push_pulls_again_instead_of_failing() {
+        let folder = temp("fetch-race");
+        put(&folder, "Notes/Bread.whorl", "# Bread\n\nOne.\n");
+        let inner = Fake::new();
+        inner.seed("Notes/Bread.whorl", "# Bread\n\nOne.\n");
+        let server = PushOnFetch { server: inner, fired: std::cell::Cell::new(false) };
+        let mut state = state_for(&folder);
+        sync_once(&folder, &mut state, &server).unwrap();
+        server.server.seed("Notes/Bread.whorl", "# Bread\n\nTwo.\n");
+        server.fired.set(true);
+        let out = sync_once(&folder, &mut state, &server).unwrap();
+        assert!(out.complete, "{out:?}");
+        assert_eq!(crate::vfs::read_to_string(folder.join("Notes/Bread.whorl")).unwrap(), "# Bread\n\nNewer.\n");
+        assert!(out.conflicts.is_empty(), "{out:?}");
+        assert_eq!(state.rev, server.server.rev());
+        crate::vfs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Deletes the first fetched file on the server the first time one is
+    /// fetched, as another device deleting between `changes` and the fetch.
+    struct DeleteOnFetch {
+        server: Fake,
+        fired: std::cell::Cell<bool>,
+    }
+
+    impl Server for DeleteOnFetch {
+        fn changes(&self, vault: &str, since: u64, etag: &str) -> Result<Changes, String> {
+            self.server.changes(vault, since, etag)
+        }
+        fn fetch(&self, vault: &str, path: &str) -> Result<Option<Vec<u8>>, String> {
+            self.server.fetch(vault, path)
+        }
+        fn fetch_many(&self, vault: &str, paths: &[String]) -> Result<Vec<Option<Vec<u8>>>, String> {
+            if self.fired.take() {
+                self.server.seed_gone(&paths[0]);
+            }
+            self.server.fetch_many(vault, paths)
+        }
+        fn put(&self, vault: &str, path: &str, bytes: &[u8], base: Option<&str>) -> Result<WriteOutcome, String> {
+            self.server.put(vault, path, bytes, base)
+        }
+        fn erase(&self, vault: &str, path: &str, base: Option<&str>) -> Result<WriteOutcome, String> {
+            self.server.erase(vault, path, base)
+        }
+    }
+
+    #[test]
+    fn a_fetch_raced_by_a_delete_pulls_again_instead_of_failing() {
+        let folder = temp("fetch-race-delete");
+        put(&folder, "Notes/Bread.whorl", "# Bread\n\nOne.\n");
+        let inner = Fake::new();
+        inner.seed("Notes/Bread.whorl", "# Bread\n\nOne.\n");
+        let server = DeleteOnFetch { server: inner, fired: std::cell::Cell::new(false) };
+        let mut state = state_for(&folder);
+        sync_once(&folder, &mut state, &server).unwrap();
+        server.server.seed("Notes/Bread.whorl", "# Bread\n\nTwo.\n");
+        server.fired.set(true);
+        let out = sync_once(&folder, &mut state, &server).unwrap();
+        assert!(out.complete, "{out:?}");
+        // The raced round left the file alone; the next pull applied the delete.
+        assert!(!folder.join("Notes/Bread.whorl").exists());
+        assert_eq!(state.rev, server.server.rev());
         crate::vfs::remove_dir_all(folder).unwrap();
     }
 
@@ -2373,7 +2772,7 @@ mod tests {
         assert!(parse_batch_read(br#"{"files":[{"path":"x","hash":null,"body":"!!"}]}"#).is_err());
 
         let outcomes = parse_batch_write(br#"{"rev":9,"results":[{"path":"a","status":"ok","rev":8,"hash":"h"},{"path":"b","status":"conflict","hash":null}]}"#).unwrap();
-        assert_eq!(outcomes, vec![WriteOutcome::Done { rev: 8, hash: Some("h".into()) }, WriteOutcome::Conflict { hash: None }]);
+        assert_eq!(outcomes, vec![WriteOutcome::Done { rev: 8, hash: Some("h".into()), chain: String::new() }, WriteOutcome::Conflict { hash: None }]);
         assert!(parse_batch_write(br#"{"results":[{"path":"a","status":"weird"}]}"#).is_err());
     }
 
@@ -2430,7 +2829,7 @@ mod tests {
         assert_eq!(server.fetches.get(), 0);
         assert_eq!(server.write_batches.get(), 1);
         assert_eq!(server.puts.get(), 0);
-        assert_eq!(state.etag, format!("\"rev-{}\"", server.inner.rev()));
+        assert_eq!(state.etag, format!("\"rev-{}-{}\"", server.inner.rev(), server.inner.chain_at(server.inner.rev())));
         assert_eq!(SyncState::load(&folder).etag, state.etag);
         // An idle sync polls with that ETag and moves nothing.
         let again = sync_once(&folder, &mut state, &server).unwrap();

@@ -318,11 +318,13 @@ fn parse_lines(lines: &[&str], thought: bool) -> TextEdit {
         }
         if let Some(ticks) = fence_len(line) {
             let end = lines[i..].iter().position(|l| closes_fence(l, ticks)).map_or(lines.len(), |n| i + n);
-            if i == end {
-                b.line(Block::Code, None, "", false);
-            }
-            for code in &lines[i..end] {
-                b.line(Block::Code, None, code, false);
+            // A fence with nothing but space in it is nothing: as an empty code line it is dropped
+            // as a blank block when it stands alone, but written out when it shares a block with a
+            // table or a thought, so one page saves two different files. Drop it here, everywhere.
+            if lines[i..end].iter().any(|l| !l.trim().is_empty()) {
+                for code in &lines[i..end] {
+                    b.line(Block::Code, None, code, false);
+                }
             }
             i = end + 1;
             open = false;
@@ -364,7 +366,12 @@ fn parse_lines(lines: &[&str], thought: bool) -> TextEdit {
         // A box starts a list item, and a thought's first line, which is what a thought is.
         let boxed = matches!(block, Block::Bullet(_)) || (thought && block == Block::Paragraph && b.blocks.is_empty());
         if open && (block == Block::Paragraph || quote) {
-            b.text.push(' ');
+            // A lone `\` line has no words to join with a space; the line it breaks to is a
+            // soft line of its own below, and a joining space would sit at the end of this
+            // block's words, where the writer (a picture's, trimming it) cannot keep it.
+            if !(rest.is_empty() && broken) {
+                b.text.push(' ');
+            }
             parse_inline(rest.trim_start(), &mut b.text, &mut b.marks);
         } else {
             b.line(block, Some(rest), "", boxed);
@@ -379,7 +386,15 @@ fn parse_lines(lines: &[&str], thought: bool) -> TextEdit {
             i += 1;
             let (body, again) = break_at_end(next, lines.get(i));
             b.soft.push(b.blocks.len() as u32);
-            b.line(last, Some(body), "", false);
+            // A picture on a broken line is a picture still, held as it is written: read inline
+            // it would be the words `!alt` with a link, which is a picture only once it is
+            // written out and read back (and no picture at all for an empty alt, whose link
+            // has nothing to sit on).
+            if last == Block::Paragraph && picture(body.trim()).is_some() {
+                b.line(last, None, body.trim(), false);
+            } else {
+                b.line(last, Some(body), "", false);
+            }
             broken = again;
         }
     }
@@ -582,8 +597,9 @@ fn write_lines(edit: &TextEdit, entry: bool) -> String {
             _ if !line.block.is_list() => numbers = [0; 4],
             _ => {}
         }
-        // A picture's link is written as it is, its brackets and all.
-        if line.block == Block::Paragraph && !soft && picture(text.trim()).is_some() {
+        // A picture's link is written as it is, its brackets and all, on a broken line as on
+        // its own.
+        if line.block == Block::Paragraph && picture(text.trim()).is_some() {
             out.push_str(text.trim());
             continue;
         }
@@ -1250,6 +1266,15 @@ mod tests {
         stable("Roses\\\nViolets\\\nSugar\n\nNext\n");
         stable("> Roses\\\n> Violets\n\n* one\\\n  more\n* two\n");
         assert_eq!(parse("a\\\nb\n")[0].body.soft_breaks(), [1]);
+    }
+
+    #[test]
+    fn a_picture_after_a_soft_break_is_a_picture() {
+        // A picture line after a `\` break was read inline, as `!alt` with a link: a picture
+        // only after a save, and not at all with an empty alt, whose link has nothing to sit on.
+        stable("\\\n![alt text](Attachments/x.png)\n");
+        stable("\\\n![](Attachments/x.png)\n");
+        stable("words\\\n![alt text](Attachments/x.png)\n");
     }
 
     #[test]

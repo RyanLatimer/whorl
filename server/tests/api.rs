@@ -16,6 +16,16 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// The chain at rev 0 (SYNC.md): SHA-256 of nothing.
+fn genesis_chain() -> String {
+    sha256_hex(b"")
+}
+
+/// One chain step over a log entry, as SYNC.md defines it.
+fn chain_step(prev: &str, rev: u64, path: &str, hash: Option<&str>) -> String {
+    sha256_hex(format!("{prev}\n{rev}\n{path}\n{}", hash.unwrap_or("")).as_bytes())
+}
+
 struct TestServer {
     child: Child,
     port: u16,
@@ -269,6 +279,9 @@ fn sync_flow() {
     let port = server.port;
     let day = b"# Sunday\n\nWalked to work.\n";
     let day_hash = sha256_hex(day);
+    let chain0 = genesis_chain();
+    let chain1 = chain_step(&chain0, 1, "2026-12-07.whorl", Some(&day_hash));
+    let chain2 = chain_step(&chain1, 2, "2026-12-07.whorl", None);
 
     // Auth: no token and a wrong token both get 401.
     assert_eq!(
@@ -302,7 +315,7 @@ fn sync_flow() {
         b"",
     );
     assert_eq!(empty.status, 200);
-    assert_eq!(empty.json(), serde_json::json!({ "rev": 0, "files": [] }));
+    assert_eq!(empty.json(), serde_json::json!({ "rev": 0, "chain": chain0, "since_chain": chain0, "files": [] }));
 
     // Put a new file.
     let put = request(
@@ -316,7 +329,7 @@ fn sync_flow() {
     assert_eq!(put.status, 200, "{}", put.text());
     assert_eq!(
         put.json(),
-        serde_json::json!({ "rev": 1, "hash": day_hash })
+        serde_json::json!({ "rev": 1, "hash": day_hash, "chain": chain1 })
     );
 
     // Vaults lists it, and the file is a plain vault on disk.
@@ -360,6 +373,7 @@ fn sync_flow() {
     );
     assert_eq!(same.status, 200);
     assert_eq!(same.json()["rev"], 1);
+    assert_eq!(same.json()["chain"], chain1, "same bytes make no new rev and no new chain step");
     let since_one = request(
         port,
         "GET",
@@ -370,7 +384,7 @@ fn sync_flow() {
     );
     assert_eq!(
         since_one.json(),
-        serde_json::json!({ "rev": 1, "files": [] })
+        serde_json::json!({ "rev": 1, "chain": chain1, "since_chain": chain1, "files": [] })
     );
 
     // Get returns the bytes and X-Hash.
@@ -401,7 +415,7 @@ fn sync_flow() {
     assert_eq!(
         changes.json(),
         serde_json::json!({
-            "rev": 1,
+            "rev": 1, "chain": chain1, "since_chain": chain0,
             "files": [{ "path": "2026-12-07.whorl", "hash": day_hash, "rev": 1 }]
         })
     );
@@ -429,7 +443,7 @@ fn sync_flow() {
     assert_eq!(deleted.status, 200, "{}", deleted.text());
     assert_eq!(
         deleted.json(),
-        serde_json::json!({ "rev": 2, "hash": null })
+        serde_json::json!({ "rev": 2, "hash": null, "chain": chain2 })
     );
     assert!(!on_disk.exists());
     let trashed = server
@@ -457,7 +471,7 @@ fn sync_flow() {
     assert_eq!(
         tombstone.json(),
         serde_json::json!({
-            "rev": 2,
+            "rev": 2, "chain": chain2, "since_chain": chain1,
             "files": [{ "path": "2026-12-07.whorl", "hash": null, "rev": 2 }]
         })
     );
@@ -473,7 +487,7 @@ fn sync_flow() {
         b"",
     );
     assert_eq!(again.status, 200, "{}", again.text());
-    assert_eq!(again.json(), serde_json::json!({ "rev": 2, "hash": null }));
+    assert_eq!(again.json(), serde_json::json!({ "rev": 2, "hash": null, "chain": chain2 }));
     let unknown_delete = request(
         port,
         "DELETE",
@@ -485,7 +499,7 @@ fn sync_flow() {
     assert_eq!(unknown_delete.status, 200);
     assert_eq!(
         unknown_delete.json(),
-        serde_json::json!({ "rev": 0, "hash": null })
+        serde_json::json!({ "rev": 0, "hash": null, "chain": chain0 })
     );
     let unknown_conflict = request(
         port,
@@ -565,9 +579,10 @@ fn sync_flow() {
         b"",
     );
     assert_eq!(put.status, 200, "{}", put.text());
+    let chain3 = chain_step(&chain2, 3, "Attachments/empty.png", Some(&empty_hash));
     assert_eq!(
         put.json(),
-        serde_json::json!({ "rev": 3, "hash": empty_hash })
+        serde_json::json!({ "rev": 3, "hash": empty_hash, "chain": chain3 })
     );
     let got = request(
         port,
@@ -816,10 +831,12 @@ fn disk_divergence_is_500_until_restart_adopts_it() {
         None,
         b"",
     );
+    let rebuilt1 = chain_step(&genesis_chain(), 1, "2026-12-07.whorl", Some(&sha256_hex(b"# Old\n")));
+    let rebuilt2 = chain_step(&rebuilt1, 2, "2026-12-07.whorl", Some(&new_hash));
     assert_eq!(
         changes.json(),
         serde_json::json!({
-            "rev": 2,
+            "rev": 2, "chain": rebuilt2, "since_chain": genesis_chain(),
             "files": [{ "path": "2026-12-07.whorl", "hash": new_hash, "rev": 2 }]
         })
     );
@@ -986,14 +1003,16 @@ fn batch_read_and_write() {
         { "path": "Notes/Bread.whorl", "base": null, "body": b64(note) },
         { "path": "Notes/Gone.whorl", "base": null, "body": null },
     ]});
+    let chain1 = chain_step(&genesis_chain(), 1, "2026-12-07.whorl", Some(&sha256_hex(day)));
+    let chain2 = chain_step(&chain1, 2, "Notes/Bread.whorl", Some(&sha256_hex(note)));
     let written = request(port, "POST", "/api/v/Journal/writes", auth, None, ops.to_string().as_bytes());
     assert_eq!(written.status, 200, "{}", written.text());
     assert_eq!(
         written.json(),
-        serde_json::json!({ "rev": 2, "results": [
-            { "path": "2026-12-07.whorl", "status": "ok", "rev": 1, "hash": sha256_hex(day) },
-            { "path": "Notes/Bread.whorl", "status": "ok", "rev": 2, "hash": sha256_hex(note) },
-            { "path": "Notes/Gone.whorl", "status": "ok", "rev": 2, "hash": null },
+        serde_json::json!({ "rev": 2, "chain": chain2, "results": [
+            { "path": "2026-12-07.whorl", "status": "ok", "rev": 1, "hash": sha256_hex(day), "chain": chain1 },
+            { "path": "Notes/Bread.whorl", "status": "ok", "rev": 2, "hash": sha256_hex(note), "chain": chain2 },
+            { "path": "Notes/Gone.whorl", "status": "ok", "rev": 2, "hash": null, "chain": chain2 },
         ]})
     );
 
@@ -1030,6 +1049,13 @@ fn batch_read_and_write() {
     assert_eq!(results[4]["status"], "ok");
     assert_eq!(results[4]["rev"], results[2]["rev"]);
     assert_eq!(written.json()["rev"], results[2]["rev"]);
+    // Each ok result carries the chain at its rev, and the batch the final one.
+    let chain3 = chain_step(&chain2, 3, "Notes/Bread.whorl", Some(&sha256_hex(note2)));
+    let chain4 = chain_step(&chain3, 4, "2026-12-07.whorl", None);
+    assert_eq!(results[0]["chain"], chain3);
+    assert_eq!(results[2]["chain"], chain4);
+    assert_eq!(results[4]["chain"], chain4);
+    assert_eq!(written.json()["chain"], chain4);
 
     for (path, body) in [
         ("/api/v/Journal/files", "{\"paths\":[\"notes.txt\"]}".to_string()),
@@ -1088,12 +1114,22 @@ fn changes_etag_and_gzip() {
         assert_eq!(put.status, 200, "{}", put.text());
     }
     let changes = request(port, "GET", "/api/v/Journal/changes?since=0", auth, None, b"");
-    assert_eq!(changes.headers.get("etag").map(String::as_str), Some("\"rev-30\""));
-    let poll = request_x(port, "GET", "/api/v/Journal/changes?since=30", auth, None, b"", &[("If-None-Match", "\"rev-30\"")]);
+    let mut chain30 = genesis_chain();
+    for n in 1..=30 {
+        chain30 = chain_step(&chain30, n, &format!("Notes/Page{n:02}.whorl"), Some(&sha256_hex(b"# Page\n\nSome text here.\n")));
+    }
+    assert_eq!(changes.json()["chain"], chain30);
+    assert_eq!(changes.json()["since_chain"], genesis_chain());
+    let etag30 = format!("\"rev-30-{chain30}\"");
+    assert_eq!(changes.headers.get("etag").map(String::as_str), Some(etag30.as_str()));
+    let poll = request_x(port, "GET", "/api/v/Journal/changes?since=30", auth, None, b"", &[("If-None-Match", etag30.as_str())]);
     assert_eq!(poll.status, 304);
     assert!(poll.body.is_empty());
-    assert_eq!(poll.headers.get("etag").map(String::as_str), Some("\"rev-30\""));
-    let behind = request_x(port, "GET", "/api/v/Journal/changes?since=0", auth, None, b"", &[("If-None-Match", "\"rev-30\"")]);
+    assert_eq!(poll.headers.get("etag").map(String::as_str), Some(etag30.as_str()));
+    // The older chain-less ETag form is still accepted for a poll.
+    let legacy = request_x(port, "GET", "/api/v/Journal/changes?since=30", auth, None, b"", &[("If-None-Match", "\"rev-30\"")]);
+    assert_eq!(legacy.status, 304);
+    let behind = request_x(port, "GET", "/api/v/Journal/changes?since=0", auth, None, b"", &[("If-None-Match", etag30.as_str())]);
     assert_eq!(behind.status, 200);
     let stale = request_x(port, "GET", "/api/v/Journal/changes?since=30", auth, None, b"", &[("If-None-Match", "\"rev-29\"")]);
     assert_eq!(stale.status, 200);

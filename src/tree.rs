@@ -242,7 +242,13 @@ impl Tree {
 
     /// Takes the thoughts under `id` out, into a tree of their own: `rest` if there is any, then
     /// `lead` with them under it. `id` itself is left with nothing under it.
-    pub fn lift(&mut self, id: Id, rest: Option<TextEdit>, lead: TextEdit) -> Tree {
+    pub fn lift(&mut self, id: Id, mut rest: Option<TextEdit>, mut lead: TextEdit) -> Tree {
+        // `rest` and `lead` are cut from, or made for, another block: their wikilink marks must
+        // say what their words are, as a slice's or a fresh block's would.
+        if let Some(rest) = &mut rest {
+            format::link_wikis(rest);
+        }
+        format::link_wikis(&mut lead);
         let mut out = Tree::empty();
         if let Some(rest) = rest {
             out.add(ROOT, usize::MAX, rest);
@@ -324,7 +330,12 @@ impl Tree {
     pub fn split(&mut self, id: Id) -> Id {
         let (a, b) = self[id].body.range();
         let len = self[id].body.text.len();
-        let (head, tail) = (slice(&self[id].body, 0..a), slice(&self[id].body, b..len));
+        let (mut head, mut tail) = (slice(&self[id].body, 0..a), slice(&self[id].body, b..len));
+        // Cutting inside a `[[wikilink]]` leaves each half with a truncated link mark over words
+        // that are no longer a link (or, at the cut, not yet one). Re-mark both halves, or the
+        // first save writes the brackets raw and the next escapes them, changing the file again.
+        format::link_wikis(&mut head);
+        format::link_wikis(&mut tail);
         self.node(id).body = head;
         let (parent, at) = (self[id].parent, self.place(id) + 1);
         let new = self.add(parent, at, tail);
@@ -345,7 +356,11 @@ impl Tree {
         let at = body.text.len();
         // Two sentences need a space between them; a word that was split doesn't.
         let gap = body.text.ends_with(['.', '?', '!', '…', '”']) && tail.text.starts_with(|c: char| !c.is_whitespace());
-        *body = glue(body, &tail, if gap { " " } else { "" });
+        let mut joined = glue(body, &tail, if gap { " " } else { "" });
+        // Gluing can join the two halves of a `[[wikilink]]` (or leave a truncated mark where a
+        // split cut one), so the joined block's marks are made to say what its words are.
+        format::link_wikis(&mut joined);
+        *body = joined;
         body.set_caret(at);
         self.remove(id);
         Some(into)
@@ -551,13 +566,37 @@ impl Tree {
                     let links: Vec<String> = body.marks().iter().filter_map(|m| m.mark.link_url()).map(str::to_owned).collect();
                     let web = |m: &MarkRange| m.mark.link_url().is_none_or(|u| matches!(Anchor::of(u), Anchor::Web(_)));
                     body.set_marks(body.marks().iter().filter(|m| web(m)).cloned().collect());
+                    // A picture line that followed a `\` break was read into the strand as the
+                    // words `!alt` with a link on them, not as a picture. Sliced out on its own
+                    // here it would be written as `![alt](…)`, read back as a picture, and only
+                    // then be one: make it the picture it is already written as, at once. The
+                    // link mark itself was never dropped (a local path is a web anchor); it is
+                    // the `!` and the link, taken together, that are the picture.
+                    if let Some(picture) = picture_edit(&body) {
+                        body = picture;
+                    }
                     if n == 0 && !s.title.is_empty() && !body.text.starts_with(&s.title) {
-                        body = glue(&TextEdit::new(s.title.clone()).rich(), &body, ". ");
-                        // Gluing reads the body's first block as prose: what was code with no
-                        // marks in it (a wikilink among it, say) is plain words now, so link
-                        // them as words are linked, or the first save escapes them and only
-                        // the next save lets them be links.
-                        format::link_wikis(&mut body);
+                        // A box is only a box at the start of an item or a thought's first line.
+                        // Gluing the title before a task's box with ". " puts the box mid-line,
+                        // where it is written as the literal `\[ \]` and read back as plain
+                        // words: the task is lost. A task first line therefore keeps its own
+                        // block, with the title as its own block above it, so the box stays at
+                        // the start of its item's words. (The body is added below, after the
+                        // title, and `at` becomes the body's block, which later paragraphs and
+                        // links from it belong under.)
+                        let task_first = body.pills().next().is_some_and(|(range, id)| range.start == 0 && crate::task::done(id).is_some());
+                        if task_first {
+                            let mut title = TextEdit::new(s.title.clone()).rich();
+                            format::link_wikis(&mut title);
+                            t.add(under, usize::MAX, title);
+                        } else {
+                            body = glue(&TextEdit::new(s.title.clone()).rich(), &body, ". ");
+                            // Gluing reads the body's first block as prose: what was code with no
+                            // marks in it (a wikilink among it, say) is plain words now, so link
+                            // them as words are linked, or the first save escapes them and only
+                            // the next save lets them be links.
+                            format::link_wikis(&mut body);
+                        }
                     }
                     // A tangent's later paragraphs stay part of the one thought.
                     if under != ROOT && n > 0 {
@@ -593,6 +632,22 @@ pub fn is_strands(source: &str) -> bool {
     source.lines().any(|l| l.starts_with("~~ ") && !l[3..].contains("~~"))
 }
 
+/// `body` as a picture, when it is nothing but `!` before a link that a picture line would
+/// carry: `!alt` linked to a local path. Its words become the picture's markdown, as a picture
+/// line is held, so that it is a picture on this read and not only after a save. A strand link,
+/// a web link, or a link that is only part of the words is left as it is.
+fn picture_edit(body: &TextEdit) -> Option<TextEdit> {
+    let alt = body.text.strip_prefix('!')?;
+    let mark = body.marks().iter().find(|m| m.start == 1 && m.end == body.text.len())?;
+    let url = mark.mark.link_url()?;
+    if !matches!(Anchor::of(url), Anchor::Web(_)) {
+        return None;
+    }
+    let raw = format!("![{alt}]({})", url.replace(')', "%29"));
+    format::picture(&raw)?;
+    Some(TextEdit::from_parts(raw, vec![], body.blocks().to_vec()).allow_color(true))
+}
+
 /// A block that's empty still has to be something for what came from it to be under.
 fn whole(s: String) -> String {
     if s.is_empty() { "\\".into() } else { s }
@@ -602,9 +657,14 @@ fn whole(s: String) -> String {
 /// introduces.
 fn hard_break(body: &TextEdit) -> Option<usize> {
     let lines = body.paragraphs();
-    let whole = |a: Block, b: Block| (a.is_list() && b.is_list()) || (matches!(a, Block::Code | Block::Quote) && a.same_kind(b));
+    // A table's rows are code lines too, but they are not a fence: the writer puts a blank line
+    // between a table and a fence (and after a fence, before a table), so the break between them
+    // starts a new block here, as it does on the next read. Two lines of one fence, or two rows
+    // of one table, are still one block.
+    let rows = format::table_rows(&lines, &body.text);
+    let whole = |i: usize, a: Block, b: Block| (a.is_list() && b.is_list()) || (matches!(a, Block::Code | Block::Quote) && a.same_kind(b) && (a != Block::Code || rows[i] == rows[i + 1]));
     let intro = |w: &[rune::ParagraphInfo]| w[0].block == Block::Paragraph && w[1].block.is_list() && !body.text[w[0].range.clone()].trim().is_empty();
-    lines.windows(2).find(|w| !w[1].soft_break && !whole(w[0].block, w[1].block) && !intro(w)).map(|w| w[0].range.end)
+    lines.windows(2).enumerate().find(|(i, w)| !w[1].soft_break && !whole(*i, w[0].block, w[1].block) && !intro(w)).map(|(_, w)| w[0].range.end)
 }
 
 /// `range` of some rich text, as its own.
@@ -616,6 +676,9 @@ pub fn slice(e: &TextEdit, range: Range<usize>) -> TextEdit {
     let (first, last) = (e.line_of_byte(range.start), e.line_of_byte(range.end));
     let soft = e.soft_breaks().iter().filter(|&&l| l as usize > first && l as usize <= last).map(|l| l - first as u32).collect();
     let mut out = TextEdit::from_parts(&e.text[range.clone()], marks.collect(), e.blocks()[first..=last].to_vec()).with_soft_breaks(soft).allow_color(true);
+    // A cut can truncate a wikilink's mark, or end where one begins: the slice's marks are made
+    // to say what its words are, as the text it came from was.
+    format::link_wikis(&mut out);
     out.clear_history();
     out
 }
@@ -628,6 +691,9 @@ fn glue(a: &TextEdit, b: &TextEdit, between: &str) -> TextEdit {
     blocks.extend(&b.blocks()[usize::from(!between.contains('\n'))..]);
     let soft = a.soft_breaks().iter().copied().chain(b.soft_breaks().iter().map(|l| l + lines)).collect();
     let mut out = TextEdit::from_parts(format!("{}{between}{}", a.text, b.text), marks.collect(), blocks).with_soft_breaks(soft).allow_color(true);
+    // Gluing can complete a wikilink across the join, complete one that a cut truncated, or
+    // turn a first line that was code into prose: the marks are made to say what the words are.
+    format::link_wikis(&mut out);
     out.clear_history();
     out
 }
@@ -681,6 +747,25 @@ mod tests {
     }
 
     #[test]
+    fn a_fence_after_a_table_is_settled_at_once() {
+        // An empty fence after a table (here unclosed, as a hand-written file may leave it) used
+        // to be written out on the first save, sharing the table's block, then dropped on the
+        // next: the blank line the writer puts before a fence made it a block of its own, and an
+        // empty block is dropped. An empty fence is nothing in any block, so it goes at once.
+        let t = Tree::parse("| a | b |\n| --- | :-: |\n```\n");
+        assert_eq!(t.source(), "| a | b |\n| --- | :-: |\n");
+        assert_eq!(Tree::parse(&t.source()).source(), t.source());
+        // A fence with code in it after a table is a block of its own from the first read, as
+        // the blank line before it makes it on the next.
+        let t = Tree::parse("| a | b |\n| --- | :-: |\n```\ncode\n```\n");
+        assert_eq!(t.paragraphs().len(), 2);
+        assert_eq!(t.source(), "| a | b |\n| --- | :-: |\n\n```\ncode\n```\n");
+        assert_eq!(Tree::parse(&t.source()).source(), t.source());
+        // In a thought an empty fence is nothing either, rather than kept only there.
+        assert_eq!(Tree::parse("Para.\n\n- thought\n  ```\n  ```\n").source(), "Para.\n\n- thought\n");
+    }
+
+    #[test]
     fn bullets_are_writing_and_dashes_are_thoughts() {
         let t = stable("One:\n\n* a\n  * b\n* c\n\n- thought\n\n  * d\n    * e\n  - kid\n- * f\n  * g\n\nTwo.\n");
         let shape: Vec<_> = texts(&t).into_iter().map(|(d, s)| format!("{d}{s}")).collect();
@@ -710,6 +795,22 @@ mod tests {
         assert_eq!(t.join(new), Some(p));
         assert_eq!(t.source(), before);
         assert_eq!(t[p].body.focus, 6);
+    }
+
+    #[test]
+    fn splitting_inside_a_wikilink_and_joining_back_leave_no_half_link() {
+        // Enter after the first `[`: neither half is a link, so both are written escaped at
+        // once, and the file is the same on the next save instead of gaining escapes then.
+        let mut t = Tree::parse("[[Bread]]\n");
+        let p = t.paragraphs()[0];
+        t.body(p).unwrap().set_caret(1);
+        let new = t.split(p);
+        assert_eq!(t.source(), "\\[\n\n\\[Bread\\]\\]\n");
+        assert_eq!(Tree::parse(&t.source()).source(), t.source());
+        // Backspace joining the halves makes the link whole again, marks and all.
+        assert_eq!(t.join(new), Some(p));
+        assert_eq!(t.source(), "[[Bread]]\n");
+        assert_eq!(Tree::parse(&t.source()).source(), t.source());
     }
 
     #[test]
@@ -744,6 +845,26 @@ mod tests {
         // wikilink in it is linked at once rather than escaped on the first save only.
         let t = Tree::parse("~~ a: A Title\n\n```\n[[Bread]] linked.\n```\n");
         assert_eq!(t.source(), "A Title. [[Bread]] linked.\n");
+        assert_eq!(Tree::parse(&t.source()).source(), t.source());
+    }
+
+    #[test]
+    fn a_strand_title_does_not_swallow_a_task_box() {
+        // The title gets its own block above the task, so the box stays at the start of its
+        // item instead of mid-line, written as a literal `\[ \]` and read back as plain words.
+        for (line, shown) in [("- [ ] open task\n", "A Title\n\n* [ ] open task\n"), ("- [x] done task\n", "A Title\n\n* [x] done task\n")] {
+            let t = Tree::parse(&format!("~~ strand-one: A Title\n{line}"));
+            assert_eq!(t.source(), shown, "{line:?}");
+            assert_eq!(Tree::parse(&t.source()).source(), t.source(), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_strand_picture_after_a_break_is_a_picture_at_once() {
+        // On the line after a lone `\`, the picture was read as the words `!alt text` with a
+        // link on them, and was a picture only after a save and reopen.
+        let t = Tree::parse("~~ strand-one: A Title\n\\\n![alt text](Attachments/x.png)\n");
+        assert!(t.order().iter().any(|&id| t.picture(id) == Some(("alt text", "Attachments/x.png"))), "{:?}", t.source());
         assert_eq!(Tree::parse(&t.source()).source(), t.source());
     }
 

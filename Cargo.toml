@@ -98,7 +98,11 @@ path = "tests/perf.rs"
 required-features = ["perf"]
 
 [dev-dependencies]
-tear-pbt = { git = "https://github.com/anomalyco/tear" }
+tear-pbt = { git = "https://github.com/anomalyco/tear", rev = "ab8703c1ab15d3626a98dd42e90226ad270f20b1" }
+# Pinned to the commit the `tear` CLI is installed from (README: Tear tests), so the
+# host protocol matches. tear-host serves the model tests in examples/tear/.
+tear-host = { git = "https://github.com/anomalyco/tear", rev = "ab8703c1ab15d3626a98dd42e90226ad270f20b1" }
+serde = { version = "1", features = ["derive"] }
 
 [dependencies]
 argon2 = "0.6"

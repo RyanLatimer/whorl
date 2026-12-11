@@ -14,6 +14,8 @@ struct Shared {
     files: BTreeMap<String, Vec<u8>>,
     log: Vec<(u64, String, Option<String>)>,
     rev: u64,
+    /// Hash chain over the log (SYNC.md): chains[r] is the chain at rev r.
+    chains: Vec<String>,
     /// Whether the batch endpoints exist (an older server answers 404).
     batch: bool,
     requests: usize,
@@ -22,12 +24,32 @@ struct Shared {
 
 impl Shared {
     fn blank() -> Shared {
-        Shared { files: BTreeMap::new(), log: vec![], rev: 0, batch: false, requests: 0, batch_requests: 0 }
+        Shared { files: BTreeMap::new(), log: vec![], rev: 0, chains: vec![hash(b"")], batch: false, requests: 0, batch_requests: 0 }
+    }
+
+    fn chain_at(&self, rev: u64) -> String {
+        self.chains.get(rev as usize).cloned().unwrap_or_else(|| self.chains.last().cloned().unwrap_or_else(|| hash(b"")))
+    }
+
+    fn append_chain(&mut self, path: &str, entry_hash: Option<&str>) {
+        let prev = self.chain_at(self.rev - 1);
+        let chain = hash(format!("{prev}\n{}\n{path}\n{}", self.rev, entry_hash.unwrap_or("")).as_bytes());
+        if self.chains.len() == self.rev as usize {
+            self.chains.push(chain);
+        } else if self.chains.len() > self.rev as usize {
+            self.chains[self.rev as usize] = chain;
+        } else {
+            while self.chains.len() < self.rev as usize {
+                self.chains.push(prev.clone());
+            }
+            self.chains.push(chain);
+        }
     }
 
     fn seed(&mut self, path: &str, bytes: &[u8]) {
         self.rev += 1;
         self.log.push((self.rev, path.into(), Some(hash(bytes))));
+        self.append_chain(path, Some(&hash(bytes)));
         self.files.insert(path.into(), bytes.to_vec());
     }
 
@@ -41,10 +63,10 @@ impl Shared {
             return (409, json_hash(&current));
         }
         if current.as_deref() == Some(hash(bytes).as_str()) {
-            return (200, format!("{{\"rev\":{},\"hash\":\"{}\"}}", self.rev, current.unwrap()));
+            return (200, format!("{{\"rev\":{},\"hash\":\"{}\",\"chain\":\"{}\"}}", self.rev, current.unwrap(), self.chain_at(self.rev)));
         }
         self.seed(path, bytes);
-        (200, format!("{{\"rev\":{},\"hash\":\"{}\"}}", self.rev, hash(bytes)))
+        (200, format!("{{\"rev\":{},\"hash\":\"{}\",\"chain\":\"{}\"}}", self.rev, hash(bytes), self.chain_at(self.rev)))
     }
 
     fn erase(&mut self, path: &str, base: Option<&str>) -> (u16, String) {
@@ -53,12 +75,13 @@ impl Shared {
             return (409, json_hash(&current));
         }
         if current.is_none() {
-            return (200, format!("{{\"rev\":{},\"hash\":null}}", self.rev));
+            return (200, format!("{{\"rev\":{},\"hash\":null,\"chain\":\"{}\"}}", self.rev, self.chain_at(self.rev)));
         }
         self.rev += 1;
         self.log.push((self.rev, path.into(), None));
+        self.append_chain(path, None);
         self.files.remove(path);
-        (200, format!("{{\"rev\":{},\"hash\":null}}", self.rev))
+        (200, format!("{{\"rev\":{},\"hash\":null,\"chain\":\"{}\"}}", self.rev, self.chain_at(self.rev)))
     }
 }
 
@@ -199,8 +222,9 @@ fn serve(listener: TcpListener, shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool
         state.requests += 1;
         match (method, segs.get(4).map(String::as_str)) {
             ("GET", Some("changes")) => {
-                let etag = format!("\"rev-{}\"", state.rev);
-                if since == state.rev && header("if-none-match") == Some(etag.as_str()) {
+                let etag = format!("\"rev-{}-{}\"", state.rev, state.chain_at(state.rev));
+                let legacy = format!("\"rev-{}\"", state.rev);
+                if since == state.rev && (header("if-none-match") == Some(etag.as_str()) || header("if-none-match") == Some(legacy.as_str())) {
                     answer_x(&mut stream, 304, b"", gzip_ok, &[("ETag", &etag)]);
                     continue;
                 }
@@ -218,8 +242,13 @@ fn serve(listener: TcpListener, shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool
                     })
                     .collect();
                 files.sort();
-                let body = format!("{{\"rev\":{},\"files\":[{}]}}", state.rev, files.join(","));
-                let etag = format!("\"rev-{}\"", state.rev);
+                let body = format!(
+                    "{{\"rev\":{},\"chain\":\"{}\",\"since_chain\":\"{}\",\"files\":[{}]}}",
+                    state.rev,
+                    state.chain_at(state.rev),
+                    state.chain_at(since),
+                    files.join(",")
+                );
                 answer_x(&mut stream, 200, body.as_bytes(), gzip_ok, &[("ETag", &etag)]);
             }
             ("GET", Some("file")) => {
@@ -277,7 +306,7 @@ fn serve(listener: TcpListener, shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool
                     result["status"] = serde_json::Value::String(if status == 200 { "ok" } else { "conflict" }.into());
                     results.push(result.to_string());
                 }
-                let text = format!("{{\"rev\":{},\"results\":[{}]}}", state.rev, results.join(","));
+                let text = format!("{{\"rev\":{},\"chain\":\"{}\",\"results\":[{}]}}", state.rev, state.chain_at(state.rev), results.join(","));
                 answer_x(&mut stream, 200, text.as_bytes(), gzip_ok, &[]);
             }
             _ => answer(&mut stream, 404, b"not found\n"),

@@ -89,6 +89,19 @@ linux/install.sh        # Linux: install it for your user
 
 Android needs the Android SDK (API 36) and JDK 17: `cd android && ./gradlew :app:assembleDebug`. See [android/README.md](android/README.md).
 
+### Tear tests
+
+[Tear](https://github.com/anomalyco/tear) looks for bugs two ways. Property tests in `tests/tear_props.rs` run with `cargo test`. Model tests in `examples/tear/` (`sync`: devices syncing against one server; `page`: a page edited and saved step by step) need the `tear` CLI, installed from the commit `Cargo.toml` pins `tear-host` to:
+
+```sh
+cargo install --locked --git https://github.com/anomalyco/tear --rev ab8703c1ab15d3626a98dd42e90226ad270f20b1 tear-cli
+cargo build --example tear
+tear test --host target/debug/examples/tear --runs 1000 --seed $RANDOM
+tear test --host target/debug/examples/tear --test sync --plant-bug   # must fail: no-loss
+```
+
+A failure prints its shortest steps and a `--replay tpbt1_…` command. Known bugs are skipped (`masked:` in the summary); `--masks run` fails on them.
+
 [Format](FORMAT.md) · [Sync protocol](SYNC.md) · [Roadmap](ROADMAP.md)
 
 Search is a port of T3 Code's, under the MIT License. Fonts (Geist) are under the SIL Open Font License.

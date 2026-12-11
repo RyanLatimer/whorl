@@ -3747,9 +3747,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tear-host"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=ab8703c1ab15d3626a98dd42e90226ad270f20b1#ab8703c1ab15d3626a98dd42e90226ad270f20b1"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tear-protocol",
+]
+
+[[package]]
 name = "tear-pbt"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/tear#ab8703c1ab15d3626a98dd42e90226ad270f20b1"
+source = "git+https://github.com/anomalyco/tear?rev=ab8703c1ab15d3626a98dd42e90226ad270f20b1#ab8703c1ab15d3626a98dd42e90226ad270f20b1"
 dependencies = [
  "serde_json",
  "tear-pbt-core",
@@ -3759,7 +3770,7 @@ dependencies = [
 [[package]]
 name = "tear-pbt-core"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/tear#ab8703c1ab15d3626a98dd42e90226ad270f20b1"
+source = "git+https://github.com/anomalyco/tear?rev=ab8703c1ab15d3626a98dd42e90226ad270f20b1#ab8703c1ab15d3626a98dd42e90226ad270f20b1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3768,11 +3779,20 @@ dependencies = [
 [[package]]
 name = "tear-pbt-macros"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/tear#ab8703c1ab15d3626a98dd42e90226ad270f20b1"
+source = "git+https://github.com/anomalyco/tear?rev=ab8703c1ab15d3626a98dd42e90226ad270f20b1#ab8703c1ab15d3626a98dd42e90226ad270f20b1"
 dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tear-protocol"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=ab8703c1ab15d3626a98dd42e90226ad270f20b1#ab8703c1ab15d3626a98dd42e90226ad270f20b1"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -4636,8 +4656,10 @@ dependencies = [
  "minisign-verify",
  "rune",
  "rune-kit",
+ "serde",
  "serde_json",
  "sha2",
+ "tear-host",
  "tear-pbt",
  "ttf-parser",
  "unicode-normalization",
