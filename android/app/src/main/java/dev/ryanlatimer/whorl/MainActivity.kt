@@ -38,6 +38,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
+import java.time.LocalDate
 import android.graphics.Color as AndroidColor
 
 class MainActivity : ComponentActivity() {
@@ -190,8 +191,9 @@ fun WhorlApp(activity: ComponentActivity) {
         go(Route.Page)
     }
     /**
-     * A change to Notes from the drawer: the open page is written first (its title may move it),
-     * a problem is said in a toast, the drawer reads again, and a sync follows soon, as after an edit.
+     * A change from the drawer (a note or folder in Notes, or a day): the open page is written
+     * first (its title may move it), a problem is said in a toast, the drawer reads again, and a
+     * sync follows soon, as after an edit.
      */
     fun changeNotes(change: (current: (String) -> String) -> Unit) {
         val before = (state.page as? PageRef.Note)?.path
@@ -210,6 +212,14 @@ fun WhorlApp(activity: ComponentActivity) {
     fun leaveIfGone(gone: String) {
         val open = state.page as? PageRef.Note ?: return
         if (open.path == gone || open.path.startsWith("$gone/")) {
+            state.open(PageRef.Day(journalToday()))
+            atHome = true
+        }
+    }
+    /** The open day just went to Deleted: home, with nothing of it left to write back. */
+    fun leaveIfGoneDay(gone: LocalDate) {
+        val open = state.page as? PageRef.Day ?: return
+        if (open.date == gone) {
             state.open(PageRef.Day(journalToday()))
             atHome = true
         }
@@ -235,6 +245,10 @@ fun WhorlApp(activity: ComponentActivity) {
     fun deleteNote(path: String) = changeNotes { current ->
         vault.deleteNote(current(path))
         leaveIfGone(current(path))
+    }
+    fun deleteDay(date: LocalDate) = changeNotes {
+        vault.deleteDay(date)
+        leaveIfGoneDay(date)
     }
     /** A note from the drawer, to rename: opened with its title focused and selected. */
     fun renameNote(ref: PageRef) {
@@ -285,6 +299,7 @@ fun WhorlApp(activity: ComponentActivity) {
                     onDeleteFolder = ::deleteFolder,
                     onMoveNote = ::moveNote,
                     onDeleteNote = ::deleteNote,
+                    onDeleteDay = ::deleteDay,
                     onStats = { go(Route.Stats) },
                     onSettings = { go(Route.Settings) },
                     onLockVault = ::lockVault,

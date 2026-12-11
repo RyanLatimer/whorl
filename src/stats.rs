@@ -2,7 +2,8 @@
 //! year's days go on a grid, a week to a column, each coloured by how much was written.
 //!
 //! Day pages are dated by their name. A note has no date, so its words are put on the day it was
-//! last changed, which is all that is known about when they were written.
+//! last changed, which is all that is known about when they were written. What's been deleted
+//! still counts: its words were written all the same, and it's kept in the Deleted folder.
 
 use std::collections::BTreeMap;
 use std::time::SystemTime;
@@ -17,16 +18,17 @@ const SHADES: [usize; 3] = [200, 400, 800];
 
 /// What the whole journal comes to.
 pub struct Totals {
-    /// Every word in it, in day pages and in notes alike.
+    /// Every word written, in day pages and in notes alike, deleted or not.
     pub words: usize,
-    /// Days with anything written in them, in a day page or in a note changed that day.
+    /// Days with anything written in them, in a day page or in a note changed that day, deleted
+    /// or not.
     pub days: usize,
     /// The first day there's writing on.
     pub first: Option<Date>,
     /// Days running up to today, or to yesterday while today is still empty.
     pub current: usize,
     pub longest: usize,
-    /// How many notes there are.
+    /// How many notes there are, not counting deleted ones.
     pub notes: usize,
     /// The words in them.
     pub note_words: usize,
@@ -51,7 +53,7 @@ impl Totals {
         }
         let note_words = journal.notes.values().map(|n| n.text.words).sum();
         Totals {
-            words: journal.days.values().map(|d| d.words).sum::<usize>() + note_words,
+            words: journal.days.values().map(|d| d.words).sum::<usize>() + note_words + journal.deleted.values().map(|g| g.words).sum::<usize>(),
             days: by_day.len(),
             first: by_day.keys().next().copied(),
             current,
@@ -63,13 +65,18 @@ impl Totals {
 }
 
 /// How many words were written on each day that has any: a day page's by its date, and a note's
-/// on the day it was last changed. A note whose time of changing couldn't be read is in the
-/// totals, but on no day.
+/// on the day it was last changed, and the same for what's in the Deleted folder. A note whose
+/// time of changing couldn't be read is in the totals, but on no day.
 pub fn words_by_day(journal: &Journal) -> BTreeMap<Date, usize> {
     let mut by_day: BTreeMap<Date, usize> = journal.days.iter().map(|(d, day)| (*d, day.words)).collect();
     for note in journal.notes.values() {
         if note.changed != SystemTime::UNIX_EPOCH {
             *by_day.entry(journal::day_at(note.changed)).or_insert(0) += note.text.words;
+        }
+    }
+    for gone in journal.deleted.values() {
+        if let Some(on) = gone.on {
+            *by_day.entry(on).or_insert(0) += gone.words;
         }
     }
     by_day

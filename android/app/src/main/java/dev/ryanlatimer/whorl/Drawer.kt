@@ -120,6 +120,20 @@ fun noteTree(folders: List<String>, notes: List<NoteInfo>, closed: Collection<St
     return out
 }
 
+/**
+ * The days as the drawer lists them, newest first: the written ones, and [today] and the day
+ * that's open ([openDay]) even with nothing written in them, as on desktop — so an empty day
+ * can still be long-pressed and deleted (it closes it).
+ */
+fun drawerDays(days: List<Pair<LocalDate, String>>, today: LocalDate, openDay: LocalDate?): List<Pair<LocalDate, String>> {
+    val listed = days.toMutableList()
+    val have = listed.map { it.first }.toSet()
+    for (date in listOf(today, openDay)) {
+        if (date != null && date !in have) listed += date to ""
+    }
+    return listed.sortedByDescending { it.first }
+}
+
 /** What the drawer is asking about, in a dialog over it. */
 private sealed interface Ask {
     data class NewFolder(val parent: String) : Ask
@@ -127,6 +141,7 @@ private sealed interface Ask {
     data class DeleteFolder(val path: String) : Ask
     data class MoveNote(val path: String) : Ask
     data class DeleteNote(val path: String, val title: String) : Ask
+    data class DeleteDay(val date: LocalDate) : Ask
 }
 
 /** The drawer: notes in their folders, then days by month, as in the desktop sidebar. */
@@ -146,6 +161,7 @@ fun DrawerSheet(
     onDeleteFolder: (String) -> Unit,
     onMoveNote: (path: String, folder: String) -> Unit,
     onDeleteNote: (String) -> Unit,
+    onDeleteDay: (LocalDate) -> Unit,
     onStats: () -> Unit,
     onSettings: () -> Unit,
     onLockVault: (() -> Unit)? = null,
@@ -162,7 +178,9 @@ fun DrawerSheet(
     }
     val page = state.page
     val today = journalToday()
-    val byMonth = remember(data) { data?.days.orEmpty().groupBy { YearMonth.from(it.first) } }
+    val byMonth = remember(data, page, today) {
+        drawerDays(data?.days.orEmpty(), today, (page as? PageRef.Day)?.date).groupBy { YearMonth.from(it.first) }
+    }
     val rows = remember(data, state.closedFolders.toList()) {
         noteTree(data?.folders.orEmpty(), data?.notes.orEmpty(), state.closedFolders.toSet())
     }
@@ -190,6 +208,10 @@ fun DrawerSheet(
         is Ask.DeleteNote -> ConfirmDialog(colors, "Delete “${asking.title}”?", "It moves to the Deleted folder.", onDismiss = { ask = null }) {
             ask = null
             onDeleteNote(asking.path)
+        }
+        is Ask.DeleteDay -> ConfirmDialog(colors, "Delete “${shortDate(asking.date)}”?", "It moves to the Deleted folder.", onDismiss = { ask = null }) {
+            ask = null
+            onDeleteDay(asking.date)
         }
         is Ask.MoveNote -> MoveDialog(colors, data?.folders.orEmpty(), parentOf(asking.path), onDismiss = { ask = null }) {
             ask = null
@@ -324,30 +346,39 @@ fun DrawerSheet(
                         items(monthDays, key = { "day:" + it.first }) { (date, snippet) ->
                             val open = !atHome && page is PageRef.Day && page.date == date
                             val isToday = date == today
-                            DrawerItem(colors, open, onClick = { onOpenPage(PageRef.Day(date)) }) {
-                                Text(
-                                    date.dayOfMonth.toString(),
-                                    fontFamily = Geist, fontSize = 15.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = if (open || isToday) colors.ink else colors.soft,
-                                    style = Tabular,
-                                    textAlign = TextAlign.End,
-                                    modifier = Modifier.width(22.dp),
-                                )
-                                Text(
-                                    if (isToday) "Today" else date.format(dowShortFmt),
-                                    fontFamily = Geist, fontSize = 12.sp,
-                                    color = if (isToday) colors.ink else colors.muted,
-                                    maxLines = 1,
-                                    modifier = Modifier.padding(start = 10.dp).width(44.dp),
-                                )
-                                Text(
-                                    snippet.ifBlank { "—" },
-                                    fontFamily = Geist, fontSize = 14.sp,
-                                    color = if (open) colors.ink else colors.soft,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
-                                )
+                            Box {
+                                DrawerItem(
+                                    colors, open,
+                                    onClick = { onOpenPage(PageRef.Day(date)) },
+                                    onLongClick = { menu = "day:$date" },
+                                ) {
+                                    Text(
+                                        date.dayOfMonth.toString(),
+                                        fontFamily = Geist, fontSize = 15.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (open || isToday) colors.ink else colors.soft,
+                                        style = Tabular,
+                                        textAlign = TextAlign.End,
+                                        modifier = Modifier.width(22.dp),
+                                    )
+                                    Text(
+                                        if (isToday) "Today" else date.format(dowShortFmt),
+                                        fontFamily = Geist, fontSize = 12.sp,
+                                        color = if (isToday) colors.ink else colors.muted,
+                                        maxLines = 1,
+                                        modifier = Modifier.padding(start = 10.dp).width(44.dp),
+                                    )
+                                    Text(
+                                        snippet.ifBlank { "—" },
+                                        fontFamily = Geist, fontSize = 14.sp,
+                                        color = if (open) colors.ink else colors.soft,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                                DrawerMenu(colors, menu == "day:$date", onDismiss = { menu = null }) {
+                                    MenuItem(colors, "Delete") { menu = null; ask = Ask.DeleteDay(date) }
+                                }
                             }
                         }
                     }

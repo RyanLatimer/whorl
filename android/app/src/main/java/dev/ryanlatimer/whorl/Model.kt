@@ -515,7 +515,7 @@ class Vault(val root: File) {
         return newName
     }
 
-    // Folders in Notes: made, renamed and deleted, and notes moved and deleted, as on desktop.
+    // Folders in Notes: made, renamed and deleted; notes moved and deleted; days deleted, as on desktop.
 
     val deletedDir: File get() = File(root, "Deleted")
 
@@ -550,6 +550,16 @@ class Vault(val root: File) {
         deletedDir.mkdirs()
         val to = numbered(from.name).map { File(deletedDir, it) }.first { !it.exists() }
         if (!from.renameTo(to)) throw VaultProblem("Couldn’t delete “${from.name}”.")
+    }
+
+    /** The day at [date] goes to Deleted, under a free name, so nothing written is lost. */
+    fun deleteDay(date: LocalDate) {
+        val from = dayFile(date)
+        if (!from.exists()) return
+        deletedDir.mkdirs()
+        if (!from.renameTo(freeFile(deletedDir, from.nameWithoutExtension))) {
+            throw VaultProblem("Couldn’t delete “$date”.")
+        }
     }
 
     /** The note at [path] goes to Deleted, under a free name, so nothing written is lost. */

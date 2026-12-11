@@ -266,12 +266,8 @@ fn bar(s: &App, cx: &Cx<App>, t: &Theme, w: f32) -> El {
         left = left.child(line);
     }
     let mut right = clear("bar-right");
-    // A day with nothing written has no file to delete.
-    let deletable = match &s.page {
-        Page::Note(_) => true,
-        Page::Day(d) => s.journal.days.contains_key(d),
-        Page::File(_) => false,
-    };
+    // An empty day has no file to move to Deleted, but it can still be deleted: that closes it.
+    let deletable = !matches!(s.page, Page::File(_));
     if deletable && !s.home {
         let label = if matches!(s.page, Page::Day(_)) { "Delete day" } else { "Delete note" };
         right = right.child(tool("delete-note", label, "", &icons::TRASH, false, t, |s, tx| s.run(Command::Delete, tx)));

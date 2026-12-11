@@ -92,6 +92,11 @@ private fun computeStats(vault: Vault): Stats {
             wordsByDay[day] = (wordsByDay[day] ?: 0) + note.words
         }
     }
+    // What's been deleted was still written, so it counts where it would have.
+    var undated = 0
+    for ((day, words) in deletedWords(vault)) {
+        if (day != null) wordsByDay[day] = (wordsByDay[day] ?: 0) + words else undated += words
+    }
     val written = wordsByDay.filterValues { it > 0 }.keys.sorted()
     val writtenSet = written.toHashSet()
     var current = 0
@@ -110,8 +115,31 @@ private fun computeStats(vault: Vault): Stats {
         longest = maxOf(longest, run)
         previous = day
     }
-    return Stats(wordsByDay, wordsByDay.values.sum(), written.size, current, longest, notes.size, notes.sumOf { it.words })
+    return Stats(wordsByDay, wordsByDay.values.sum() + undated, written.size, current, longest, notes.size, notes.sumOf { it.words })
 }
+
+/** A deleted day named for its date, or its date and a number when that day was deleted again. */
+private val deletedDay = Regex("""(\d{4}-\d{2}-\d{2})(?: \d+)?\.whorl""")
+
+/**
+ * The words in each page in Deleted, with the day they were written on: a deleted day's own
+ * date, or the day a note was last changed (moving it to Deleted keeps that), as on the desktop.
+ */
+private fun deletedWords(vault: Vault): List<Pair<LocalDate?, Int>> =
+    vault.deletedDir.walkTopDown()
+        .onEnter { dir -> dir == vault.deletedDir || (!dir.name.startsWith(".") && !isLink(dir)) }
+        .filter { it.isFile && it.name.endsWith(".whorl") && !it.name.startsWith(".") }
+        .mapNotNull { file ->
+            val source = vault.readPageTextOrEmpty(file)
+            if (source.isBlank()) return@mapNotNull null
+            val date = deletedDay.matchEntire(file.name)?.let { runCatching { LocalDate.parse(it.groupValues[1]) }.getOrNull() }
+            val words = WhorlFormat.parse(if (date != null) source else vault.bodyOf(source)).sumOf { it.wordCount() }
+            val day = date ?: file.lastModified().takeIf { it > 0 }?.let {
+                journalToday(LocalDateTime.ofInstant(Instant.ofEpochMilli(it), ZoneId.systemDefault()))
+            }
+            day to words
+        }
+        .toList()
 
 private val monthShortFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM", Locale.getDefault())
 private val Cell = 14.dp

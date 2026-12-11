@@ -2028,6 +2028,8 @@ impl App {
                 return self.say(format!("Couldn’t delete “{name}”: {e}."));
             }
             history::follow(&self.journal.folder, &from, &to);
+            // Its words still count on the day they were written.
+            self.journal.read_path(&to);
             toast = Some(Toast { text: format!("Moved “{name}” to Deleted folder."), act: Some(Act::Restore { from: to, to: from.clone(), open }), until: None });
         }
         // A day stays pinned: it can be, before anything's written in it.
@@ -3372,6 +3374,8 @@ impl App {
                     (Page::Note(_), true) => vec![Item::Rename, Item::Move, Item::Copy, Item::History, Item::Reveal, Item::Delete],
                     (Page::Note(_), false) => vec![Item::Rename, Item::Delete],
                     (Page::Day(_), true) => vec![Item::Copy, Item::History, Item::Reveal, Item::Delete],
+                    // An empty day has no file, but it can still be deleted (it closes it).
+                    (Page::Day(_), false) => vec![Item::Delete],
                     (_, true) => vec![Item::Copy, Item::Reveal],
                     _ => vec![],
                 };

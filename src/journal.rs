@@ -113,6 +113,43 @@ impl Note {
     }
 }
 
+/// What's kept of a page in the Deleted folder: only what the statistics need, so the words
+/// written on a day still count after the page they were written in is deleted.
+pub struct Gone {
+    /// The day its words were written on: a deleted day page's own date, or the day a note was
+    /// last changed (moving it to Deleted doesn't change that). None when that can't be read.
+    pub on: Option<Date>,
+    pub words: usize,
+}
+
+impl Gone {
+    fn of(path: &Path, source: &str) -> Option<Gone> {
+        if source.trim().is_empty() {
+            return None;
+        }
+        let (on, body) = match deleted_day(path) {
+            Some(date) => (Some(date), source),
+            None => {
+                let changed = crate::vfs::metadata(path).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+                (Some(changed).filter(|c| *c != SystemTime::UNIX_EPOCH).map(day_at), titled(source, path).1)
+            }
+        };
+        Some(Gone { on, words: Day::of(&Tree::parse(body)).words })
+    }
+}
+
+/// The day a page in the Deleted folder was, if it was a day: named for its date, or for its
+/// date and a number when that day was deleted more than once.
+fn deleted_day(path: &Path) -> Option<Date> {
+    if path.extension()? != "whorl" {
+        return None;
+    }
+    let stem = path.file_stem()?.to_str()?;
+    let (date, rest) = (stem.get(..10)?, stem.get(10..)?);
+    let numbered = rest.is_empty() || rest.strip_prefix(' ').is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+    numbered.then(|| date.parse().ok()).flatten()
+}
+
 pub const UNTITLED: &str = "Untitled";
 
 /// A note's title and the rest of it. The title is the heading it starts with, or else the name
@@ -167,6 +204,8 @@ pub struct Journal {
     pub notes: BTreeMap<PathBuf, Note>,
     /// The folders notes are kept in, which are folders inside the notes folder.
     pub folders: BTreeSet<PathBuf>,
+    /// The pages in the Deleted folder, for the words they still count for.
+    pub deleted: BTreeMap<PathBuf, Gone>,
     /// The day and note files the lists were read from, so a refresh reads only what's changed.
     stamps: BTreeMap<PathBuf, Stamp>,
     seal: Seal,
@@ -194,7 +233,7 @@ impl Journal {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Seal::Plain,
             Err(_) => Seal::Damaged,
         };
-        let mut journal = Journal { folder, days: BTreeMap::new(), notes: BTreeMap::new(), folders: BTreeSet::new(), stamps: BTreeMap::new(), seal };
+        let mut journal = Journal { folder, days: BTreeMap::new(), notes: BTreeMap::new(), folders: BTreeSet::new(), deleted: BTreeMap::new(), stamps: BTreeMap::new(), seal };
         journal.refresh();
         journal
     }
@@ -211,6 +250,7 @@ impl Journal {
         self.days.clear();
         self.notes.clear();
         self.folders.clear();
+        self.deleted.clear();
         self.stamps.clear();
     }
 
@@ -234,7 +274,9 @@ impl Journal {
         let (found, folders) = self.scan();
         let mut changed = folders != self.folders;
         self.folders = folders;
-        let gone: Vec<PathBuf> = self.stamps.keys().filter(|p| !found.contains_key(*p)).cloned().collect();
+        // A deleted page may have been read in as it was deleted, before it had a stamp.
+        let unstamped = self.deleted.keys().filter(|p| !self.stamps.contains_key(*p));
+        let gone: Vec<PathBuf> = self.stamps.keys().chain(unstamped).filter(|p| !found.contains_key(*p)).cloned().collect();
         for path in &gone {
             self.stamps.remove(path);
         }
@@ -279,6 +321,14 @@ impl Journal {
                     }
                     was || is
                 }
+                Loaded::Gone(path, gone) => {
+                    let was = self.deleted.remove(&path).is_some();
+                    let is = gone.is_some();
+                    if let Some(gone) = gone {
+                        self.deleted.insert(path, gone);
+                    }
+                    was || is
+                }
             };
         }
         changed
@@ -306,13 +356,23 @@ impl Journal {
 
     /// One file read and parsed, without touching the lists: the reading half of `read_path`.
     fn load_one(&self, path: &Path) -> Loaded {
-        match date_of(path).filter(|_| path.parent() == Some(&self.folder)) {
-            Some(date) => Loaded::Day(date, self.read_page(path).ok().filter(|s| !s.trim().is_empty()).map(|s| Day::of(&Tree::parse(&s)))),
-            None => Loaded::Note(path.to_path_buf(), self.read_page(path).ok().and_then(|s| Note::of(path, &s))),
+        match self.kind(path) {
+            Kind::Day(date) => Loaded::Day(date, self.read_page(path).ok().filter(|s| !s.trim().is_empty()).map(|s| Day::of(&Tree::parse(&s)))),
+            Kind::Note => Loaded::Note(path.to_path_buf(), self.read_page(path).ok().and_then(|s| Note::of(path, &s))),
+            Kind::Gone => Loaded::Gone(path.to_path_buf(), self.read_page(path).ok().and_then(|s| Gone::of(path, &s))),
         }
     }
 
-    /// Every day and note file in the folder, with its stamp, and every folder of notes.
+    /// Whether `path` is a day, a note, or a page in the Deleted folder.
+    fn kind(&self, path: &Path) -> Kind {
+        match date_of(path).filter(|_| path.parent() == Some(&self.folder)) {
+            Some(date) => Kind::Day(date),
+            None if path.starts_with(self.deleted_folder()) => Kind::Gone,
+            None => Kind::Note,
+        }
+    }
+
+    /// Every day, note and deleted file in the folder, with its stamp, and every folder of notes.
     fn scan(&self) -> (BTreeMap<PathBuf, Stamp>, BTreeSet<PathBuf>) {
         let (mut paths, mut folders) = (Vec::new(), BTreeSet::new());
         for entry in crate::vfs::read_dir(&self.folder).into_iter().flatten().flatten() {
@@ -321,13 +381,17 @@ impl Journal {
                 paths.push(path);
             }
         }
-        let mut left = vec![self.notes_folder()];
+        let deleted = self.deleted_folder();
+        let mut left = vec![self.notes_folder(), deleted.clone()];
         while let Some(folder) = left.pop() {
             for entry in crate::vfs::read_dir(folder).into_iter().flatten().flatten() {
                 let path = entry.path();
                 // Not through links, which could go round in circles.
                 if entry.file_type().is_ok_and(|t| t.is_dir()) && !entry.file_name().to_string_lossy().starts_with('.') {
-                    folders.insert(path.clone());
+                    // Folders in Deleted aren't folders of notes any more.
+                    if !path.starts_with(&deleted) {
+                        folders.insert(path.clone());
+                    }
                     left.push(path);
                 } else if path.extension().is_some_and(|e| e == "whorl") {
                     paths.push(path);
@@ -356,17 +420,27 @@ impl Journal {
     }
 
     fn is_listed(&self, path: &Path) -> bool {
-        match date_of(path).filter(|_| path.parent() == Some(&self.folder)) {
-            Some(date) => self.days.contains_key(&date),
-            None => self.notes.contains_key(path),
+        match self.kind(path) {
+            Kind::Day(date) => self.days.contains_key(&date),
+            Kind::Note => self.notes.contains_key(path),
+            Kind::Gone => self.deleted.contains_key(path),
         }
     }
 
     /// Reads one day or note file again, or drops it from the lists when it's gone or empty. True
     /// when the lists changed.
     pub fn read_path(&mut self, path: &Path) -> bool {
-        match date_of(path).filter(|_| path.parent() == Some(&self.folder)) {
-            Some(date) => {
+        match self.kind(path) {
+            Kind::Gone => {
+                let was = self.deleted.remove(path).is_some();
+                let gone = self.read_page(path).ok().and_then(|source| Gone::of(path, &source));
+                let is = gone.is_some();
+                if let Some(gone) = gone {
+                    self.deleted.insert(path.to_owned(), gone);
+                }
+                was || is
+            }
+            Kind::Day(date) => {
                 let was = self.days.remove(&date).is_some();
                 let now = self.read_page(path).ok().filter(|s| !s.trim().is_empty());
                 let is = now.is_some();
@@ -375,7 +449,7 @@ impl Journal {
                 }
                 was || is
             }
-            None => {
+            Kind::Note => {
                 let was = self.notes.remove(path).is_some();
                 let note = self.read_page(path).ok().and_then(|source| Note::of(path, &source));
                 let is = note.is_some();
@@ -426,6 +500,7 @@ impl Journal {
         self.days.clear();
         self.notes.clear();
         self.folders.clear();
+        self.deleted.clear();
         self.stamps.clear();
     }
 
@@ -807,6 +882,14 @@ fn stamp_of(path: &Path) -> Stamp {
 enum Loaded {
     Day(jiff::civil::Date, Option<Day>),
     Note(PathBuf, Option<Note>),
+    Gone(PathBuf, Option<Gone>),
+}
+
+/// What a page file in the vault is.
+enum Kind {
+    Day(Date),
+    Note,
+    Gone,
 }
 
 fn date_of(path: &Path) -> Option<Date> {
@@ -1029,7 +1112,7 @@ mod tests {
     fn stepping_between_days_skips_empty_ones_and_stops_at_today() {
         let now = today();
         let day = |n: i64| now.checked_sub(n.days()).unwrap();
-        let mut j = Journal { folder: PathBuf::new(), days: BTreeMap::new(), notes: BTreeMap::new(), folders: BTreeSet::new(), stamps: BTreeMap::new(), seal: Seal::Plain };
+        let mut j = Journal { folder: PathBuf::new(), days: BTreeMap::new(), notes: BTreeMap::new(), folders: BTreeSet::new(), deleted: BTreeMap::new(), stamps: BTreeMap::new(), seal: Seal::Plain };
         for n in [3, 9] {
             j.days.insert(day(n), Day::of(&Tree::parse("x")));
         }

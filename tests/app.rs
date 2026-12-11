@@ -425,9 +425,13 @@ fn a_deleted_note_can_be_brought_back() {
     assert_eq!((read(&gone).as_str(), there.exists()), ("# Bread\n\nFlour\n", false));
     // Deleting the note that's open leaves you at home, with nothing open.
     assert!(w.rt.state.home);
+    // Its word still counts on the day it was written, and once only when it's back.
+    let today = |w: &Window| whorl::stats::words_by_day(&w.rt.state.journal).get(&whorl::journal::today()).copied();
+    assert_eq!(today(&w), Some(1));
     w.click("toast-undo");
     assert_eq!((read(&there).as_str(), gone.exists()), ("# Bread\n\nFlour\n", false));
     w.reads("Flour\n");
+    assert_eq!(today(&w), Some(1));
 }
 
 #[test]
@@ -561,6 +565,27 @@ fn a_day_can_be_deleted_and_brought_back() {
     std::fs::write(&file, "Sun later.\n").unwrap();
     w.click("toast-undo");
     assert!(read(&file) == "Sun later.\n" && gone.exists());
+}
+
+#[test]
+fn an_empty_day_can_be_deleted() {
+    let day = today().yesterday().unwrap();
+    let mut w = Window::vault("delete-empty-day", &[("TODAY.whorl", "Now.\n")]);
+    let file = w.folder.join(format!("{day}.whorl"));
+    assert!(!file.exists());
+    // From the bar, with nothing written in it: it closes, home with nothing open, and no file made.
+    w.go(Page::Day(day));
+    w.settle();
+    assert!(w.rt.find("delete-note").is_some());
+    w.click("delete-note");
+    assert!(w.rt.state.home && !file.exists());
+    // From the sidebar, while it's open: the menu has a Delete for it too.
+    w.go(Page::Day(day));
+    w.settle();
+    w.right_click(&format!("day-{day}"));
+    assert!(w.rt.find("menu-delete").is_some());
+    w.click("menu-delete");
+    assert!(w.rt.state.home && !file.exists());
 }
 
 #[test]

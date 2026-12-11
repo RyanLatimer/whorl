@@ -109,6 +109,33 @@ fn notes_count_too_on_the_day_they_were_last_changed() {
 }
 
 #[test]
+fn deleted_pages_still_count_on_the_day_they_were_written() {
+    let today = today();
+    let folder = vault("deleted", &[(date(2026, 3, 1), &words(5))]);
+    std::fs::create_dir_all(folder.join("Deleted/Food")).unwrap();
+    // A day deleted twice, a note deleted just now, and one in a deleted folder of notes.
+    std::fs::write(folder.join("Deleted/2026-03-01.whorl"), words(10)).unwrap();
+    std::fs::write(folder.join("Deleted/2026-03-02 2.whorl"), words(20)).unwrap();
+    std::fs::write(folder.join("Deleted/Bread.whorl"), format!("# Bread\n\n{}", words(30))).unwrap();
+    std::fs::write(folder.join("Deleted/Food/Soup.whorl"), words(40)).unwrap();
+    let mut j = Journal::open(folder.clone());
+    assert!(j.notes.is_empty() && j.folders.is_empty(), "deleted notes aren't notes");
+    let by_day = stats::words_by_day(&j);
+    assert_eq!(by_day.get(&date(2026, 3, 1)), Some(&15));
+    assert_eq!(by_day.get(&date(2026, 3, 2)), Some(&20));
+    assert_eq!(by_day.get(&today), Some(&70));
+    let t = Totals::of(&j, today);
+    assert_eq!((t.words, t.notes, t.note_words), (5 + 10 + 20 + 30 + 40, 0, 0));
+    // Brought back, it counts once, as a note again.
+    std::fs::create_dir(folder.join("Notes")).unwrap();
+    std::fs::rename(folder.join("Deleted/Bread.whorl"), folder.join("Notes/Bread.whorl")).unwrap();
+    j.refresh();
+    assert_eq!(stats::words_by_day(&j).get(&today), Some(&70));
+    assert_eq!(Totals::of(&j, today).words, 105);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
 fn a_year_is_whole_weeks_from_monday_to_monday() {
     let weeks = stats::weeks(2026);
     // January the first is a Thursday, so its week starts on the Monday before, and December the

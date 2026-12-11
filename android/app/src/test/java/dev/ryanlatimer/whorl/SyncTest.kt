@@ -7,6 +7,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.time.LocalDate
 import java.time.LocalDateTime
 
 class SyncTest {
@@ -430,6 +431,42 @@ class SyncTest {
         vault.deleteNote("Bread.whorl")
         assertTrue(File(root, "Deleted/Bread.whorl").exists())
         assertFalse("Deleted" in vault.folders())
+    }
+
+    @Test
+    fun aDayGoesToDeletedUnderAFreeName() {
+        val root = tmp.newFolder("vault")
+        val vault = Vault(root)
+        val day = LocalDate.of(2026, 12, 7)
+        File(root, "2026-12-07.whorl").writeText("rained")
+        vault.deleteDay(day)
+        assertTrue(File(root, "Deleted/2026-12-07.whorl").exists())
+        assertFalse(File(root, "2026-12-07.whorl").exists())
+        assertFalse(day in vault.days())
+        // A second day under that name takes the next free one, as on desktop…
+        File(root, "2026-12-07.whorl").writeText("sun later")
+        vault.deleteDay(day)
+        assertTrue(File(root, "Deleted/2026-12-07 2.whorl").exists())
+        // …and deleting a day that isn't there is no error.
+        vault.deleteDay(day)
+    }
+
+    @Test
+    fun theDrawerListsTodayAndTheOpenDayEvenWhenEmpty() {
+        val today = LocalDate.of(2026, 12, 11)
+        val yesterday = today.minusDays(1)
+        val written = listOf(LocalDate.of(2026, 12, 1) to "first", LocalDate.of(2026, 12, 9) to "ninth")
+        // Nothing written today or yesterday: both are listed (newest first), the open one too.
+        assertEquals(
+            listOf(today, yesterday, LocalDate.of(2026, 12, 9), LocalDate.of(2026, 12, 1)),
+            drawerDays(written, today, yesterday).map { it.first },
+        )
+        assertEquals("", drawerDays(written, today, yesterday).first().second)
+        // Written today stays once, with its snippet; no day open adds nothing.
+        assertEquals(
+            listOf(today to "now", LocalDate.of(2026, 12, 9) to "ninth", LocalDate.of(2026, 12, 1) to "first"),
+            drawerDays(listOf(today to "now", LocalDate.of(2026, 12, 9) to "ninth", LocalDate.of(2026, 12, 1) to "first"), today, null),
+        )
     }
 
     @Test
