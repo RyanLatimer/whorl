@@ -4644,7 +4644,7 @@ dependencies = [
 
 [[package]]
 name = "whorl"
-version = "0.12.4"
+version = "0.12.5"
 dependencies = [
  "argon2",
  "base64 0.22.1",
