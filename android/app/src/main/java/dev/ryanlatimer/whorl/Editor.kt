@@ -143,6 +143,10 @@ class EditorState(val vault: Vault) {
      * if it was that note or in that folder. Nothing is read or written.
      */
     fun moved(from: String, to: String) {
+        // A folded folder stays folded under its new name, as do those inside it.
+        for ((i, folder) in closedFolders.withIndex().toList()) {
+            if (folder == from || folder.startsWith("$from/")) closedFolders[i] = to + folder.removePrefix(from)
+        }
         val ref = page as? PageRef.Note ?: return
         if (ref.path == from) page = PageRef.Note(to)
         else if (ref.path.startsWith("$from/")) page = PageRef.Note(to + ref.path.removePrefix(from))

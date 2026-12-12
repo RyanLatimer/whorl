@@ -89,7 +89,18 @@ fun WhorlApp(activity: ComponentActivity) {
         val base = context.getExternalFilesDir(null) ?: context.filesDir
         Vault(File(base, "Journal"))
     }
-    val state = remember { EditorState(vault).also { it.open(PageRef.Day(journalToday())) } }
+    val state = remember {
+        EditorState(vault).also {
+            it.open(PageRef.Day(journalToday()))
+            it.closedFolders.addAll(prefs.getStringSet("closed_folders", null).orEmpty())
+        }
+    }
+    // The drawer's folders stay folded as they were left, the next time the app opens too.
+    LaunchedEffect(state) {
+        snapshotFlow { state.closedFolders.toSet() }.drop(1).collect {
+            prefs.edit().putStringSet("closed_folders", it).apply()
+        }
+    }
     var route by remember { mutableStateOf(Route.Page) }
     /** Nothing open: home stands in place of the page, which is still loaded underneath. */
     var atHome by remember { mutableStateOf(true) }
@@ -249,6 +260,7 @@ fun WhorlApp(activity: ComponentActivity) {
     }
     fun deleteFolder(path: String) = changeNotes {
         vault.deleteFolder(path)
+        state.closedFolders.removeAll { it == path || it.startsWith("$path/") }
         leaveIfGone(path)
     }
     fun moveNote(path: String, folder: String) = changeNotes { current ->
