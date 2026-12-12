@@ -11,7 +11,6 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -49,7 +48,6 @@ import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -249,7 +247,7 @@ fun PageScreen(
                 Row(
                     Modifier.padding(top = 10.dp)
                         .clip(RoundedCornerShape(Metrics.smallCorner))
-                        .clickable { state.addParagraphAtEnd() }
+                        .tappable { state.addParagraphAtEnd() }
                         .padding(start = BlockPadH - 2.dp, end = 14.dp, top = 10.dp, bottom = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -286,7 +284,7 @@ fun PageScreen(
                         fontFamily = Geist, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
                         color = colors.page,
                         modifier = Modifier.clip(RoundedCornerShape(Metrics.smallCorner))
-                            .clickable { state.undoDelete() }
+                            .tappable(haptic = Haptic.Done) { state.undoDelete() }
                             .padding(horizontal = 14.dp, vertical = 14.dp),
                     )
                 }
@@ -337,7 +335,7 @@ private fun PageBar(
             Modifier.fillMaxWidth().height(Metrics.barHeight).padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(onClick = onMenu) {
+            TapIconButton(onClick = onMenu) {
                 Icon(Icons.Outlined.Menu, contentDescription = "Notes and days", tint = colors.ink)
             }
             Box(Modifier.weight(1f).padding(start = 4.dp)) {
@@ -365,12 +363,12 @@ private fun PageBar(
                     modifier = Modifier
                         .clip(RoundedCornerShape(50))
                         .border(1.dp, colors.line, RoundedCornerShape(50))
-                        .clickable { onOpenPage(PageRef.Day(today)) }
+                        .tappable { onOpenPage(PageRef.Day(today)) }
                         .padding(horizontal = 14.dp, vertical = 7.dp),
                 )
                 Spacer(Modifier.width(4.dp))
             }
-            IconButton(onClick = onSearch) {
+            TapIconButton(onClick = onSearch) {
                 Icon(Icons.Outlined.Search, contentDescription = "Search", tint = colors.ink)
             }
         }
@@ -463,7 +461,7 @@ private fun PageHeader(
                                 textDecoration = TextDecoration.Underline,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.clickable {
+                                modifier = Modifier.tappable {
                                     resolveLink(state.vault, cameFrom)?.let(onOpenPage)
                                 },
                             )
@@ -496,9 +494,10 @@ private fun EditBar(colors: WhorlColors, state: EditorState, focused: Block, onD
                 colors, "Box",
                 if (boxed) Icons.Outlined.CheckBox else Icons.Outlined.CheckBoxOutlineBlank,
                 active = boxed,
+                haptic = if (boxed) Haptic.Off else Haptic.On,
             ) { state.toggleBox(focused) }
             Spacer(Modifier.weight(1f))
-            IconButton(onClick = { state.deleteBlock(focused) }) {
+            TapIconButton(onClick = { state.deleteBlock(focused) }, haptic = Haptic.Heavy) {
                 Icon(
                     Icons.Outlined.Delete, contentDescription = "Delete, with what it led to",
                     tint = colors.muted, modifier = Modifier.size(20.dp),
@@ -511,7 +510,7 @@ private fun EditBar(colors: WhorlColors, state: EditorState, focused: Block, onD
                 modifier = Modifier
                     .clip(RoundedCornerShape(50))
                     .background(colors.ink)
-                    .clickable(onClick = onDone)
+                    .tappable(onClick = onDone)
                     .padding(horizontal = 16.dp, vertical = 8.dp),
             )
             Spacer(Modifier.width(6.dp))
@@ -525,12 +524,13 @@ private fun ToolButton(
     label: String,
     icon: ImageVector,
     active: Boolean = false,
+    haptic: Haptic = Haptic.Tap,
     onClick: () -> Unit,
 ) {
     Row(
         Modifier.height(40.dp)
             .clip(RoundedCornerShape(Metrics.smallCorner))
-            .clickable(onClick = onClick)
+            .tappable(haptic = haptic, onClick = onClick)
             .padding(horizontal = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -558,7 +558,7 @@ private fun FootBar(
         ) {
             val day = page as? PageRef.Day
             if (day != null) {
-                IconButton(onClick = { onOpenPage(PageRef.Day(day.date.minusDays(1))) }) {
+                TapIconButton(onClick = { onOpenPage(PageRef.Day(day.date.minusDays(1))) }, haptic = Haptic.Tick) {
                     Icon(Icons.Outlined.ChevronLeft, contentDescription = "The day before", tint = colors.ink)
                 }
             } else {
@@ -578,9 +578,10 @@ private fun FootBar(
             )
             if (day != null) {
                 val later = day.date.isBefore(today)
-                IconButton(
+                TapIconButton(
                     onClick = { onOpenPage(PageRef.Day(day.date.plusDays(1))) },
                     enabled = later,
+                    haptic = Haptic.Tick,
                 ) {
                     Icon(
                         Icons.Outlined.ChevronRight,
@@ -641,6 +642,11 @@ fun BlockView(
         else -> colors.line
     }
     val coords = remember { BlockCoords() }
+    val haptics = LocalHaptics.current
+    fun toggleTick() {
+        haptics.toggle(on = !isChecked(block.text))
+        state.toggleTick(block)
+    }
     val rendered = remember(text, prefix, colors) { renderMarkdown(text.drop(prefix), colors) }
     val density = LocalDensity.current
     val checkSize = 18.dp * zoom
@@ -668,7 +674,7 @@ fun BlockView(
                                 if (p.x >= -slop && p.y >= -slop &&
                                     p.x <= check.size.width + slop && p.y <= check.size.height + slop
                                 ) {
-                                    state.toggleTick(block)
+                                    toggleTick()
                                     return@detectTapGestures
                                 }
                             }
@@ -682,12 +688,17 @@ fun BlockView(
                                 if (inside) {
                                     val link = rendered.text.getStringAnnotations("link", offset, offset).firstOrNull()
                                     if (link != null) {
-                                        resolveLink(state.vault, link.item)?.let(onOpenPage)
+                                        val target = resolveLink(state.vault, link.item)
+                                        // A link to nothing says so, in the hand.
+                                        haptics.play(if (target != null) Haptic.Tap else Haptic.Wrong)
+                                        target?.let(onOpenPage)
                                         return@detectTapGestures
                                     }
                                 }
+                                haptics.play(Haptic.Tick)
                                 state.focusAt(block, prefix + rendered.rawIndex[offset.coerceIn(0, rendered.rawIndex.lastIndex)])
                             } else {
+                                haptics.play(Haptic.Tick)
                                 state.focusAt(block, text.length)
                             }
                         }
@@ -701,11 +712,11 @@ fun BlockView(
                     colors, ticked, checkSize,
                     Modifier.padding(top = checkTop)
                         .onGloballyPositioned { coords.check = it }
-                        .then(if (focused) Modifier.clickable(role = Role.Checkbox) { state.toggleTick(block) } else Modifier)
+                        .then(if (focused) Modifier.tappable(role = Role.Checkbox, haptic = null) { toggleTick() } else Modifier)
                         .semantics {
                             role = Role.Checkbox
                             stateDescription = if (ticked) "Ticked" else "Not ticked"
-                            onClick { state.toggleTick(block); true }
+                            onClick { toggleTick(); true }
                         },
                 )
                 Spacer(Modifier.width(10.dp))
@@ -767,6 +778,7 @@ private fun BodyField(
     placeholder: String,
     state: EditorState,
 ) {
+    val haptics = LocalHaptics.current
     val full = block.field.value
     fun shift(range: TextRange, by: Int, max: Int) =
         TextRange((range.start + by).coerceIn(0, max), (range.end + by).coerceIn(0, max))
@@ -798,6 +810,8 @@ private fun BodyField(
         onValueChange = { changed ->
             val head = block.field.value.text.take(checkboxPrefix(block.field.value.text))
             val newText = head + changed.text
+            // `[ ] ` typed out has just become a box.
+            if (head.isEmpty() && checkboxPrefix(newText) > 0) haptics.play(Haptic.On)
             block.field.value = TextFieldValue(
                 newText,
                 shift(changed.selection, head.length, newText.length),
@@ -940,7 +954,7 @@ private fun Backlinks(
         linked.forEachIndexed { index, item ->
             if (index > 0) Hairline(colors)
             Row(
-                Modifier.fillMaxWidth().clickable { onOpenPage(item.ref) }
+                Modifier.fillMaxWidth().tappable { onOpenPage(item.ref) }
                     .padding(horizontal = BlockPadH, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {

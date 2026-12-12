@@ -22,6 +22,7 @@ import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -30,12 +31,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import java.io.File
 import java.time.LocalDate
@@ -55,6 +59,8 @@ enum class ThemeMode { System, Light, Dark }
 @Composable
 fun WhorlApp(activity: ComponentActivity) {
     val context = LocalContext.current
+    val view = LocalView.current
+    val haptics = remember(view) { Haptics(view) }
     val prefs = remember { context.getSharedPreferences("whorl", Context.MODE_PRIVATE) }
     var themeMode by remember {
         mutableStateOf(
@@ -89,6 +95,11 @@ fun WhorlApp(activity: ComponentActivity) {
     var atHome by remember { mutableStateOf(true) }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+    // A swipe on the drawer, felt where it would open or shut if let go. A tap that moves it
+    // has been felt already.
+    LaunchedEffect(drawerState, haptics) {
+        snapshotFlow { drawerState.targetValue }.drop(1).collect { haptics.playIfQuiet(Haptic.Threshold) }
+    }
     val sync = remember { SyncController(context, vault) }
     var syncJob by remember { mutableStateOf<Job?>(null) }
     var foreground by remember { mutableStateOf(true) }
@@ -113,6 +124,8 @@ fun WhorlApp(activity: ComponentActivity) {
             val editedPath = if (edited) vaultPathOf(state.page) else null
             val wasLocked = vault.isLocked()
             val changed = sync.syncNow(editedPath)
+            // Only a sync that was asked for is felt, not the ones that run by themselves.
+            if (force) haptics.outcome(sync.synced)
             // A sync may have brought the lock file (or taken it away): say so, and take
             // what is on screen out of memory if the vault has just locked.
             vault.refreshSeal()
@@ -203,6 +216,7 @@ fun WhorlApp(activity: ComponentActivity) {
             // A note's path from the drawer, as it is now that the open one is written.
             change { path -> if (path == before && after != null) after else path }
         } catch (e: VaultProblem) {
+            haptics.play(Haptic.Wrong)
             Toast.makeText(context, e.message, Toast.LENGTH_SHORT).show()
         }
         state.sidebarTick++
@@ -272,6 +286,7 @@ fun WhorlApp(activity: ComponentActivity) {
         state.open(state.page)
     }
 
+    CompositionLocalProvider(LocalHaptics provides haptics) {
     WhorlTheme(colors) {
         BackHandler(enabled = route != Route.Page) { route = Route.Page }
 
@@ -373,7 +388,7 @@ fun WhorlApp(activity: ComponentActivity) {
                             serverBusy = sync.serverBusy,
                             serverTooOld = sync.serverTooOld,
                             onCheckServer = { scope.launch { sync.checkServer() } },
-                            onUpdateServer = { scope.launch { sync.updateServer() } },
+                            onUpdateServer = { scope.launch { haptics.outcome(sync.updateServer()) } },
                         )
                     }
                 }
@@ -383,5 +398,6 @@ fun WhorlApp(activity: ComponentActivity) {
         // Registered last, so back closes the drawer before anything else.
         BackHandler(enabled = drawerState.isOpen) { scope.launch { drawerState.close() } }
         }
+    }
     }
 }

@@ -4,7 +4,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -55,7 +54,6 @@ import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -237,7 +235,7 @@ fun DrawerSheet(
                         Modifier.fillMaxWidth().height(42.dp)
                             .clip(RoundedCornerShape(Metrics.corner))
                             .border(1.dp, colors.line, RoundedCornerShape(Metrics.corner))
-                            .clickable(onClick = onSearch)
+                            .tappable(onClick = onSearch)
                             .padding(horizontal = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -259,10 +257,10 @@ fun DrawerSheet(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             DrawerHeading(colors, "Notes", Modifier.weight(1f))
-                            IconButton(onClick = { ask = Ask.NewFolder("") }) {
+                            TapIconButton(onClick = { ask = Ask.NewFolder("") }) {
                                 Icon(Icons.Outlined.CreateNewFolder, contentDescription = "New folder", tint = colors.soft, modifier = Modifier.size(20.dp))
                             }
-                            IconButton(onClick = { onNewNote("") }) {
+                            TapIconButton(onClick = { onNewNote("") }) {
                                 Icon(Icons.Rounded.Add, contentDescription = "New note", tint = colors.soft, modifier = Modifier.size(20.dp))
                             }
                         }
@@ -286,6 +284,7 @@ fun DrawerSheet(
                                         if (row.closed) state.closedFolders.remove(row.path) else state.closedFolders.add(row.path)
                                     },
                                     onLongClick = { menu = row.key },
+                                    haptic = Haptic.Tick,
                                 ) {
                                     Icon(
                                         if (row.closed) Icons.AutoMirrored.Rounded.KeyboardArrowRight else Icons.Rounded.KeyboardArrowDown,
@@ -417,12 +416,15 @@ private fun DrawerItem(
     open: Boolean,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
+    haptic: Haptic = Haptic.Tap,
     content: @Composable RowScope.() -> Unit,
 ) {
+    val haptics = LocalHaptics.current
     val tap = if (onLongClick != null) {
-        Modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick)
+        // The long press is felt already: Compose plays that one.
+        Modifier.combinedClickable(onClick = { haptics.play(haptic); onClick() }, onLongClick = onLongClick)
     } else {
-        Modifier.clickable(onClick = onClick)
+        Modifier.tappable(haptic = haptic, onClick = onClick)
     }
     Row(
         Modifier.fillMaxWidth().height(Metrics.rowHeight)
@@ -445,9 +447,10 @@ private fun DrawerMenu(colors: WhorlColors, expanded: Boolean, onDismiss: () -> 
 
 @Composable
 private fun MenuItem(colors: WhorlColors, label: String, onClick: () -> Unit) {
+    val haptics = LocalHaptics.current
     DropdownMenuItem(
         text = { Text(label, fontFamily = Geist, fontSize = 15.sp, color = colors.ink) },
-        onClick = onClick,
+        onClick = { haptics.play(Haptic.Tap); onClick() },
     )
 }
 
@@ -459,8 +462,10 @@ private fun DrawerDialog(
     action: String,
     onDismiss: () -> Unit,
     onConfirm: (() -> Unit)?,
+    haptic: Haptic = Haptic.Done,
     content: @Composable () -> Unit,
 ) {
+    val haptics = LocalHaptics.current
     AlertDialog(
         onDismissRequest = onDismiss,
         shape = RoundedCornerShape(Metrics.corner),
@@ -470,11 +475,11 @@ private fun DrawerDialog(
         title = { Text(title, fontFamily = Geist, fontSize = 17.sp, fontWeight = FontWeight.Medium, color = colors.ink) },
         text = content,
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel", fontFamily = Geist, fontSize = 15.sp, color = colors.muted) }
+            TextButton(onClick = { haptics.play(Haptic.Tap); onDismiss() }) { Text("Cancel", fontFamily = Geist, fontSize = 15.sp, color = colors.muted) }
         },
         confirmButton = {
             if (onConfirm != null) {
-                TextButton(onClick = onConfirm) { Text(action, fontFamily = Geist, fontSize = 15.sp, color = colors.ink) }
+                TextButton(onClick = { haptics.play(haptic); onConfirm() }) { Text(action, fontFamily = Geist, fontSize = 15.sp, color = colors.ink) }
             }
         },
     )
@@ -484,16 +489,19 @@ private fun DrawerDialog(
 @Composable
 private fun NameDialog(colors: WhorlColors, title: String, initial: String, action: String, onDismiss: () -> Unit, onDone: (String) -> Unit) {
     var name by remember { mutableStateOf(TextFieldValue(initial, TextRange(0, initial.length))) }
+    val haptics = LocalHaptics.current
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
     val done = { if (name.text.isNotBlank()) onDone(name.text) }
-    DrawerDialog(colors, title, action, onDismiss, onConfirm = done) {
+    // Nothing happens without a name.
+    val feel = if (name.text.isNotBlank()) Haptic.Done else Haptic.Wrong
+    DrawerDialog(colors, title, action, onDismiss, onConfirm = done, haptic = feel) {
         BasicTextField(
             value = name,
             onValueChange = { name = it.copy(text = it.text.replace('\n', ' ')) },
             singleLine = true,
             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Done),
-            keyboardActions = KeyboardActions(onDone = { done() }),
+            keyboardActions = KeyboardActions(onDone = { haptics.play(feel); done() }),
             textStyle = TextStyle(fontFamily = Geist, fontSize = 15.sp, color = colors.ink),
             cursorBrush = SolidColor(colors.ink),
             decorationBox = { inner ->
@@ -513,7 +521,7 @@ private fun NameDialog(colors: WhorlColors, title: String, initial: String, acti
 
 @Composable
 private fun ConfirmDialog(colors: WhorlColors, title: String, text: String, onDismiss: () -> Unit, onConfirm: () -> Unit) {
-    DrawerDialog(colors, title, "Delete", onDismiss, onConfirm) {
+    DrawerDialog(colors, title, "Delete", onDismiss, onConfirm, haptic = Haptic.Heavy) {
         Text(text, fontFamily = Geist, fontSize = 15.sp, color = colors.soft)
     }
 }
@@ -529,7 +537,7 @@ private fun MoveDialog(colors: WhorlColors, folders: List<String>, from: String,
                     Modifier.fillMaxWidth().height(Metrics.rowHeight)
                         .clip(RoundedCornerShape(Metrics.smallCorner))
                         .background(if (here) colors.on else Color.Transparent)
-                        .clickable(enabled = !here) { onMove(folder) }
+                        .tappable(enabled = !here, haptic = Haptic.Done) { onMove(folder) }
                         .padding(start = (12 + 16 * folder.count { it == '/' }).dp, end = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {

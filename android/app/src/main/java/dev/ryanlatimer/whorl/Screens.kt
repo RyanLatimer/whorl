@@ -3,7 +3,6 @@ package dev.ryanlatimer.whorl
 import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,7 +30,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -42,6 +40,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -50,13 +49,16 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.DayOfWeek
@@ -249,7 +251,13 @@ private fun YearGrid(colors: WhorlColors, wordsByDay: Map<LocalDate, Int>, onOpe
         out
     }
     val scroll = rememberScrollState()
-    LaunchedEffect(scroll.maxValue) { scroll.scrollTo(scroll.maxValue) }
+    val haptics = LocalHaptics.current
+    val weekPx = with(LocalDensity.current) { (Cell + CellGap).toPx() }
+    LaunchedEffect(scroll.maxValue, weekPx) {
+        scroll.scrollTo(scroll.maxValue)
+        // Then each week is felt as it goes by, but not the jump to this one.
+        snapshotFlow { (scroll.value / weekPx).toInt() }.drop(1).collect { haptics.play(Haptic.Flick) }
+    }
 
     Row {
         // Weekday initials down the side, every other row, as calendars do.
@@ -290,7 +298,7 @@ private fun YearGrid(colors: WhorlColors, wordsByDay: Map<LocalDate, Int>, onOpe
                                     if (date == today) Modifier.border(1.5.dp, colors.ink, RoundedCornerShape(3.dp))
                                     else Modifier,
                                 )
-                                .then(if (!future) Modifier.clickable { onOpenDay(date) } else Modifier),
+                                .then(if (!future) Modifier.tappable(haptic = Haptic.Tick) { onOpenDay(date) } else Modifier),
                         )
                     }
                 }
@@ -362,6 +370,7 @@ fun SettingsScreen(
     // This copy of Whorl itself: the newest release, once checked for.
     val updater = remember(context) { AppUpdater(context) }
     val updateScope = rememberCoroutineScope()
+    val haptics = LocalHaptics.current
     var appUpdateStatus by remember { mutableStateOf("") }
     var appUpdateBusy by remember { mutableStateOf(false) }
     var availableRelease by remember { mutableStateOf<Release?>(null) }
@@ -379,8 +388,11 @@ fun SettingsScreen(
                     availableRelease = newest
                     appUpdateStatus = "${newest.version} is out"
                 }
+                haptics.play(Haptic.Done)
             } catch (e: Exception) {
                 appUpdateStatus = "Couldn’t check for updates"
+                // Leaving Settings ends it too, and that's no failure.
+                if (e !is CancellationException) haptics.play(Haptic.Wrong)
             } finally {
                 appUpdateBusy = false
             }
@@ -395,6 +407,7 @@ fun SettingsScreen(
         updateScope.launch {
             try {
                 val apk = updater.download(release)
+                haptics.play(Haptic.Done)
                 appUpdateStatus = if (updater.install(apk)) {
                     "Opening the installer…"
                 } else {
@@ -403,6 +416,8 @@ fun SettingsScreen(
             } catch (e: Exception) {
                 appUpdateStatus = e.message?.takeIf { it.contains("damaged") }
                     ?: "Couldn’t download the update"
+                // Leaving Settings ends it too, and that's no failure.
+                if (e !is CancellationException) haptics.play(Haptic.Wrong)
             } finally {
                 appUpdateBusy = false
             }
@@ -471,7 +486,7 @@ fun SettingsScreen(
                     Modifier.fillMaxWidth().height(44.dp)
                         .clip(RoundedCornerShape(Metrics.corner))
                         .border(1.dp, colors.line, RoundedCornerShape(Metrics.corner))
-                        .then(if (syncing) Modifier else Modifier.clickable { saveSync(); onSyncNow() }),
+                        .then(if (syncing) Modifier else Modifier.tappable { saveSync(); onSyncNow() }),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
@@ -498,7 +513,7 @@ fun SettingsScreen(
                     Modifier.fillMaxWidth().height(44.dp)
                         .clip(RoundedCornerShape(Metrics.corner))
                         .border(1.dp, colors.line, RoundedCornerShape(Metrics.corner))
-                        .then(if (serverEnabled) Modifier.clickable { saveSync(); onUpdateServer() } else Modifier),
+                        .then(if (serverEnabled) Modifier.tappable { saveSync(); onUpdateServer() } else Modifier),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
@@ -537,7 +552,7 @@ fun SettingsScreen(
                         Modifier.fillMaxWidth().height(44.dp)
                             .clip(RoundedCornerShape(Metrics.corner))
                             .border(1.dp, colors.line, RoundedCornerShape(Metrics.corner))
-                            .clickable { onLockVault() },
+                            .tappable { onLockVault() },
                         contentAlignment = Alignment.Center,
                     ) {
                         Text("Lock", fontFamily = Geist, fontSize = 14.sp, color = colors.ink)
@@ -584,7 +599,7 @@ fun SettingsScreen(
                         Modifier.fillMaxWidth().height(44.dp)
                             .clip(RoundedCornerShape(Metrics.corner))
                             .border(1.dp, colors.line, RoundedCornerShape(Metrics.corner))
-                            .then(if (appUpdateBusy) Modifier else Modifier.clickable { checkAppUpdate() }),
+                            .then(if (appUpdateBusy) Modifier else Modifier.tappable { checkAppUpdate() }),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -598,7 +613,7 @@ fun SettingsScreen(
                         Modifier.fillMaxWidth().height(44.dp)
                             .clip(RoundedCornerShape(Metrics.corner))
                             .background(colors.ink)
-                            .then(if (appUpdateBusy) Modifier else Modifier.clickable { downloadAppUpdate() }),
+                            .then(if (appUpdateBusy) Modifier else Modifier.tappable { downloadAppUpdate() }),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -678,6 +693,7 @@ fun LockScreen(
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val haptics = LocalHaptics.current
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
 
@@ -691,6 +707,7 @@ fun LockScreen(
             // Deriving the key takes a moment: never on the main thread.
             val opened = withContext(Dispatchers.IO) { vault.unlock(entered) }
             busy = false
+            haptics.outcome(opened)
             if (opened) onUnlocked() else error = "Wrong passphrase."
         }
     }
@@ -748,7 +765,7 @@ fun LockScreen(
                 Modifier.fillMaxWidth().widthIn(max = 440.dp).height(44.dp)
                     .clip(RoundedCornerShape(Metrics.corner))
                     .background(colors.ink)
-                    .then(if (busy) Modifier else Modifier.clickable { submit() }),
+                    .then(if (busy) Modifier else Modifier.tappable { submit() }),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -798,11 +815,11 @@ fun HomeScreen(
             Modifier.fillMaxWidth().statusBarsPadding().height(Metrics.barHeight).padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(onClick = onMenu) {
+            TapIconButton(onClick = onMenu) {
                 Icon(Icons.Outlined.Menu, contentDescription = "Notes and days", tint = colors.ink)
             }
             Spacer(Modifier.weight(1f))
-            IconButton(onClick = onSearch) {
+            TapIconButton(onClick = onSearch) {
                 Icon(Icons.Outlined.Search, contentDescription = "Search", tint = colors.ink)
             }
         }
@@ -830,7 +847,7 @@ fun HomeScreen(
                         maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                         modifier = Modifier.fillMaxWidth().height(Metrics.rowHeight)
                             .clip(RoundedCornerShape(Metrics.smallCorner))
-                            .clickable { onOpenNote(PageRef.Note(note.path)) }
+                            .tappable { onOpenNote(PageRef.Note(note.path)) }
                             .wrapContentHeight(Alignment.CenterVertically),
                     )
                 }
@@ -846,7 +863,7 @@ private fun HomeButton(colors: WhorlColors, label: String, primary: Boolean, onC
     Box(
         Modifier.fillMaxWidth().height(52.dp).clip(shape)
             .then(if (primary) Modifier.background(colors.ink) else Modifier.border(1.dp, colors.line, shape))
-            .clickable(onClick = onClick)
+            .tappable(onClick = onClick)
             .padding(horizontal = 16.dp),
         contentAlignment = Alignment.CenterStart,
     ) {

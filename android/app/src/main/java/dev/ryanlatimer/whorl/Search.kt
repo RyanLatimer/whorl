@@ -2,7 +2,6 @@ package dev.ryanlatimer.whorl
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -34,7 +33,6 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Today
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -102,7 +100,7 @@ fun SearchScreen(
             Modifier.fillMaxWidth().height(64.dp).padding(start = 4.dp, end = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(onClick = onClose) {
+            TapIconButton(onClick = onClose) {
                 Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Back", tint = colors.ink)
             }
             Spacer(Modifier.width(4.dp))
@@ -134,7 +132,7 @@ fun SearchScreen(
                     )
                 }
                 if (query.text.isNotEmpty()) {
-                    IconButton(onClick = { query = TextFieldValue("") }, modifier = Modifier.size(36.dp)) {
+                    TapIconButton(onClick = { query = TextFieldValue("") }, modifier = Modifier.size(36.dp)) {
                         Icon(Icons.Rounded.Close, contentDescription = "Clear", tint = colors.muted, modifier = Modifier.size(18.dp))
                     }
                 } else {
@@ -197,7 +195,7 @@ private fun ResultRow(colors: WhorlColors, hit: Hit, onOpenPage: (PageRef) -> Un
     Row(
         Modifier.fillMaxWidth()
             .clip(RoundedCornerShape(Metrics.smallCorner))
-            .clickable { onOpenPage(ref) }
+            .tappable { onOpenPage(ref) }
             .padding(horizontal = 12.dp, vertical = 12.dp),
     ) {
         Icon(

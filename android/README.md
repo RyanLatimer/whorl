@@ -21,6 +21,7 @@ Sealed (encrypted) vaults open with their passphrase and lock after ten minutes 
 - A drawer with search, notes in their folders (folded open or shut) and days by month. Long-press a note to rename it (links to it are rewritten), move it to another folder or delete it; long-press a folder to make a note or folder in it, rename it or delete it; long-press a day to delete it. Deleting moves it to `Deleted/`, as on desktop. Empty folders sync too: each holds a hidden `.folder` file.
 - Home first: the day and recent notes, with nothing open.
 - Search over the whole vault, Statistics (words, streaks, a year grid), and Settings → theme and text size.
+- Haptics throughout: buttons, rows, boxes ticked, days turned, the drawer, the year grid under a finger, and how a sync or an unlock went. They follow the phone's own touch feedback setting.
 - Everything autosaves, and saves again the moment you leave the app or the page.
 
 Settings → About → **Check for updates** looks for a newer Whorl on the release site; when one's out, **Download** fetches the signed APK (checked against the site's list) and opens the system installer. The first time, Android asks you to allow installs from Whorl in system Settings.

@@ -492,13 +492,22 @@ class SyncController(private val context: Context, val vault: Vault) {
     /**
      * Asks the server to update itself, then polls `GET /api/server` until
      * its version changes (it is away while it replaces itself), it says why
-     * it couldn't, or the polling gives up.
+     * it couldn't, or the polling gives up. True when the server is on the newest version.
      */
-    suspend fun updateServer() = askServer { config ->
+    suspend fun updateServer(): Boolean {
+        var good = false
+        askServer { config -> runServerUpdate(config) { good = true } }
+        return good
+    }
+
+    private fun runServerUpdate(config: SyncConfig, onGood: () -> Unit): String {
         val (code, body, _) = request(config, "POST", serverUrl(config, "update"))
         val json = runCatching { JSONObject(body.toString(Charsets.UTF_8)) }.getOrNull()
         when (code) {
-            200 -> return@askServer json?.text("version")?.let { "Version $it · newest" } ?: "Up to date"
+            200 -> {
+                onGood()
+                return json?.text("version")?.let { "Version $it · newest" } ?: "Up to date"
+            }
             202 -> {}
             404 -> throw ServerTooOld()
             502 -> throw SyncFailure(json?.text("error") ?: "The server couldn’t check for an update. Try again in a moment.")
@@ -511,12 +520,20 @@ class SyncController(private val context: Context, val vault: Vault) {
             Thread.sleep(3_000)
             // Away (or a tunnel's 502) while it restarts: expected, keep polling.
             val info = runCatching { fetchServerInfo(config) }.getOrNull() ?: return@repeat
-            if (info.version != from) return@askServer "Updated to ${info.version}"
-            if (!info.updating) return@askServer info.error ?: "The server stopped updating without a new version"
+            if (info.version != from) {
+                onGood()
+                return "Updated to ${info.version}"
+            }
+            if (!info.updating) return info.error ?: "The server stopped updating without a new version"
             serverStatus = updatingTo(info.latest)
         }
-        "Still updating — give it a minute, then check again"
+        return "Still updating — give it a minute, then check again"
     }
+
+    /** Whether the last sync got all the way through. */
+    @Volatile
+    var synced = false
+        private set
 
     private fun revOf(vaultName: String): Long = prefs.getLong("rev_$vaultName", 0L)
 
@@ -551,6 +568,7 @@ class SyncController(private val context: Context, val vault: Vault) {
      */
     suspend fun syncNow(editedPath: String?): Set<String> = withContext(Dispatchers.IO) {
         mutex.withLock {
+            synced = false
             val config = config()
             if (config.url.isBlank() || config.token.isBlank()) {
                 showStatus("Not set up")
@@ -583,6 +601,7 @@ class SyncController(private val context: Context, val vault: Vault) {
                 } else {
                     val time = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
                     showStatus("Last synced $time")
+                    synced = true
                 }
             } catch (e: SyncFailure) {
                 showStatus(e.message ?: "Sync didn’t finish. Try again in a moment.")

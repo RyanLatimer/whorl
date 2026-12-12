@@ -3,7 +3,6 @@ package dev.ryanlatimer.whorl
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -20,7 +19,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -93,7 +91,7 @@ fun ScreenBar(
             Modifier.fillMaxWidth().height(Metrics.barHeight).padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(onClick = onBack) {
+            TapIconButton(onClick = onBack) {
                 Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Back", tint = colors.ink)
             }
             Spacer(Modifier.width(4.dp))
@@ -134,7 +132,7 @@ fun Segmented(
                 Modifier.weight(1f).fillMaxHeight()
                     .clip(RoundedCornerShape(Metrics.corner - 3.dp))
                     .background(if (on) colors.on else Color.Transparent)
-                    .clickable(role = Role.RadioButton) { onSelect(index) },
+                    .tappable(role = Role.RadioButton, haptic = Haptic.Tick) { onSelect(index) },
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -163,7 +161,7 @@ fun IconRow(
     Row(
         modifier.fillMaxWidth().height(Metrics.rowHeight)
             .clip(RoundedCornerShape(Metrics.smallCorner))
-            .clickable(onClick = onClick)
+            .tappable(onClick = onClick)
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
